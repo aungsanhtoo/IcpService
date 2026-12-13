@@ -165,9 +165,13 @@ typedef void (*icp_result_cb)(int status, const uint8_t* data, size_t len,
 
 /* Call a method by peer. 'peer' is an endpoint ("tcp://pc-b:5555") or, after
    icp_configure, a peer name ("pc-b"). Connections are opened on first use, kept in
-   a process-wide pool and reopened after a failure.
+   a process-wide pool (one per peer) and reopened by the next call after a failure.
+   A call that fails because its connection dropped is not repeated: it returns
+   ICP_ERR_DISCONNECTED, since the request may already have run.
+   timeout_ms covers connecting and the call; negative waits without limit.
    Blocking: on_result runs on the calling thread before icp_call returns, so the
-   caller never frees anything. Returns the same status that on_result received. */
+   caller never frees anything. on_result may be NULL. Returns the same status that
+   on_result received. Pool connections send no auth token before Phase 5. */
 ICP_API int icp_call(const char* peer, const char* method,
                      const uint8_t* req, size_t req_len, int timeout_ms,
                      icp_result_cb on_result, void* user_data);
@@ -176,15 +180,23 @@ ICP_API int icp_call(const char* peer, const char* method,
 ICP_API int icp_serve(const char* method, icp_handler fn, void* user_data);
 
 /* Start the default server on an endpoint, after or between icp_serve calls.
-   Methods registered later are served immediately. */
+   Methods registered later are served immediately. Once per process; a failed listen
+   may be retried. The default server requires no auth token before Phase 5: listen on
+   127.0.0.1, or use icp_server_create with a token to accept other PCs. */
 ICP_API int icp_listen(const char* endpoint, int worker_threads);
+
+/* Actual endpoint of the default server, e.g. with the port chosen for
+   "tcp://127.0.0.1:0". NULL before icp_listen. Never free it. */
+ICP_API const char* icp_listen_endpoint(void);
 
 /* Load peer names, addresses and auth tokens from a configuration file (optional).
    Not implemented before Phase 5 (network): returns ICP_ERR_STATE until then. */
 ICP_API int icp_configure(const char* config_path);
 
-/* Controlled stop of the default server and the connection pool; also runs at
-   process exit. Calls after it fail with ICP_ERR_STATE. */
+/* Controlled stop of the default server and the connection pool. One-line calls
+   after it fail with ICP_ERR_STATE. It does not run by itself at process exit: the
+   system ends the threads then, which is safe. Call it before unloading the DLL
+   (FreeLibrary / dlclose), whose threads would otherwise keep running. */
 ICP_API void icp_shutdown(void);
 
 /* ======================================================================== */

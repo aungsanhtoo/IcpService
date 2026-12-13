@@ -11,7 +11,7 @@ Analysis Report: Section 7 (handle API), 21.5 (one-line calls), 22.3 (typed meth
 | Basics | `icp_version`, `icp_last_error`, `icp_set_logger`, `icp_buffer_free` | 1 | Phase 1 |
 | Server | `icp_server_create`, `_register`, `_start`, `_endpoint`, `_stop`, `_destroy`, `icp_reply_set`, `icp_reply_error` | 2 | Phase 1 |
 | Client | `icp_client_connect`, `_call`, `_notify`, `_destroy` | 2 | Phase 1 |
-| One-line | `icp_call`, `icp_serve`, `icp_listen`, `icp_shutdown` | 3 | Phase 1 |
+| One-line | `icp_call`, `icp_serve`, `icp_listen`, `icp_listen_endpoint`, `icp_shutdown` | 3 | Phase 1 |
 | One-line | `icp_configure` (peer names from a file) | 3 | Phase 5 |
 | Typed | `icp_method_signature`, `icp_server_register_typed`, `icp_serve_typed` | 2/3 | Phase 1 (end) to Phase 2 |
 
@@ -163,3 +163,43 @@ and `tests/native/test_rpc.cpp`, through the DLL.
 Open point: there is no limit yet on requests waiting for a worker. A client that sends faster
 than the handlers finish makes the queue grow; a limit with an "overloaded" error comes with the
 benchmark work (task 8).
+
+## One-line calls and connection pool: decisions from task 5
+
+Implemented in `native/src/rpc/connection_pool.*` and the one-line functions of `c_api.cpp`.
+Tested in `tests/native/test_pool.cpp`, `test_oneline.cpp` and, in a separate program because it
+is once per process, `test_shutdown.cpp`.
+
+1. **New `icp_listen_endpoint()`**, the default server's counterpart of `icp_server_endpoint`:
+   it returns the actual endpoint after `icp_listen("tcp://127.0.0.1:0", ...)`. The interface now
+   exports 25 functions.
+2. **One connection per peer**, opened by the first `icp_call` and kept. Each peer has its own
+   lock: a slow connect to one peer does not delay calls to others, and threads that call a new
+   peer at the same moment open one connection between them, not one each.
+3. **No automatic retry.** A call whose connection drops returns `ICP_ERR_DISCONNECTED`, because
+   the request may already have run on the server; repeating it could, for example, start a
+   measurement twice. A connection found closed *before* sending is replaced silently, so the next
+   call works. Retrying a failed call is the application's decision.
+4. **One timeout** covers connecting and the call together.
+5. **Peer names** (`"pc-b"`) return `ICP_ERR_NOT_FOUND` with a hint until `icp_configure`
+   arrives in Phase 5; endpoints (`"tcp://pc-b:5555"`) work now.
+6. **No auth token for one-line calls before Phase 5.** `icp_listen` has no token parameter and
+   pool connections send none; tokens per peer come from the configuration file. Until then the
+   default server should listen on 127.0.0.1; servers for other PCs use `icp_server_create` with
+   a token.
+7. **Default server.** `icp_serve` before `icp_listen` keeps the methods until listen;
+   `icp_serve` afterwards serves at once. `icp_listen` works once per process; a failed listen
+   (port in use) may be retried.
+8. **`icp_shutdown` does not run at process exit.** The report draft said it would, but the only
+   way is a destructor or `atexit` handler, which on Windows runs while the DLL unloads, when
+   stopping and joining threads deadlocks. At process exit the system ends the threads, which is
+   safe. The process-wide state is deliberately never freed. Before unloading the DLL with
+   `FreeLibrary`, call `icp_shutdown`. Called from a handler of the default server, the stop
+   completes on a helper thread. Servers and clients created with the handle functions are not
+   affected.
+9. **Measured:** `icp_call` with a 64-byte echo, Release, about 125–160 us p50 in the same runs
+   where the bare transport measured 107–171 us: the machine was busier than during task 3, and
+   the pool adds no measurable cost. The proper measurement is task 8 with the M0 harness.
+
+Open points: idle connections are never closed (fine for a few peers; an idle timeout can come
+with Phase 5), and the pool has no limit on the number of peers.

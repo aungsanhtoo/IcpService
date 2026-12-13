@@ -21,6 +21,7 @@ size_t icp_test_c_export_count(void) {
   (const void*)&icp_listen,           (const void*)&icp_configure,
   (const void*)&icp_shutdown,         (const void*)&icp_method_signature,
   (const void*)&icp_server_register_typed, (const void*)&icp_serve_typed,
+  (const void*)&icp_listen_endpoint,
   };
   size_t count = 0;
   for (size_t i = 0; i < sizeof exports / sizeof exports[0]; ++i)

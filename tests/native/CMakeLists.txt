@@ -8,6 +8,8 @@ add_executable(icp_native_tests
   test_transport.cpp
   test_signature.cpp
   test_rpc.cpp
+  test_pool.cpp
+  test_oneline.cpp
   test_header_c.c
   crash_handler_win.cpp
 )
@@ -23,3 +25,12 @@ target_compile_definitions(icp_native_tests PRIVATE
 
 include(GoogleTest)
 gtest_discover_tests(icp_native_tests DISCOVERY_MODE PRE_TEST)
+
+# icp_shutdown is once per process: its tests live in their own program, and ctest
+# runs each test in a separate process.
+add_executable(icp_shutdown_tests test_shutdown.cpp crash_handler_win.cpp)
+target_link_libraries(icp_shutdown_tests PRIVATE icpservice GTest::gtest_main)
+if(MSVC)
+  target_compile_options(icp_shutdown_tests PRIVATE /W4 /utf-8 /permissive-)
+endif()
+gtest_discover_tests(icp_shutdown_tests DISCOVERY_MODE PRE_TEST)

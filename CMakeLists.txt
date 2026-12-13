@@ -37,6 +37,7 @@ add_library(icp_core STATIC
   native/src/rpc/msgpack_scan.cpp
   native/src/rpc/worker_pool.cpp
   native/src/rpc/server.cpp
+  native/src/rpc/connection_pool.cpp
 )
 target_include_directories(icp_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/native/src
