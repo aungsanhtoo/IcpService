@@ -1,10 +1,24 @@
-/* icpservice.h - public C interface of icpservice.dll (UTF-8 strings, x64).
+/* icpservice.h - public C interface of icpservice.dll.
  *
- * Phase 0 skeleton: version and error reporting only. The full interface
- * (servers, clients, icp_call, parameter descriptors) is added in Phase 1,
- * following Section 7 of the Analysis Report. Rules for this header:
- *   - only C types cross the boundary; no exceptions escape any function;
- *   - functions are only ever appended, existing signatures never change.
+ * Specification: Analysis Report Sections 7 (handles), 21.5 (one-line calls),
+ * 22.3 (typed methods) and 5.1 (wire protocol). Design notes and open review
+ * points: Doc/Phase1_C_API.md.
+ *
+ * Rules (report Section 7.1):
+ *   - Every function returns icp_status (or nothing); the text of the last error is
+ *     available from icp_last_error() on the same thread.
+ *   - No exception ever leaves a function of this interface.
+ *   - Strings are UTF-8 and NUL-terminated.
+ *   - The side that allocates frees: buffers passed in are copied before the function
+ *     returns; buffers returned by the DLL are released with icp_buffer_free.
+ *   - Clients and servers may be used from several threads at once; handlers may run
+ *     concurrently on DLL worker threads, never on the caller's thread.
+ *   - Until v1.0 the interface may still change; from v1.0 functions are only appended
+ *     and existing signatures never change.
+ *
+ * Three levels (report Section 21.2): applications use the language bindings
+ * (level 3: icp_call / icp_serve underneath); level 2 objects use the handle
+ * functions; this header is level 1, for binding authors and C users.
  */
 #ifndef ICPSERVICE_H
 #define ICPSERVICE_H
@@ -26,24 +40,222 @@
 extern "C" {
 #endif
 
+/* ======================================================================== */
+/* Status codes, version, errors, logging                                    */
+/* ======================================================================== */
+
 typedef enum icp_status {
-  ICP_OK = 0,
-  ICP_ERR_INVALID_ARG = 1,
-  ICP_ERR_TIMEOUT = 2,
-  ICP_ERR_NOT_FOUND = 3,
-  ICP_ERR_DISCONNECTED = 4,
-  ICP_ERR_REMOTE = 5,
-  ICP_ERR_PROTOCOL = 6,
-  ICP_ERR_AUTH = 7,
-  ICP_ERR_INTERNAL = 99
+  ICP_OK               = 0,
+  ICP_ERR_INVALID_ARG  = 1,   /* NULL handle, bad endpoint, oversize request ...      */
+  ICP_ERR_TIMEOUT      = 2,   /* no answer within timeout_ms                           */
+  ICP_ERR_NOT_FOUND    = 3,   /* unknown method or peer name                           */
+  ICP_ERR_DISCONNECTED = 4,   /* connection refused or lost                            */
+  ICP_ERR_REMOTE       = 5,   /* the handler reported an error; text in icp_last_error */
+  ICP_ERR_PROTOCOL     = 6,   /* malformed frame, version or signature mismatch        */
+  ICP_ERR_AUTH         = 7,   /* wrong auth token                                      */
+  ICP_ERR_STATE        = 8,   /* wrong state, e.g. register after start               */
+  ICP_ERR_BUSY         = 9,   /* server overloaded: too many requests waiting; retry  */
+  ICP_ERR_INTERNAL     = 99   /* unexpected failure inside the DLL                     */
 } icp_status;
 
-/* Library version, for example "0.0.1". The string is static; never free it. */
+/* Library version, for example "0.1.0". Static string; never free it. */
 ICP_API const char* icp_version(void);
 
-/* Text of the last error on the calling thread, or "" if none. Valid until the
-   next icp_* call on the same thread; never free it. */
+/* Text of the last error on the calling thread, or "" if none. Valid until the next
+   icp_* call on the same thread; never free it. */
 ICP_API const char* icp_last_error(void);
+
+typedef enum icp_log_level {
+  ICP_LOG_DEBUG = 0, ICP_LOG_INFO = 1, ICP_LOG_WARN = 2, ICP_LOG_ERROR = 3
+} icp_log_level;
+
+/* Receives DLL log messages, from any thread. 'msg' is valid only during the call. */
+typedef void (*icp_log_cb)(int level, const char* msg, void* user_data);
+
+/* Route DLL logging to the host (NULL switches logging off, the default). Messages
+   below min_level are dropped. */
+ICP_API void icp_set_logger(icp_log_cb cb, int min_level, void* user_data);
+
+/* Release a buffer returned by the DLL (icp_client_call). NULL is allowed. */
+ICP_API void icp_buffer_free(uint8_t* buf);
+
+/* ======================================================================== */
+/* Server (level 2)                                                          */
+/* ======================================================================== */
+
+typedef struct icp_server icp_server;   /* opaque */
+typedef struct icp_reply  icp_reply;    /* opaque; valid only inside the handler */
+
+/* Handler for one method. 'req' is the request payload (MessagePack), owned by the
+   DLL and valid only during the call. Write the result with icp_reply_set, or an
+   error with icp_reply_error, then return ICP_OK. Returning anything else without a
+   reply sends a generic error to the caller. Runs on a DLL worker thread. */
+typedef int (*icp_handler)(const uint8_t* req, size_t req_len, icp_reply* reply,
+                           void* user_data);
+
+/* Create a server for an endpoint:
+     "tcp://127.0.0.1:5555"   TCP (use 0.0.0.0 or an address to accept other PCs)
+     "tcp://127.0.0.1:0"      TCP on a free port; read it with icp_server_endpoint
+     "pipe://IcpService.Name" Windows named pipe \\.\pipe\IcpService.Name: this PC
+                              only, and only the same Windows user may connect
+   auth_token: shared secret every client must present, or NULL / "" for none. */
+ICP_API int icp_server_create(const char* endpoint, const char* auth_token,
+                              icp_server** out);
+
+/* Register a method before icp_server_start. user_data is passed to every call; the
+   caller keeps it alive until icp_server_destroy. Registering a name twice fails. */
+ICP_API int icp_server_register(icp_server* server, const char* method,
+                                icp_handler fn, void* user_data);
+
+/* Start listening and serving with worker_threads handler threads (0 = default, 2). */
+ICP_API int icp_server_start(icp_server* server, int worker_threads);
+
+/* Actual endpoint after start, e.g. with the port chosen for "tcp://...:0".
+   Static for the server's lifetime; never free it. NULL if not started. */
+ICP_API const char* icp_server_endpoint(icp_server* server);
+
+/* Stop accepting, close connections, drop requests still queued and wait for running
+   handlers. Idempotent. Fails with ICP_ERR_STATE inside one of the server's handlers. */
+ICP_API int icp_server_stop(icp_server* server);
+
+/* Stop if needed and release the server. NULL is allowed. Inside one of the server's
+   own handlers the release happens on a helper thread once that handler returns. */
+ICP_API void icp_server_destroy(icp_server* server);
+
+/* Set the result payload (copied). Call at most once per handler invocation. */
+ICP_API int icp_reply_set(icp_reply* reply, const uint8_t* data, size_t len);
+
+/* Report an error to the caller, who receives ICP_ERR_REMOTE with this text. */
+ICP_API int icp_reply_error(icp_reply* reply, const char* message);
+
+/* ======================================================================== */
+/* Client (level 2)                                                          */
+/* ======================================================================== */
+
+typedef struct icp_client icp_client;   /* opaque */
+
+/* Connect to a server endpoint (see icp_server_create) within timeout_ms.
+   In this function and icp_client_call, a negative timeout_ms waits without limit. */
+ICP_API int icp_client_connect(const char* endpoint, const char* auth_token,
+                               int timeout_ms, icp_client** out);
+
+/* Blocking call. On ICP_OK, *resp receives the result payload, released by the
+   caller with icp_buffer_free (*resp may be NULL when *resp_len is 0). Only the
+   calling thread waits; other threads may call on the same client at the same time. */
+ICP_API int icp_client_call(icp_client* client, const char* method,
+                            const uint8_t* req, size_t req_len,
+                            uint8_t** resp, size_t* resp_len, int timeout_ms);
+
+/* One-way call: no reply, no error from the handler. Returns once the request is
+   queued for sending. */
+ICP_API int icp_client_notify(icp_client* client, const char* method,
+                              const uint8_t* req, size_t req_len);
+
+/* Close the connection; calls still waiting return ICP_ERR_DISCONNECTED. NULL is
+   allowed. */
+ICP_API void icp_client_destroy(icp_client* client);
+
+/* ======================================================================== */
+/* One-line calls (level 3, report Section 21.5)                             */
+/* ======================================================================== */
+
+/* Receives a result. 'data' is owned by the DLL and valid only until the callback
+   returns: copy it. On error, status is not ICP_OK, data is NULL and the error text
+   is available from icp_last_error() inside the callback. */
+typedef void (*icp_result_cb)(int status, const uint8_t* data, size_t len,
+                              void* user_data);
+
+/* Call a method by peer. 'peer' is an endpoint ("tcp://pc-b:5555") or, after
+   icp_configure, a peer name ("pc-b"). Connections are opened on first use, kept in
+   a process-wide pool (one per peer) and reopened by the next call after a failure.
+   A call that fails because its connection dropped is not repeated: it returns
+   ICP_ERR_DISCONNECTED, since the request may already have run.
+   timeout_ms covers connecting and the call; negative waits without limit.
+   Blocking: on_result runs on the calling thread before icp_call returns, so the
+   caller never frees anything. on_result may be NULL. Returns the same status that
+   on_result received. Pool connections send no auth token before Phase 5. */
+ICP_API int icp_call(const char* peer, const char* method,
+                     const uint8_t* req, size_t req_len, int timeout_ms,
+                     icp_result_cb on_result, void* user_data);
+
+/* Register a handler on the process-wide default server. */
+ICP_API int icp_serve(const char* method, icp_handler fn, void* user_data);
+
+/* Start the default server on an endpoint, after or between icp_serve calls.
+   Methods registered later are served immediately. Once per process; a failed listen
+   may be retried. The default server requires no auth token before Phase 5: listen on
+   127.0.0.1, or use icp_server_create with a token to accept other PCs. */
+ICP_API int icp_listen(const char* endpoint, int worker_threads);
+
+/* Actual endpoint of the default server, e.g. with the port chosen for
+   "tcp://127.0.0.1:0". NULL before icp_listen. Never free it. */
+ICP_API const char* icp_listen_endpoint(void);
+
+/* Load peer names, addresses and auth tokens from a configuration file (optional).
+   Not implemented before Phase 5 (network): returns ICP_ERR_STATE until then. */
+ICP_API int icp_configure(const char* config_path);
+
+/* Controlled stop of the default server and the connection pool. One-line calls
+   after it fail with ICP_ERR_STATE. It does not run by itself at process exit: the
+   system ends the threads then, which is safe. Call it before unloading the DLL
+   (FreeLibrary / dlclose), whose threads would otherwise keep running. */
+ICP_API void icp_shutdown(void);
+
+/* ======================================================================== */
+/* Typed methods: in, out and in/out parameters (report Section 22.3)        */
+/* ======================================================================== */
+
+typedef enum icp_param_dir {
+  ICP_DIR_IN = 0, ICP_DIR_OUT = 1, ICP_DIR_INOUT = 2
+} icp_param_dir;
+
+typedef enum icp_pass_mode {
+  ICP_PASS_VALUE         = 0,   /* serialized copy (default)                    */
+  ICP_PASS_REMOTE_REF    = 1,   /* object stays on the server (Phase 3)         */
+  ICP_PASS_SHARED_BUFFER = 2,   /* shared memory, same PC only (Phase 7)        */
+  ICP_PASS_CALLBACK      = 3    /* callback into the caller (Phase 3)           */
+} icp_pass_mode;
+
+typedef enum icp_type {
+  ICP_T_VOID = 0, ICP_T_BOOL = 1, ICP_T_I32 = 2, ICP_T_I64 = 3, ICP_T_U64 = 4,
+  ICP_T_F64 = 5, ICP_T_STRING = 6, ICP_T_BYTES = 7, ICP_T_ARRAY = 8, ICP_T_MAP = 9,
+  ICP_T_STRUCT = 10, ICP_T_OBJECT = 11
+} icp_type;
+
+typedef struct icp_param_desc {
+  const char*   name;        /* "gain"                                        */
+  icp_type      type;        /* ICP_T_F64                                     */
+  const char*   type_name;   /* struct or object name, e.g. "Session", or NULL */
+  icp_type      elem_type;   /* element type for ICP_T_ARRAY                  */
+  icp_param_dir dir;         /* in, out or in/out                             */
+  icp_pass_mode pass;        /* ICP_PASS_VALUE in Phase 1                     */
+  int           optional;    /* may be omitted by older callers (last only)   */
+} icp_param_desc;
+
+typedef struct icp_method_desc {
+  uint32_t              struct_size;   /* sizeof(icp_method_desc), for ABI checks */
+  const char*           method;        /* "Measure"                               */
+  uint32_t              version;       /* method version, starting at 1           */
+  const icp_param_desc* params;
+  size_t                param_count;
+  icp_param_desc        result;        /* return value (dir ignored)              */
+} icp_method_desc;
+
+/* Signature hash of a method description (report Section 22.4): computed from the
+   method name, version and the ordered parameter list. Callers put it in the
+   request as "sig"; the server rejects a call whose hash differs. */
+ICP_API int icp_method_signature(const icp_method_desc* desc, uint64_t* out_hash);
+
+/* Register a typed method. The DLL copies 'desc'. Requests must be the MessagePack
+   map { "sig": hash, "a": [in and in/out values] }; the DLL checks the hash and the
+   argument count before calling fn, which replies { "r": result, "o": [in/out and
+   out values] }. */
+ICP_API int icp_server_register_typed(icp_server* server, const icp_method_desc* desc,
+                                      icp_handler fn, void* user_data);
+
+/* Typed registration on the process-wide default server. */
+ICP_API int icp_serve_typed(const icp_method_desc* desc, icp_handler fn,
+                            void* user_data);
 
 #ifdef __cplusplus
 } /* extern "C" */

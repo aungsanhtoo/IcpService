@@ -38,3 +38,43 @@ jobs:
 
       - name: Test (C++, Python, C#)
         run: ctest --preset release
+
+  # Linux: the same build and tests (pipe:// is Windows only until the AF_UNIX transport of
+  # Phase 6), plus the native tests under AddressSanitizer and UndefinedBehaviorSanitizer.
+  linux-x64:
+    name: linux-x64 (${{ matrix.preset }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - preset: linux-release
+            configure: linux-x64
+          - preset: linux-asan
+            configure: linux-asan
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Prepare vcpkg and Ninja
+        run: |
+          # The runner image ships a vcpkg clone; fetch so the builtin-baseline commit is present.
+          git -C "$VCPKG_INSTALLATION_ROOT" fetch --quiet origin
+          echo "VCPKG_ROOT=$VCPKG_INSTALLATION_ROOT" >> "$GITHUB_ENV"
+          command -v ninja || { sudo apt-get update -q && sudo apt-get install -y -q ninja-build; }
+
+      - name: Configure
+        run: cmake --preset ${{ matrix.configure }}
+
+      - name: Build
+        run: cmake --build --preset ${{ matrix.preset }}
+
+      - name: Test
+        run: ctest --preset ${{ matrix.preset }}

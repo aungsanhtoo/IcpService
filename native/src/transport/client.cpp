@@ -1,0 +1,282 @@
+// client.cpp - see client.hpp.
+
+#include "client.hpp"
+
+#include "transport/pipe.hpp"
+
+#include <asio/connect.hpp>
+#include <asio/ip/tcp.hpp>
+#include <asio/strand.hpp>
+
+namespace icp::transport {
+
+using asio::ip::tcp;
+using protocol::Frame;
+using protocol::FrameType;
+using Clock = std::chrono::steady_clock;
+
+namespace {
+
+// Waits for a future until a deadline; a negative timeout waits forever.
+template <typename T>
+bool wait_until(std::future<T>& f, std::optional<Clock::time_point> deadline) {
+  if (!deadline) {
+    f.wait();
+    return true;
+  }
+  return f.wait_until(*deadline) == std::future_status::ready;
+}
+
+std::optional<Clock::time_point> deadline_after(std::chrono::milliseconds timeout) {
+  if (timeout.count() < 0) return std::nullopt;
+  return Clock::now() + timeout;
+}
+
+CallResult error_result(int status, std::string message) {
+  CallResult r;
+  r.status = status;
+  r.error = std::move(message);
+  return r;
+}
+
+// Turns an Error frame payload into a result; unknown codes become ICP_ERR_REMOTE.
+CallResult from_error_frame(const Frame& frame) {
+  protocol::ErrorInfo info;
+  if (protocol::decode_error(frame.payload, info) != protocol::Error::None)
+    return error_result(ICP_ERR_PROTOCOL, "malformed error reply");
+  return error_result(is_known_status(info.code) ? info.code : ICP_ERR_REMOTE, info.message);
+}
+
+}  // namespace
+
+namespace {
+
+// Opens a TCP connection within the deadline. Throws TransportError.
+std::shared_ptr<Session> connect_tcp(const Endpoint& endpoint, const std::string& target,
+                                     std::optional<Clock::time_point> deadline, IoRuntime& runtime,
+                                     std::uint32_t max_payload) {
+  std::error_code ec;
+  tcp::resolver resolver(runtime.context());
+  const auto results = resolver.resolve(endpoint.host, std::to_string(endpoint.port),
+                                        tcp::resolver::numeric_service, ec);
+  if (ec || results.empty())
+    throw TransportError(ICP_ERR_INVALID_ARG, "cannot resolve '" + endpoint.host + "': " + ec.message());
+
+  auto socket = std::make_shared<tcp::socket>(asio::make_strand(runtime.context()));
+  auto connected = std::make_shared<std::promise<std::error_code>>();
+  auto connected_future = connected->get_future();
+  asio::post(socket->get_executor(), [socket, results, connected] {
+    asio::async_connect(*socket, results, [socket, connected](std::error_code e, const tcp::endpoint&) {
+      connected->set_value(e);
+    });
+  });
+  if (!wait_until(connected_future, deadline)) {
+    asio::post(socket->get_executor(), [socket] {
+      std::error_code ignored;
+      socket->close(ignored);
+    });
+    connected_future.wait();   // the handler must finish before the socket goes away
+    throw TransportError(ICP_ERR_TIMEOUT, "connect to " + target + " timed out");
+  }
+  if (const auto e = connected_future.get())
+    throw TransportError(ICP_ERR_DISCONNECTED, "cannot connect to " + target + ": " + e.message());
+  socket->set_option(tcp::no_delay(true), ec);
+  return std::make_shared<StreamSession<tcp::socket>>(std::move(*socket), target, max_payload);
+}
+
+}  // namespace
+
+std::shared_ptr<Client> Client::connect(const Endpoint& endpoint, ClientOptions options,
+                                        std::chrono::milliseconds timeout,
+                                        std::shared_ptr<IoRuntime> runtime) {
+  const auto deadline = deadline_after(timeout);
+  const std::string target = endpoint.to_string();
+
+  // 1. Open the stream.
+  std::shared_ptr<Session> session;
+  if (endpoint.kind == Endpoint::Kind::Pipe) {
+#ifdef _WIN32
+    session = std::make_shared<StreamSession<PipeStream>>(
+        connect_pipe(runtime->context(), endpoint.pipe_name, deadline), target, options.max_payload);
+#else
+    throw TransportError(ICP_ERR_INVALID_ARG, "named pipes are only available on Windows: " + target);
+#endif
+  } else {
+    session = connect_tcp(endpoint, target, deadline, *runtime, options.max_payload);
+  }
+
+  auto client = std::shared_ptr<Client>(new Client(runtime, std::move(options), target));
+  client->session_ = std::move(session);
+  // 2. Start the session and perform the handshake.
+  client->handshake_ = std::make_shared<Promise>();
+  auto handshake_future = client->handshake_->get_future();
+
+  std::weak_ptr<Client> weak = client;
+  client->session_->start(
+      [weak](const std::shared_ptr<Session>&, Frame&& frame) {
+        if (auto self = weak.lock()) self->on_frame(std::move(frame));
+      },
+      [weak](const std::shared_ptr<Session>&, const std::string& reason) {
+        if (auto self = weak.lock()) self->on_close(reason);
+      });
+
+  Frame hello;
+  hello.type = FrameType::Handshake;
+  hello.payload = protocol::encode_hello({protocol::kVersion, client->options_.auth_token, client->options_.name});
+  client->session_->send(hello);
+
+  if (!wait_until(handshake_future, deadline)) {
+    client->close();
+    throw TransportError(ICP_ERR_TIMEOUT, "handshake with " + target + " timed out");
+  }
+  CallResult result = handshake_future.get();
+  if (result.status != ICP_OK) {
+    client->close();
+    throw TransportError(result.status, "handshake with " + target + " failed: " + result.error);
+  }
+  return client;
+}
+
+Client::Client(std::shared_ptr<IoRuntime> runtime, ClientOptions options, std::string peer)
+    : runtime_(std::move(runtime)), options_(std::move(options)), peer_(std::move(peer)) {}
+
+Client::~Client() { close(); }
+
+void Client::on_frame(Frame&& frame) {
+  std::shared_ptr<Promise> promise;
+  CallResult result;
+
+  std::unique_lock lock(mutex_);
+  if (handshake_) {
+    promise = std::move(handshake_);
+    if (frame.type == FrameType::Handshake) {
+      protocol::Hello hello;
+      if (protocol::decode_hello(frame.payload, hello) != protocol::Error::None || hello.version != protocol::kVersion)
+        result = error_result(ICP_ERR_PROTOCOL, "unsupported handshake reply");
+    } else if (frame.type == FrameType::Error) {
+      result = from_error_frame(frame);
+    } else {
+      result = error_result(ICP_ERR_PROTOCOL, "handshake reply expected");
+    }
+    lock.unlock();
+    promise->set_value(std::move(result));
+    return;
+  }
+
+  switch (frame.type) {
+    case FrameType::Response:
+    case FrameType::Error: {
+      if (frame.request_id == 0) {   // connection-level error from the server
+        lock.unlock();
+        const CallResult err = from_error_frame(frame);
+        session_->close("server error: " + err.error);
+        return;
+      }
+      const auto it = pending_.find(frame.request_id);
+      if (it == pending_.end()) return;   // late reply after a timeout
+      promise = std::move(it->second);
+      pending_.erase(it);
+      lock.unlock();
+      if (frame.type == FrameType::Response) {
+        result.payload = std::move(frame.payload);
+        promise->set_value(std::move(result));
+      } else {
+        promise->set_value(from_error_frame(frame));
+      }
+      return;
+    }
+    default:
+      return;   // events, heartbeats and calls from the server: later phases
+  }
+}
+
+void Client::on_close(const std::string& reason) { fail_all("connection closed: " + reason); }
+
+void Client::fail_all(const std::string& reason) {
+  std::unordered_map<std::uint64_t, std::shared_ptr<Promise>> pending;
+  std::shared_ptr<Promise> handshake;
+  {
+    std::lock_guard lock(mutex_);
+    if (!closed_) {
+      closed_ = true;
+      close_reason_ = reason;
+    }
+    pending.swap(pending_);
+    handshake = std::move(handshake_);
+  }
+  for (auto& [id, promise] : pending) promise->set_value(error_result(ICP_ERR_DISCONNECTED, reason));
+  if (handshake) handshake->set_value(error_result(ICP_ERR_DISCONNECTED, reason));
+}
+
+CallResult Client::call(std::string_view method, std::span<const std::uint8_t> request,
+                        std::chrono::milliseconds timeout, const std::optional<protocol::Context>& context) {
+  try {
+    Frame frame;
+    frame.type = FrameType::Request;
+    frame.request_id = next_id_++;
+    frame.method = std::string(method);
+    frame.context = context;
+    frame.payload.assign(request.begin(), request.end());
+
+    Session::Buffer bytes;
+    try {
+      bytes = std::make_shared<const std::vector<std::uint8_t>>(protocol::encode(frame, options_.max_payload));
+    } catch (const std::invalid_argument& ex) {
+      return error_result(ICP_ERR_INVALID_ARG, ex.what());
+    }
+
+    auto promise = std::make_shared<Promise>();
+    auto future = promise->get_future();
+    {
+      std::lock_guard lock(mutex_);
+      if (closed_) return error_result(ICP_ERR_DISCONNECTED, close_reason_);
+      pending_.emplace(frame.request_id, std::move(promise));
+    }
+    session_->send_bytes(std::move(bytes));
+
+    if (!wait_until(future, deadline_after(timeout))) {
+      std::lock_guard lock(mutex_);
+      if (pending_.erase(frame.request_id))
+        return error_result(ICP_ERR_TIMEOUT, "no reply to '" + frame.method + "' from " + peer_ + " within " +
+                                                 std::to_string(timeout.count()) + " ms");
+      // The reply arrived while timing out: use it.
+    }
+    return future.get();
+  } catch (const std::exception& ex) {
+    return error_result(ICP_ERR_INTERNAL, ex.what());
+  }
+}
+
+int Client::notify(std::string_view method, std::span<const std::uint8_t> request, std::string* error) {
+  Frame frame;
+  frame.type = FrameType::Request;
+  frame.flags = protocol::FrameFlags::NoReply;
+  frame.method = std::string(method);
+  frame.payload.assign(request.begin(), request.end());
+  {
+    std::lock_guard lock(mutex_);
+    if (closed_) {
+      if (error) *error = close_reason_;
+      return ICP_ERR_DISCONNECTED;
+    }
+  }
+  try {
+    session_->send(frame);
+    return ICP_OK;
+  } catch (const std::invalid_argument& ex) {
+    if (error) *error = ex.what();
+    return ICP_ERR_INVALID_ARG;
+  }
+}
+
+void Client::close() {
+  fail_all("client closed");
+  if (session_) session_->close("client closed");
+}
+
+bool Client::is_open() const {
+  std::lock_guard lock(mutex_);
+  return !closed_ && session_ && session_->is_open();
+}
+
+}  // namespace icp::transport

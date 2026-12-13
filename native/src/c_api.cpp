@@ -1,24 +1,426 @@
 // c_api.cpp - exported C functions of icpservice.dll.
 // Every export catches all exceptions and reports them through icp_last_error().
+//
+// Implemented: basics, server, reply, client and typed methods (Phase 1, task 4), and
+// the one-line calls with the connection pool and the default server (task 5).
+// icp_set_logger is accepted but does nothing yet; icp_configure comes in Phase 5.
 
 #include "icpservice.h"
 
+#include "protocol/frame.hpp"
+#include "rpc/connection_pool.hpp"
+#include "rpc/server.hpp"
+#include "rpc/signature.hpp"
+#include "transport/client.hpp"
+#include "transport/endpoint.hpp"
+#include "transport/errors.hpp"
+
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
 #include <string>
+#include <thread>
+#include <vector>
 
 #ifndef ICP_VERSION_STRING
 #error "ICP_VERSION_STRING must be defined by the build"
 #endif
 
+struct icp_server {
+  icp_server(icp::transport::Endpoint endpoint, icp::rpc::ServerOptions options)
+      : impl(std::move(endpoint), std::move(options)) {}
+  icp::rpc::Server impl;
+};
+
+struct icp_client {
+  std::shared_ptr<icp::transport::Client> impl;
+};
+
 namespace {
 
 thread_local std::string g_last_error;
+
+int fail(int status, std::string message) noexcept {
+  try {
+    g_last_error = std::move(message);
+  } catch (...) {
+    // Out of memory while storing the message: keep the status.
+  }
+  return status;
+}
+
+// Runs fn, clearing the last error first and turning any exception into a status.
+template <typename Fn>
+int guarded(Fn&& fn) noexcept {
+  try {
+    g_last_error.clear();
+    return fn();
+  } catch (const icp::transport::TransportError& ex) {
+    return fail(ex.status(), ex.what());
+  } catch (const std::invalid_argument& ex) {
+    return fail(ICP_ERR_INVALID_ARG, ex.what());
+  } catch (const std::bad_alloc&) {
+    return fail(ICP_ERR_INTERNAL, "out of memory");
+  } catch (const std::exception& ex) {
+    return fail(ICP_ERR_INTERNAL, ex.what());
+  } catch (...) {
+    return fail(ICP_ERR_INTERNAL, "unknown exception");
+  }
+}
+
+// Parses an endpoint string; throws TransportError(ICP_ERR_INVALID_ARG) if invalid.
+std::optional<icp::transport::Endpoint> parse(const char* text) {
+  if (!text) throw icp::transport::TransportError(ICP_ERR_INVALID_ARG, "endpoint is NULL");
+  std::string error;
+  auto ep = icp::transport::parse_endpoint(text, &error);
+  if (!ep) throw icp::transport::TransportError(ICP_ERR_INVALID_ARG, error);
+  return ep;
+}
+
+int check_request(const char* function, const char* method, const uint8_t* req, size_t req_len) {
+  if (!method || !*method) return fail(ICP_ERR_INVALID_ARG, std::string(function) + ": method is NULL or empty");
+  if (!req && req_len > 0) return fail(ICP_ERR_INVALID_ARG, std::string(function) + ": req is NULL");
+  return ICP_OK;
+}
+
+// Process-wide state of the one-line calls (level 3). Allocated on first use and never
+// destroyed: a destructor would run while the DLL unloads, when stopping and joining
+// threads deadlocks on Windows. icp_shutdown is the controlled stop.
+struct Globals {
+  std::mutex mutex;
+  bool shut_down = false;
+  std::unique_ptr<icp::rpc::ConnectionPool> pool;   // created by the first icp_call
+  std::vector<icp::rpc::Method> pending;            // icp_serve before icp_listen
+  std::unique_ptr<icp::rpc::Server> server;         // the default server, from icp_listen
+};
+
+Globals& globals() {
+  static Globals* g = new Globals();
+  return *g;
+}
+
+// 'peer' is an endpoint ("tcp://pc-b:5555") or a peer name. Names need a configuration
+// file (icp_configure, Phase 5); until then every name is unknown.
+icp::transport::Endpoint resolve_peer(const char* peer) {
+  if (!peer || !*peer) throw icp::transport::TransportError(ICP_ERR_INVALID_ARG, "peer is NULL or empty");
+  if (!std::strstr(peer, "://"))
+    throw icp::transport::TransportError(
+        ICP_ERR_NOT_FOUND, std::string("unknown peer '") + peer +
+                               "': peer names need icp_configure (Phase 5); use an endpoint such as tcp://host:port");
+  return *parse(peer);
+}
+
+// Registers a method on the default server, or keeps it until icp_listen.
+int serve(icp::rpc::Method method) {
+  using icp::transport::TransportError;
+  if (!method.fn) throw TransportError(ICP_ERR_INVALID_ARG, "handler is NULL");
+  if (method.name.empty()) throw TransportError(ICP_ERR_INVALID_ARG, "method name is empty");
+  if (method.name.size() > icp::protocol::kMaxMethodLength)
+    throw TransportError(ICP_ERR_INVALID_ARG, "method name is too long");
+
+  auto& g = globals();
+  std::lock_guard lock(g.mutex);
+  if (g.shut_down) throw TransportError(ICP_ERR_STATE, "icp_shutdown was called");
+  if (g.server) {
+    g.server->add(std::move(method));   // served at once
+    return ICP_OK;
+  }
+  for (const auto& m : g.pending)
+    if (m.name == method.name)
+      throw TransportError(ICP_ERR_INVALID_ARG, "method '" + method.name + "' is already registered");
+  g.pending.push_back(std::move(method));
+  return ICP_OK;
+}
 
 }  // namespace
 
 extern "C" {
 
+// ---- basics -----------------------------------------------------------------
+
 ICP_API const char* icp_version(void) { return ICP_VERSION_STRING; }
 
 ICP_API const char* icp_last_error(void) { return g_last_error.c_str(); }
+
+ICP_API void icp_set_logger(icp_log_cb, int, void*) {}
+
+ICP_API void icp_buffer_free(uint8_t* buf) { std::free(buf); }
+
+// ---- server -----------------------------------------------------------------
+
+ICP_API int icp_server_create(const char* endpoint, const char* auth_token, icp_server** out) {
+  return guarded([&] {
+    if (!out) return fail(ICP_ERR_INVALID_ARG, "icp_server_create: out is NULL");
+    *out = nullptr;
+    const auto ep = parse(endpoint);
+    auto server = std::make_unique<icp_server>(*ep, icp::rpc::ServerOptions{auth_token ? auth_token : ""});
+    *out = server.release();
+    return int{ICP_OK};
+  });
+}
+
+ICP_API int icp_server_register(icp_server* server, const char* method, icp_handler fn, void* user_data) {
+  return guarded([&] {
+    if (!server) return fail(ICP_ERR_INVALID_ARG, "icp_server_register: server is NULL");
+    if (!method) return fail(ICP_ERR_INVALID_ARG, "icp_server_register: method is NULL");
+    server->impl.add(icp::rpc::Method{method, fn, user_data, std::nullopt});
+    return int{ICP_OK};
+  });
+}
+
+ICP_API int icp_server_start(icp_server* server, int worker_threads) {
+  return guarded([&] {
+    if (!server) return fail(ICP_ERR_INVALID_ARG, "icp_server_start: server is NULL");
+    server->impl.start(worker_threads);
+    return int{ICP_OK};
+  });
+}
+
+ICP_API const char* icp_server_endpoint(icp_server* server) {
+  if (!server || server->impl.endpoint().empty()) return nullptr;
+  return server->impl.endpoint().c_str();
+}
+
+ICP_API int icp_server_stop(icp_server* server) {
+  return guarded([&] {
+    if (!server) return fail(ICP_ERR_INVALID_ARG, "icp_server_stop: server is NULL");
+    server->impl.stop();
+    return int{ICP_OK};
+  });
+}
+
+ICP_API void icp_server_destroy(icp_server* server) {
+  if (!server) return;
+  try {
+    if (server->impl.in_handler_thread()) {
+      // Called from one of the server's own handlers, whose worker cannot be joined
+      // from itself: a helper thread deletes the server once the handler returns.
+      std::thread([server] { delete server; }).detach();
+      return;
+    }
+    delete server;
+  } catch (...) {
+    // No helper thread could be started: leaking the server is better than a deadlock.
+  }
+}
+
+ICP_API int icp_reply_set(icp_reply* reply, const uint8_t* data, size_t len) {
+  return guarded([&] {
+    if (!reply) return fail(ICP_ERR_INVALID_ARG, "icp_reply_set: reply is NULL");
+    if (!data && len > 0) return fail(ICP_ERR_INVALID_ARG, "icp_reply_set: data is NULL");
+    if (reply->state != icp_reply::State::Empty)
+      return fail(ICP_ERR_STATE, "icp_reply_set: the reply was already set");
+    if (len > reply->max_payload)
+      return fail(ICP_ERR_INVALID_ARG, "icp_reply_set: reply of " + std::to_string(len) +
+                                           " bytes exceeds the maximum of " + std::to_string(reply->max_payload));
+    reply->payload.assign(data, data + len);
+    reply->state = icp_reply::State::Result;
+    return int{ICP_OK};
+  });
+}
+
+ICP_API int icp_reply_error(icp_reply* reply, const char* message) {
+  return guarded([&] {
+    if (!reply) return fail(ICP_ERR_INVALID_ARG, "icp_reply_error: reply is NULL");
+    if (reply->state != icp_reply::State::Empty)
+      return fail(ICP_ERR_STATE, "icp_reply_error: the reply was already set");
+    reply->error = message ? message : "";
+    reply->state = icp_reply::State::Error;
+    return int{ICP_OK};
+  });
+}
+
+// ---- client -----------------------------------------------------------------
+
+ICP_API int icp_client_connect(const char* endpoint, const char* auth_token, int timeout_ms,
+                               icp_client** out) {
+  return guarded([&] {
+    if (!out) return fail(ICP_ERR_INVALID_ARG, "icp_client_connect: out is NULL");
+    *out = nullptr;
+    const auto ep = parse(endpoint);
+    icp::transport::ClientOptions options;
+    options.auth_token = auth_token ? auth_token : "";
+    auto client = std::make_unique<icp_client>();
+    client->impl = icp::transport::Client::connect(*ep, std::move(options), std::chrono::milliseconds(timeout_ms));
+    *out = client.release();
+    return int{ICP_OK};
+  });
+}
+
+ICP_API int icp_client_call(icp_client* client, const char* method, const uint8_t* req, size_t req_len,
+                            uint8_t** resp, size_t* resp_len, int timeout_ms) {
+  return guarded([&] {
+    if (resp) *resp = nullptr;
+    if (resp_len) *resp_len = 0;
+    if (!client) return fail(ICP_ERR_INVALID_ARG, "icp_client_call: client is NULL");
+    if (!resp || !resp_len) return fail(ICP_ERR_INVALID_ARG, "icp_client_call: resp and resp_len are required");
+    if (const int rc = check_request("icp_client_call", method, req, req_len); rc != ICP_OK) return rc;
+
+    auto result = client->impl->call(method, {req, req_len}, std::chrono::milliseconds(timeout_ms));
+    if (result.status != ICP_OK) return fail(result.status, std::move(result.error));
+    if (!result.payload.empty()) {
+      auto* buf = static_cast<uint8_t*>(std::malloc(result.payload.size()));
+      if (!buf) return fail(ICP_ERR_INTERNAL, "icp_client_call: out of memory");
+      std::memcpy(buf, result.payload.data(), result.payload.size());
+      *resp = buf;
+      *resp_len = result.payload.size();
+    }
+    return int{ICP_OK};
+  });
+}
+
+ICP_API int icp_client_notify(icp_client* client, const char* method, const uint8_t* req, size_t req_len) {
+  return guarded([&] {
+    if (!client) return fail(ICP_ERR_INVALID_ARG, "icp_client_notify: client is NULL");
+    if (const int rc = check_request("icp_client_notify", method, req, req_len); rc != ICP_OK) return rc;
+    std::string error;
+    const int rc = client->impl->notify(method, {req, req_len}, &error);
+    return rc == ICP_OK ? rc : fail(rc, std::move(error));
+  });
+}
+
+ICP_API void icp_client_destroy(icp_client* client) {
+  if (!client) return;
+  try {
+    client->impl->close();
+  } catch (...) {
+  }
+  delete client;
+}
+
+// ---- one-line calls -----------------------------------------------------------
+
+ICP_API int icp_call(const char* peer, const char* method, const uint8_t* req, size_t req_len, int timeout_ms,
+                     icp_result_cb on_result, void* user_data) {
+  std::vector<uint8_t> payload;
+  const int status = guarded([&] {
+    if (const int rc = check_request("icp_call", method, req, req_len); rc != ICP_OK) return rc;
+    const auto endpoint = resolve_peer(peer);
+    icp::rpc::ConnectionPool* pool = nullptr;
+    {
+      auto& g = globals();
+      std::lock_guard lock(g.mutex);
+      if (g.shut_down) return fail(ICP_ERR_STATE, "icp_call: icp_shutdown was called");
+      if (!g.pool) g.pool = std::make_unique<icp::rpc::ConnectionPool>();
+      pool = g.pool.get();   // never destroyed: safe to use outside the lock
+    }
+    auto result = pool->call(endpoint, method, {req, req_len}, std::chrono::milliseconds(timeout_ms));
+    if (result.status != ICP_OK) return fail(result.status, std::move(result.error));
+    payload = std::move(result.payload);
+    return int{ICP_OK};
+  });
+  // On the calling thread, outside every lock; icp_last_error() holds the error text.
+  if (on_result) {
+    const bool ok = status == ICP_OK && !payload.empty();
+    on_result(status, ok ? payload.data() : nullptr, ok ? payload.size() : 0, user_data);
+  }
+  return status;
+}
+
+ICP_API int icp_serve(const char* method, icp_handler fn, void* user_data) {
+  return guarded([&] {
+    if (!method) return fail(ICP_ERR_INVALID_ARG, "icp_serve: method is NULL");
+    return serve(icp::rpc::Method{method, fn, user_data, std::nullopt});
+  });
+}
+
+ICP_API int icp_listen(const char* endpoint, int worker_threads) {
+  return guarded([&] {
+    const auto ep = parse(endpoint);
+    auto& g = globals();
+    std::lock_guard lock(g.mutex);
+    if (g.shut_down) return fail(ICP_ERR_STATE, "icp_listen: icp_shutdown was called");
+    if (g.server) return fail(ICP_ERR_STATE, "icp_listen: already listening on " + g.server->endpoint());
+
+    // Methods may be added while the default server runs (icp_serve after icp_listen).
+    auto server = std::make_unique<icp::rpc::Server>(*ep, icp::rpc::ServerOptions{"", true});
+    for (const auto& m : g.pending) server->add(m);
+    server->start(worker_threads);   // on failure the methods stay pending: listen may be retried
+    g.server = std::move(server);
+    g.pending.clear();
+    return int{ICP_OK};
+  });
+}
+
+ICP_API const char* icp_listen_endpoint(void) {
+  auto& g = globals();
+  std::lock_guard lock(g.mutex);
+  return g.server ? g.server->endpoint().c_str() : nullptr;
+}
+
+ICP_API int icp_configure(const char*) {
+  return guarded([] { return fail(ICP_ERR_STATE, "icp_configure: available from Phase 5"); });
+}
+
+ICP_API void icp_shutdown(void) {
+  try {
+    auto& g = globals();
+    icp::rpc::Server* server = nullptr;
+    icp::rpc::ConnectionPool* pool = nullptr;
+    {
+      std::lock_guard lock(g.mutex);
+      if (g.shut_down) return;
+      g.shut_down = true;
+      g.pending.clear();
+      server = g.server.get();   // kept (stopped), so icp_listen_endpoint stays valid
+      pool = g.pool.get();
+    }
+    // Outside the lock: running handlers may still call icp_* functions.
+    if (server) {
+      if (server->in_handler_thread()) {
+        // Called from a handler of the default server, which cannot wait for itself.
+        std::thread([server] {
+          try {
+            server->stop();
+          } catch (...) {
+          }
+        }).detach();
+      } else {
+        server->stop();
+      }
+    }
+    if (pool) pool->close_all();
+  } catch (...) {
+    // icp_shutdown reports nothing; a failure here leaves threads running until exit.
+  }
+}
+
+// ---- typed methods ------------------------------------------------------------
+
+ICP_API int icp_method_signature(const icp_method_desc* desc, uint64_t* out_hash) {
+  return guarded([&] {
+    if (!out_hash) return fail(ICP_ERR_INVALID_ARG, "icp_method_signature: out_hash is NULL");
+    *out_hash = 0;
+    if (!desc) return fail(ICP_ERR_INVALID_ARG, "icp_method_signature: desc is NULL");
+    *out_hash = icp::rpc::describe(*desc, false).signature;
+    return int{ICP_OK};
+  });
+}
+
+ICP_API int icp_server_register_typed(icp_server* server, const icp_method_desc* desc, icp_handler fn,
+                                      void* user_data) {
+  return guarded([&] {
+    if (!server) return fail(ICP_ERR_INVALID_ARG, "icp_server_register_typed: server is NULL");
+    if (!desc) return fail(ICP_ERR_INVALID_ARG, "icp_server_register_typed: desc is NULL");
+    auto typed = icp::rpc::describe(*desc, true);
+    std::string name = typed.method;
+    server->impl.add(icp::rpc::Method{std::move(name), fn, user_data, std::move(typed)});
+    return int{ICP_OK};
+  });
+}
+
+ICP_API int icp_serve_typed(const icp_method_desc* desc, icp_handler fn, void* user_data) {
+  return guarded([&] {
+    if (!desc) return fail(ICP_ERR_INVALID_ARG, "icp_serve_typed: desc is NULL");
+    auto typed = icp::rpc::describe(*desc, true);
+    std::string name = typed.method;
+    return serve(icp::rpc::Method{std::move(name), fn, user_data, std::move(typed)});
+  });
+}
 
 }  // extern "C"

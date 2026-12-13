@@ -1,5 +1,7 @@
 # CMake / vcpkg build output
 /build/
+/build-linux/
+/build-linux-asan/
 /out/
 vcpkg_installed/
 

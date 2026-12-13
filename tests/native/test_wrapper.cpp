@@ -1,0 +1,314 @@
+// Phase 1, task 6: the header-only C++ wrapper icp.hpp. Uses only the public headers
+// and the DLL, like an application would.
+
+#include "icp.hpp"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace std::chrono_literals;
+
+struct MoveResult {
+  int code = 0;
+  double position = 0;
+  MSGPACK_DEFINE(code, position)
+};
+ICP_STRUCT_NAME(MoveResult, "MoveResult");
+
+namespace {
+
+// int Measure(int channel, ref double gain, out string unit) - report Section 22.5
+const icp::Method<int(int, icp::InOut<double>, icp::Out<std::string>)> Measure{
+    "Measure", 1, {"channel", "gain", "unit"}};
+
+const icp::Method<MoveResult(double, double)> MoveTo{"MoveTo", 1, {"target", "speed"}};
+const icp::Method<void(icp::Out<std::vector<double>>, icp::Out<std::map<std::string, int>>)> Snapshot{"Snapshot"};
+
+int measure(int channel, double& gain, std::string& unit) {
+  if (channel == 99) throw std::runtime_error("no channel 99");
+  gain *= 1.5;
+  unit = "mV";
+  return channel * 10;
+}
+
+// The default server exists once per process: every test uses this one.
+const std::string& default_peer() {
+  static const std::string peer = [] {
+    icp::serve("Add", [](int a, int b) { return a + b; });
+    icp::serve("Concat", [](const std::string& a, std::vector<std::string> parts) {
+      std::string out = a;
+      for (const auto& p : parts) out += p;
+      return out;
+    });
+    icp::serve("Fail", [](int) -> int { throw std::runtime_error("sensor 3 is offline"); });
+    icp::serve("Nothing", [] {});
+    icp::serve_raw("Raw", [](std::span<const std::uint8_t> req) {
+      icp::bytes out(req.rbegin(), req.rend());
+      return out;
+    });
+    icp::serve(Measure, measure);
+    icp::serve(MoveTo, [](double target, double speed) { return MoveResult{speed > 0 ? 0 : 1, target}; });
+    icp::serve(Snapshot, [](std::vector<double>& values, std::map<std::string, int>& counts) {
+      values = {1.5, 2.5};
+      counts = {{"ok", 3}};
+    });
+    icp::listen("tcp://127.0.0.1:0");
+    return icp::listen_endpoint();
+  }();
+  return peer;
+}
+
+}  // namespace
+
+// ---- dynamic calls ---------------------------------------------------------------------------
+
+TEST(Wrapper, OneLineCall) {
+  EXPECT_EQ(icp::call<int>(default_peer(), "Add", 2, 3), 5);
+  EXPECT_EQ(icp::call<std::string>(default_peer(), "Concat", std::string("a"),
+                                   std::vector<std::string>{"b", "c"}),
+            "abc");
+  icp::call(default_peer(), "Nothing");   // void
+}
+
+TEST(Wrapper, RemoteErrorBecomesException) {
+  try {
+    icp::call<int>(default_peer(), "Fail", 1);
+    FAIL() << "no exception";
+  } catch (const icp::remote_error& ex) {
+    EXPECT_STREQ(ex.what(), "sensor 3 is offline");
+    EXPECT_EQ(ex.status(), ICP_ERR_REMOTE);
+  }
+}
+
+TEST(Wrapper, WrongArgumentsAreReported) {
+  try {
+    icp::call<int>(default_peer(), "Add", 2);   // one argument short
+    FAIL() << "no exception";
+  } catch (const icp::remote_error& ex) {
+    EXPECT_NE(std::string(ex.what()).find("expects 2 argument"), std::string::npos) << ex.what();
+  }
+  try {
+    icp::call<int>(default_peer(), "Add", std::string("x"), 3);
+    FAIL() << "no exception";
+  } catch (const icp::remote_error& ex) {
+    EXPECT_NE(std::string(ex.what()).find("argument 1 has the wrong type"), std::string::npos) << ex.what();
+  }
+}
+
+TEST(Wrapper, OtherFailuresCarryTheirStatus) {
+  try {
+    icp::call<int>(default_peer(), "Missing");
+    FAIL() << "no exception";
+  } catch (const icp::remote_error&) {
+    FAIL() << "not a remote error";
+  } catch (const icp::error& ex) {
+    EXPECT_EQ(ex.status(), ICP_ERR_NOT_FOUND);
+  }
+  EXPECT_THROW(icp::call<std::string>(default_peer(), "Add", 1, 2), icp::error);   // reply is not a string
+  try {
+    icp::call<std::string>(default_peer(), "Add", 1, 2);
+  } catch (const icp::error& ex) {
+    EXPECT_EQ(ex.status(), ICP_ERR_PROTOCOL);
+  }
+}
+
+TEST(Wrapper, RawBytes) {
+  const icp::bytes req = {1, 2, 3};
+  EXPECT_EQ(icp::call_raw(default_peer(), "Raw", req), (icp::bytes{3, 2, 1}));
+}
+
+TEST(Wrapper, Proxy) {
+  const auto dev = icp::proxy(default_peer(), 2000);
+  EXPECT_EQ(dev.call<int>("Add", 40, 2), 42);
+  EXPECT_EQ(dev.timeout_ms(), 2000);
+}
+
+// ---- typed methods ---------------------------------------------------------------------------
+
+TEST(Wrapper, MethodDescriptorMatchesTheGoldenHash) {
+  // Same value as the C API test (Signature.CanonicalTextAndGoldenHash): the wrapper builds
+  // the same descriptor from the C++ types.
+  EXPECT_EQ(Measure.signature(), 0x32ca1932fce7092full);
+  const auto& d = Measure.desc();
+  ASSERT_EQ(d.param_count, 3u);
+  EXPECT_STREQ(d.params[1].name, "gain");
+  EXPECT_EQ(d.params[1].dir, ICP_DIR_INOUT);
+  EXPECT_EQ(d.params[2].type, ICP_T_STRING);
+  EXPECT_EQ(d.result.type, ICP_T_I32);
+}
+
+TEST(Wrapper, TypeMapping) {
+  const icp::Method<void(std::int64_t, std::uint32_t, std::uint64_t, float, bool, std::vector<double>,
+                         std::map<std::string, int>, icp::bytes, MoveResult, std::vector<MoveResult>, short)>
+      m{"Types"};
+  const auto& p = m.desc().params;
+  EXPECT_EQ(p[0].type, ICP_T_I64);
+  EXPECT_EQ(p[1].type, ICP_T_I64);
+  EXPECT_EQ(p[2].type, ICP_T_U64);
+  EXPECT_EQ(p[3].type, ICP_T_F64);
+  EXPECT_EQ(p[4].type, ICP_T_BOOL);
+  EXPECT_EQ(p[5].type, ICP_T_ARRAY);
+  EXPECT_EQ(p[5].elem_type, ICP_T_F64);
+  EXPECT_EQ(p[6].type, ICP_T_MAP);
+  EXPECT_EQ(p[7].type, ICP_T_BYTES);
+  EXPECT_EQ(p[8].type, ICP_T_STRUCT);
+  EXPECT_STREQ(p[8].type_name, "MoveResult");
+  EXPECT_EQ(p[9].elem_type, ICP_T_STRUCT);
+  EXPECT_EQ(p[10].type, ICP_T_I32);
+  EXPECT_STREQ(p[0].name, "p1");
+  EXPECT_EQ(m.desc().result.type, ICP_T_VOID);
+
+  using Bad = icp::Method<int(int)>;
+  EXPECT_THROW(Bad("Bad", 1, {"a", "b"}), icp::error);   // two names for one parameter
+}
+
+TEST(Wrapper, CopyInCopyOut) {
+  double gain = 2.0;
+  std::string unit;
+  const int code = Measure.call(default_peer(), 3, gain, unit);
+  EXPECT_EQ(code, 30);
+  EXPECT_DOUBLE_EQ(gain, 3.0);   // in/out: changed by the server
+  EXPECT_EQ(unit, "mV");         // out: written by the server
+}
+
+TEST(Wrapper, FailedTypedCallLeavesArgumentsUnchanged) {
+  double gain = 2.0;
+  std::string unit = "unchanged";
+  EXPECT_THROW(Measure.call(default_peer(), 99, gain, unit), icp::remote_error);
+  EXPECT_DOUBLE_EQ(gain, 2.0);
+  EXPECT_EQ(unit, "unchanged");
+}
+
+TEST(Wrapper, SignatureMismatchIsAProtocolError) {
+  // A caller built against version 2 of Measure.
+  const icp::Method<int(int, icp::InOut<double>, icp::Out<std::string>)> MeasureV2{"Measure", 2};
+  double gain = 2.0;
+  std::string unit;
+  try {
+    MeasureV2.call(default_peer(), 1, gain, unit);
+    FAIL() << "no exception";
+  } catch (const icp::error& ex) {
+    EXPECT_EQ(ex.status(), ICP_ERR_PROTOCOL);
+    EXPECT_NE(std::string(ex.what()).find("signature mismatch"), std::string::npos) << ex.what();
+  }
+  EXPECT_DOUBLE_EQ(gain, 2.0);
+}
+
+TEST(Wrapper, StructsAndContainers) {
+  const MoveResult r = MoveTo.call(default_peer(), 12.5, 100.0);
+  EXPECT_EQ(r.code, 0);
+  EXPECT_DOUBLE_EQ(r.position, 12.5);
+
+  std::vector<double> values;
+  std::map<std::string, int> counts;
+  Snapshot.call(default_peer(), values, counts);
+  EXPECT_EQ(values, (std::vector<double>{1.5, 2.5}));
+  EXPECT_EQ(counts.at("ok"), 3);
+}
+
+TEST(Wrapper, TimeoutPerMethod) {
+  EXPECT_EQ(Measure.timeout_ms(), icp::kDefaultCallTimeoutMs);
+  const auto quick = Measure.with_timeout(250);
+  EXPECT_EQ(quick.timeout_ms(), 250);
+  EXPECT_EQ(quick.signature(), Measure.signature());
+  double gain = 1.0;
+  std::string unit;
+  EXPECT_EQ(quick.call(default_peer(), 1, gain, unit), 10);
+}
+
+// ---- level 2 objects ----------------------------------------------------------------------------
+
+TEST(Wrapper, ServerAndClientObjects) {
+  icp::Server server("tcp://127.0.0.1:0", "secret");
+  std::atomic<int> notified{0};
+  server.on("Add", [](int a, int b) { return a + b; })
+      .on(Measure, measure)
+      .on("Tick", [&](int n) { notified += n; })
+      .on_raw("Raw", [](std::span<const std::uint8_t> req) { return icp::bytes(req.begin(), req.end()); });
+  EXPECT_EQ(server.endpoint(), "");
+  server.start(2);
+  ASSERT_NE(server.endpoint(), "");
+
+  EXPECT_THROW(server.on("Late", [] {}), icp::error);   // after start
+
+  icp::Client client(server.endpoint(), "secret");
+  EXPECT_EQ(client.call<int>("Add", 20, 22), 42);
+  double gain = 4.0;
+  std::string unit;
+  EXPECT_EQ(Measure.call(client, 2, gain, unit), 20);
+  EXPECT_DOUBLE_EQ(gain, 6.0);
+  client.notify("Tick", 5);
+  for (int i = 0; i < 200 && notified < 5; ++i) std::this_thread::sleep_for(5ms);
+  EXPECT_EQ(notified.load(), 5);
+
+  icp::Client moved = std::move(client);   // handles move, the old object is empty
+  EXPECT_EQ(moved.call<int>("Add", 1, 1), 2);
+  EXPECT_EQ(client.handle(), nullptr);
+
+  try {
+    icp::Client intruder(server.endpoint(), "guess");
+    FAIL() << "connected without the token";
+  } catch (const icp::error& ex) {
+    EXPECT_EQ(ex.status(), ICP_ERR_AUTH);
+  }
+  server.stop();
+  EXPECT_THROW(moved.call<int>("Add", 1, 1), icp::error);
+}
+
+TEST(Wrapper, DuplicateRegistrationThrows) {
+  icp::Server server("tcp://127.0.0.1:0");
+  server.on("Add", [](int a, int b) { return a + b; });
+  try {
+    server.on("Add", [](int a) { return a; });
+    FAIL() << "no exception";
+  } catch (const icp::error& ex) {
+    EXPECT_EQ(ex.status(), ICP_ERR_INVALID_ARG);
+  }
+  EXPECT_THROW(icp::Server("not an endpoint"), icp::error);
+}
+
+TEST(Wrapper, ClientTimeout) {
+  icp::Server server("tcp://127.0.0.1:0");
+  server.on("Sleep", [](int ms) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    return ms;
+  });
+  server.start();
+  icp::Client client(server.endpoint());
+  client.set_timeout(50);
+  try {
+    client.call<int>("Sleep", 300);
+    FAIL() << "no timeout";
+  } catch (const icp::error& ex) {
+    EXPECT_EQ(ex.status(), ICP_ERR_TIMEOUT);
+  }
+  client.set_timeout(2000);
+  EXPECT_EQ(client.call<int>("Sleep", 1), 1);
+}
+
+// ---- latency ------------------------------------------------------------------------------------
+
+TEST(Wrapper, TypedCallLatency) {
+  double gain = 1.0;
+  std::string unit;
+  for (int i = 0; i < 500; ++i) Measure.call(default_peer(), 1, gain, unit);
+  std::vector<double> us;
+  for (int i = 0; i < 3000; ++i) {
+    gain = 1.0;
+    const auto t0 = std::chrono::steady_clock::now();
+    Measure.call(default_peer(), 1, gain, unit);
+    us.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
+  }
+  std::sort(us.begin(), us.end());
+  std::printf("[ latency  ] typed Measure call through icp.hpp: p50 %.0f us, p99 %.0f us\n", us[us.size() / 2],
+              us[us.size() * 99 / 100]);
+}

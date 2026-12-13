@@ -3,9 +3,11 @@
 One native DLL (`icpservice.dll`) that lets C#, C++ and Python programs call each other's
 functions across processes, on one PC or a local network, built on Asio.
 
-Status: **Phase 0 (setup and evaluation)**. The DLL currently exposes only `icp_version` and
-`icp_last_error`; the build, the three language bindings and the tests are in place so that
-Phase 1 (native MVP) can start. Design and plan: [`Doc/`](Doc/).
+Status: **Phase 1 (native MVP)**. The DLL serves and calls methods over TCP and Windows named
+pipes, with a C interface (`icpservice.h`) and a header-only C++ wrapper (`icp.hpp`). The C# and
+Python bindings follow in Phase 2; today they load the library and report its version. It builds
+and is tested on Windows x64 and Linux x64. Design and plan: [`Doc/`](Doc/); decisions and open
+points of Phase 1: [`Doc/Phase1_C_API.md`](Doc/Phase1_C_API.md).
 
 ## Repository layout
 
@@ -13,12 +15,15 @@ Phase 1 (native MVP) can start. Design and plan: [`Doc/`](Doc/).
 |---|---|
 | `native/include/` | Public C interface `icpservice.h` and C++ wrapper `icp.hpp` |
 | `native/src/` | DLL implementation |
-| `tests/native/` | GoogleTest tests (C interface, Asio and msgpack toolchain check) |
+| `tests/native/` | GoogleTest tests (framing, transport, dispatch, C interface, C++ wrapper) |
 | `python/` | Python binding (`ctypes`) and its tests |
 | `dotnet/` | C# binding `IcpService.Net` (P/Invoke) and its xUnit tests |
-| `Doc/` | Analysis report, development plan, Phase 0 evaluation plan |
+| `samples/cpp/measure/` | C++ server and client of a typed method |
+| `bench/` | Benchmark against the M0 frameworks; results in `bench/RESULTS.md` |
+| `eval/` | Phase 0 evaluation of Ice, eCAL and gRPC |
+| `Doc/` | Analysis report, development plan, Phase 0 evaluation, Phase 1 decisions |
 
-Folders from the report's Section 13.1 that are not here yet (`idl/`, `tools/`, `samples/`,
+Folders from the report's Section 13.1 that are not here yet (`idl/`, `tools/`,
 `tests/integration/`, `tests/fuzz/`) are added in the phase that first needs them.
 
 ## Prerequisites (Windows x64)
@@ -39,6 +44,22 @@ ctest --preset release              # C++, Python and C# tests
 
 The DLL is written to `build/bin/Release/icpservice.dll`. The Python and C# tests load it through
 the `ICPSERVICE_DLL` environment variable, which `ctest` sets.
+
+## Linux x64
+
+Needs GCC 13 or Clang 17 or newer, CMake 3.25 or newer, Ninja, a vcpkg clone in `VCPKG_ROOT`,
+and for the binding tests Python 3.11+ and the .NET 10 SDK. Named pipes (`pipe://`) are Windows
+only; on Linux they fail with `ICP_ERR_INVALID_ARG` until the Unix domain socket transport of
+Phase 6.
+
+```bash
+cmake --preset linux-x64
+cmake --build --preset linux-release      # build-linux/bin/Release/libicpservice.so
+ctest --preset linux-release
+
+# Native tests under AddressSanitizer and UndefinedBehaviorSanitizer (as in CI)
+cmake --preset linux-asan && cmake --build --preset linux-asan && ctest --preset linux-asan
+```
 
 ## Branches
 
