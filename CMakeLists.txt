@@ -1,0 +1,66 @@
+cmake_minimum_required(VERSION 3.25)
+
+project(IcpService VERSION 0.0.1 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+# All executables and DLLs land in one folder per configuration (build/bin/<Config>),
+# so test programs find icpservice.dll without copying.
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
+
+option(ICP_BUILD_TESTS "Build and register the native, Python and .NET tests" ON)
+
+find_package(asio CONFIG REQUIRED)
+find_package(msgpack-cxx CONFIG REQUIRED)
+
+# ---- native DLL ------------------------------------------------------------
+add_library(icpservice SHARED
+  native/src/c_api.cpp
+)
+target_include_directories(icpservice PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/native/include>
+)
+# Settings shared by every target that uses Asio (Windows 10 or later).
+set(ICP_ASIO_DEFINITIONS ASIO_STANDALONE ASIO_NO_DEPRECATED _WIN32_WINNT=0x0A00)
+
+target_compile_definitions(icpservice PRIVATE
+  ICP_BUILD ICP_VERSION_STRING="${PROJECT_VERSION}" ${ICP_ASIO_DEFINITIONS}
+)
+target_link_libraries(icpservice PRIVATE asio::asio msgpack-cxx)
+if(MSVC)
+  target_compile_options(icpservice PRIVATE /W4 /permissive- /utf-8)
+endif()
+
+# ---- tests -----------------------------------------------------------------
+if(ICP_BUILD_TESTS)
+  enable_testing()
+  add_subdirectory(tests/native)
+
+  # Python binding test (ctypes): loads the freshly built DLL.
+  find_package(Python3 3.11 COMPONENTS Interpreter)
+  if(Python3_FOUND)
+    add_test(NAME python.version
+      COMMAND ${Python3_EXECUTABLE} -I -m unittest discover -s tests -t . -v
+      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/python)
+    set_tests_properties(python.version PROPERTIES ENVIRONMENT
+      "ICPSERVICE_DLL=$<TARGET_FILE:icpservice>;ICP_EXPECTED_VERSION=${PROJECT_VERSION}")
+  else()
+    message(WARNING "Python 3.11+ not found: Python tests are skipped")
+  endif()
+
+  # .NET binding test (P/Invoke): xUnit project, loads the freshly built DLL.
+  find_program(DOTNET_EXECUTABLE dotnet)
+  if(DOTNET_EXECUTABLE)
+    add_test(NAME dotnet.version
+      COMMAND ${DOTNET_EXECUTABLE} test ${CMAKE_CURRENT_SOURCE_DIR}/dotnet/IcpService.Net.Tests
+              -c $<CONFIG> --nologo)
+    set_tests_properties(dotnet.version PROPERTIES ENVIRONMENT
+      "ICPSERVICE_DLL=$<TARGET_FILE:icpservice>;ICP_EXPECTED_VERSION=${PROJECT_VERSION}")
+  else()
+    message(WARNING "dotnet not found: .NET tests are skipped")
+  endif()
+endif()

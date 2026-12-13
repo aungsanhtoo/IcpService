@@ -1,0 +1,23 @@
+# CMake / vcpkg build output
+/build/
+/out/
+vcpkg_installed/
+
+# Visual Studio
+.vs/
+*.user
+
+# .NET
+bin/
+obj/
+TestResults/
+
+# Python
+__pycache__/
+*.egg-info/
+/python/build/
+/python/dist/
+/python/icpservice/icpservice.dll
+
+# Office lock files
+~$*

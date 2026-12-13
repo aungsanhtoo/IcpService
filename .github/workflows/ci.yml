@@ -1,0 +1,40 @@
+name: ci
+
+on:
+  push:
+    branches: [main, "phase*/**"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Prepare vcpkg
+        shell: pwsh
+        run: |
+          # The runner image ships a vcpkg clone; fetch so the builtin-baseline commit is present.
+          git -C "$env:VCPKG_INSTALLATION_ROOT" fetch --quiet origin
+          "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Configure
+        run: cmake --preset windows-x64
+
+      - name: Build
+        run: cmake --build --preset release
+
+      - name: Test (C++, Python, C#)
+        run: ctest --preset release

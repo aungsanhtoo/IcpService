@@ -1,0 +1,11 @@
+{
+  "name": "icpservice",
+  "version-string": "0.0.1",
+  "description": "Cross-language IPC service for C#, C++ and Python",
+  "dependencies": [
+    "asio",
+    "msgpack",
+    "gtest"
+  ],
+  "builtin-baseline": "d07e37a8b507a250a09696253b41e1a82df0240e"
+}
