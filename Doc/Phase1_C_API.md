@@ -270,8 +270,9 @@ sample run over a pipe (`sample.cpp.measure.pipe`).
    on Windows (about 2 s).
 7. **Peer names** of pipe sessions include the client's process id, for logs:
    `pipe://Name (pid 1234)`.
-8. **Linux:** `pipe://` returns `ICP_ERR_INVALID_ARG` there for now. Unix domain sockets are the
-   natural counterpart; to be decided with the Linux build (task 9).
+8. **Linux:** `pipe://` returns `ICP_ERR_INVALID_ARG` there, with "named pipes are only
+   available on Windows". Unix domain sockets come with the public release (Phase 6, report
+   Section 17.7); see task 9.
 9. **Measured:** 64-byte echo, Release, about 73–76 us p50 over a pipe against 97–117 us over TCP
    loopback in the same runs (one outlier run of 176 us).
 
@@ -295,3 +296,31 @@ sample run over a pipe (`sample.cpp.measure.pipe`).
    what the benchmark reaches (at most 8 waiting requests); an option comes when a user needs
    one.
 
+## Linux build and CI: decisions from task 9
+
+1. **CI:** besides `windows-x64`, a `linux-x64` job on Ubuntu 24.04 (GCC 13) runs two presets:
+   `linux-release` (all tests: native, samples, Python and C#) and `linux-asan` (native tests
+   and samples under AddressSanitizer and UndefinedBehaviorSanitizer, leak checks on). The
+   binding tests are left out of the sanitizer run: the sanitizer runtime cannot be loaded
+   into Python or .NET after they start.
+2. **Presets:** `linux-x64` uses Ninja Multi-Config, so output lands in
+   `build-linux/bin/<Config>` as on Windows; `linux-debug`, `linux-release`, `linux-asan` build
+   and test. `ICP_SANITIZE` (for example `address,undefined` or `thread`) works with any
+   GCC/Clang build.
+3. **Exported symbols:** everything is compiled with hidden visibility, so `libicpservice.so`
+   exports only the `ICP_API` functions, like the DLL. Without this, the core linked statically
+   into the tests would also be exported from the library, and ELF symbol interposition would
+   make the library use the test program's copies of its own globals. The library is linked
+   with `--no-undefined`, so a missing symbol fails the build, not the first load.
+4. **Warnings:** `icp_warnings()` sets `/W4` (MSVC) or `-Wall -Wextra -Wpedantic` (GCC/Clang)
+   on our own targets. Both builds are free of warnings.
+5. **Pipes:** stay Windows only in Phase 1 (decision above, task 7 item 8). A Linux test
+   checks that `pipe://` is refused with a clear message on the server and client paths.
+6. **Found by the sanitizers:** validation of method descriptions read the `icp_type`,
+   `icp_param_dir` and `icp_pass_mode` fields as C++ enums before checking them; an
+   out-of-range value from C, C# or Python is undefined behaviour there. They are now read as
+   their stored `int`. A ThreadSanitizer run (`-DICP_SANITIZE=thread`) of all native tests
+   reported no data races; it is not in CI, because GCC 13's TSan needs address-space
+   randomization turned down on newer kernels.
+7. **Measured on Linux:** the latency numbers above are from Windows. On Linux the tests pass,
+   but WSL timings are not representative; Linux benchmarks come with the Phase 6 work.

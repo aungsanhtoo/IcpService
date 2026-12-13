@@ -260,4 +260,28 @@ TEST(Pipe, Latency) {
               us[us.size() * 99 / 100]);
 }
 
+#else  // not Windows
+
+// Named pipes are Windows only. Until the AF_UNIX transport (Phase 6), pipe:// is refused
+// with a clear message on every path.
+
+#include "icpservice.h"
+
+#include <gtest/gtest.h>
+
+#include <string>
+
+TEST(Pipe, RefusedOutsideWindows) {
+  icp_server* server = nullptr;
+  EXPECT_EQ(icp_server_create("pipe://IcpService.Test", nullptr, &server), ICP_OK);   // parsed, not opened
+  EXPECT_EQ(icp_server_start(server, 1), ICP_ERR_INVALID_ARG);
+  EXPECT_NE(std::string(icp_last_error()).find("only available on Windows"), std::string::npos) << icp_last_error();
+  icp_server_destroy(server);
+
+  icp_client* client = nullptr;
+  EXPECT_EQ(icp_client_connect("pipe://IcpService.Test", nullptr, 1000, &client), ICP_ERR_INVALID_ARG);
+  EXPECT_EQ(client, nullptr);
+  EXPECT_NE(std::string(icp_last_error()).find("only available on Windows"), std::string::npos) << icp_last_error();
+}
+
 #endif  // _WIN32

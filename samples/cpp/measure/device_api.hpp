@@ -13,7 +13,7 @@
 struct MoveResult {
   int code = 0;          // 0 = reached the target
   double position = 0;   // final position in mm
-  MSGPACK_DEFINE(code, position);
+  MSGPACK_DEFINE(code, position)
 };
 ICP_STRUCT_NAME(MoveResult, "MoveResult");
 

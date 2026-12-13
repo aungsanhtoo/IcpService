@@ -126,7 +126,7 @@ T unpack(std::span<const std::uint8_t> data) {
 // ---- struct names for typed methods --------------------------------------------------
 
 // A struct used in an icp::Method needs a name that is the same in every language:
-//   struct MoveResult { int code; double position; MSGPACK_DEFINE(code, position); };
+//   struct MoveResult { int code; double position; MSGPACK_DEFINE(code, position) };
 //   ICP_STRUCT_NAME(MoveResult, "MoveResult");     // at global scope
 template <typename T>
 struct type_name;

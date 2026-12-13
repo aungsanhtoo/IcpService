@@ -20,7 +20,7 @@ using namespace std::chrono_literals;
 struct MoveResult {
   int code = 0;
   double position = 0;
-  MSGPACK_DEFINE(code, position);
+  MSGPACK_DEFINE(code, position)
 };
 ICP_STRUCT_NAME(MoveResult, "MoveResult");
 

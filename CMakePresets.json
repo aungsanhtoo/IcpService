@@ -10,11 +10,30 @@
       "binaryDir": "${sourceDir}/build",
       "toolchainFile": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
       "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" }
+    },
+    {
+      "name": "linux-x64",
+      "displayName": "Linux x64 (Ninja Multi-Config, vcpkg manifest)",
+      "description": "GCC or Clang with Ninja. VCPKG_ROOT must point to a vcpkg clone.",
+      "generator": "Ninja Multi-Config",
+      "binaryDir": "${sourceDir}/build-linux",
+      "toolchainFile": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" }
+    },
+    {
+      "name": "linux-asan",
+      "inherits": "linux-x64",
+      "displayName": "Linux x64 with AddressSanitizer and UndefinedBehaviorSanitizer",
+      "binaryDir": "${sourceDir}/build-linux-asan",
+      "cacheVariables": { "ICP_SANITIZE": "address,undefined" }
     }
   ],
   "buildPresets": [
     { "name": "debug",   "configurePreset": "windows-x64", "configuration": "Debug" },
-    { "name": "release", "configurePreset": "windows-x64", "configuration": "Release" }
+    { "name": "release", "configurePreset": "windows-x64", "configuration": "Release" },
+    { "name": "linux-debug",   "configurePreset": "linux-x64", "configuration": "Debug" },
+    { "name": "linux-release", "configurePreset": "linux-x64", "configuration": "Release" },
+    { "name": "linux-asan",    "configurePreset": "linux-asan", "configuration": "Debug" }
   ],
   "testPresets": [
     {
@@ -28,6 +47,30 @@
       "configurePreset": "windows-x64",
       "configuration": "Release",
       "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "linux-debug",
+      "configurePreset": "linux-x64",
+      "configuration": "Debug",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "linux-release",
+      "configurePreset": "linux-x64",
+      "configuration": "Release",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "linux-asan",
+      "description": "The binding tests load the library into Python and .NET, which the sanitizer runtime does not support: native tests and samples only.",
+      "configurePreset": "linux-asan",
+      "configuration": "Debug",
+      "output": { "outputOnFailure": true },
+      "filter": { "exclude": { "name": "^(python|dotnet)[.]" } },
+      "environment": {
+        "ASAN_OPTIONS": "detect_leaks=1:strict_string_checks=1:detect_stack_use_after_return=1",
+        "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"
+      }
     }
   ]
 }

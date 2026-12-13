@@ -18,9 +18,7 @@ add_executable(icp_native_tests
 target_link_libraries(icp_native_tests PRIVATE
   icpservice icp_core GTest::gtest_main
 )
-if(MSVC)
-  target_compile_options(icp_native_tests PRIVATE /W4 /utf-8 $<$<COMPILE_LANGUAGE:CXX>:/permissive->)
-endif()
+icp_warnings(icp_native_tests)
 target_compile_definitions(icp_native_tests PRIVATE
   ICP_EXPECTED_VERSION="${PROJECT_VERSION}" ${ICP_ASIO_DEFINITIONS}
 )
@@ -32,16 +30,12 @@ gtest_discover_tests(icp_native_tests DISCOVERY_MODE PRE_TEST)
 # runs each test in a separate process.
 add_executable(icp_shutdown_tests test_shutdown.cpp crash_handler_win.cpp)
 target_link_libraries(icp_shutdown_tests PRIVATE icpservice GTest::gtest_main)
-if(MSVC)
-  target_compile_options(icp_shutdown_tests PRIVATE /W4 /utf-8 /permissive-)
-endif()
+icp_warnings(icp_shutdown_tests)
 gtest_discover_tests(icp_shutdown_tests DISCOVERY_MODE PRE_TEST)
 
 # The C++ wrapper icp.hpp, used like an application uses it: public headers and the
 # DLL only. Its own program, because it starts the process-wide default server.
 add_executable(icp_wrapper_tests test_wrapper.cpp crash_handler_win.cpp)
 target_link_libraries(icp_wrapper_tests PRIVATE icpservice GTest::gtest_main)
-if(MSVC)
-  target_compile_options(icp_wrapper_tests PRIVATE /W4 /utf-8 /permissive-)
-endif()
+icp_warnings(icp_wrapper_tests)
 gtest_discover_tests(icp_wrapper_tests DISCOVERY_MODE PRE_TEST)

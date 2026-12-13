@@ -20,11 +20,38 @@ option(ICP_BUILD_TESTS "Build and register the native, Python and .NET tests" ON
 option(ICP_BUILD_SAMPLES "Build the samples" ON)
 option(ICP_BUILD_BENCH "Build the benchmark program (bench/)" ON)
 
+# The shared library exports only the C functions marked ICP_API (icpservice.h). On Linux
+# this also keeps the internal core private: the tests link the core statically as well,
+# and exported copies would otherwise replace the library's own (ELF symbol interposition).
+set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+set(CMAKE_C_VISIBILITY_PRESET hidden)
+set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
+
+# Sanitizers (GCC/Clang), e.g. -DICP_SANITIZE=address,undefined: preset linux-asan.
+set(ICP_SANITIZE "" CACHE STRING "Sanitizers for GCC/Clang builds, e.g. address,undefined")
+if(ICP_SANITIZE AND NOT MSVC)
+  add_compile_options(-fsanitize=${ICP_SANITIZE} -fno-omit-frame-pointer -fno-sanitize-recover=all)
+  add_link_options(-fsanitize=${ICP_SANITIZE})
+endif()
+
+# Warnings for our own targets (not for dependencies).
+function(icp_warnings target)
+  if(MSVC)
+    target_compile_options(${target} PRIVATE /W4 /utf-8 $<$<COMPILE_LANGUAGE:CXX>:/permissive->)
+  else()
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
+endfunction()
+
 find_package(asio CONFIG REQUIRED)
 find_package(msgpack-cxx CONFIG REQUIRED)
+find_package(Threads REQUIRED)
 
-# Settings shared by every target that uses Asio (Windows 10 or later).
-set(ICP_ASIO_DEFINITIONS ASIO_STANDALONE ASIO_NO_DEPRECATED _WIN32_WINNT=0x0A00)
+# Settings shared by every target that uses Asio (on Windows: Windows 10 or later).
+set(ICP_ASIO_DEFINITIONS ASIO_STANDALONE ASIO_NO_DEPRECATED)
+if(WIN32)
+  list(APPEND ICP_ASIO_DEFINITIONS _WIN32_WINNT=0x0A00)
+endif()
 
 # ---- internal core (static) --------------------------------------------------
 # Everything except the exported C functions. Linked into the DLL and into the unit
@@ -47,11 +74,9 @@ target_include_directories(icp_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/native/include
 )
 target_compile_definitions(icp_core PUBLIC ${ICP_ASIO_DEFINITIONS})
-target_link_libraries(icp_core PUBLIC asio::asio msgpack-cxx)
+target_link_libraries(icp_core PUBLIC asio::asio msgpack-cxx Threads::Threads)
 set_target_properties(icp_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
-if(MSVC)
-  target_compile_options(icp_core PRIVATE /W4 /permissive- /utf-8)
-endif()
+icp_warnings(icp_core)
 
 # ---- native DLL ------------------------------------------------------------
 add_library(icpservice SHARED
@@ -66,8 +91,9 @@ target_compile_definitions(icpservice PRIVATE
 target_link_libraries(icpservice PRIVATE icp_core)
 # icp.hpp, the header-only C++ wrapper, packs values with msgpack-cxx (header-only).
 target_link_libraries(icpservice INTERFACE msgpack-cxx)
-if(MSVC)
-  target_compile_options(icpservice PRIVATE /W4 /permissive- /utf-8)
+icp_warnings(icpservice)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_link_options(icpservice PRIVATE LINKER:--no-undefined)   # fail at link time, not load time
 endif()
 
 # ---- samples ---------------------------------------------------------------
@@ -80,9 +106,7 @@ endif()
 if(ICP_BUILD_BENCH)
   add_executable(icp_bench bench/cpp/icp_bench.cpp)
   target_link_libraries(icp_bench PRIVATE icpservice)
-  if(MSVC)
-    target_compile_options(icp_bench PRIVATE /W4 /permissive- /utf-8)
-  endif()
+  icp_warnings(icp_bench)
 endif()
 
 # ---- tests -----------------------------------------------------------------

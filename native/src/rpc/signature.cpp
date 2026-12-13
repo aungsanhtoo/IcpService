@@ -4,6 +4,7 @@
 
 #include "protocol/frame.hpp"
 
+#include <cstring>
 #include <stdexcept>
 
 namespace icp::rpc {
@@ -22,7 +23,18 @@ std::string checked_name(const char* name, std::size_t max_len, const std::strin
   return s;
 }
 
-const char* type_word(icp_type t) {
+// The enum fields of a description come from C, C# or Python and may hold any int. Reading
+// an out-of-range value as the C++ enum type is undefined behaviour, so validation reads the
+// stored int instead (the C enums are int-sized).
+template <typename Enum>
+int raw(const Enum& field) {
+  static_assert(sizeof(Enum) == sizeof(int), "C enums in icpservice.h are int-sized");
+  int value;
+  std::memcpy(&value, &field, sizeof value);
+  return value;
+}
+
+const char* type_word(int t) {
   switch (t) {
     case ICP_T_VOID: return "void";
     case ICP_T_BOOL: return "bool";
@@ -40,7 +52,7 @@ const char* type_word(icp_type t) {
   return nullptr;
 }
 
-const char* dir_word(icp_param_dir d) {
+const char* dir_word(int d) {
   switch (d) {
     case ICP_DIR_IN: return "in";
     case ICP_DIR_OUT: return "out";
@@ -49,7 +61,7 @@ const char* dir_word(icp_param_dir d) {
   return nullptr;
 }
 
-const char* pass_suffix(icp_pass_mode p) {
+const char* pass_suffix(int p) {
   switch (p) {
     case ICP_PASS_VALUE: return "";
     case ICP_PASS_REMOTE_REF: return " ref";
@@ -61,24 +73,26 @@ const char* pass_suffix(icp_pass_mode p) {
 
 // "<type>[ <pass>]" for a parameter or the result. 'what' names it in errors.
 std::string type_text(const icp_param_desc& p, bool is_result, const std::string& what) {
-  const char* word = type_word(p.type);
-  if (!word) invalid(what + ": unknown type " + std::to_string(static_cast<int>(p.type)));
-  if (p.type == ICP_T_VOID && !is_result) invalid(what + ": a parameter cannot be void");
+  const int type = raw(p.type);
+  const char* word = type_word(type);
+  if (!word) invalid(what + ": unknown type " + std::to_string(type));
+  if (type == ICP_T_VOID && !is_result) invalid(what + ": a parameter cannot be void");
 
   std::string text = word;
-  if (p.type == ICP_T_ARRAY) {
-    const char* elem = type_word(p.elem_type);
-    if (!elem || p.elem_type == ICP_T_VOID)
-      invalid(what + ": invalid array element type " + std::to_string(static_cast<int>(p.elem_type)));
+  if (type == ICP_T_ARRAY) {
+    const int elem_type = raw(p.elem_type);
+    const char* elem = type_word(elem_type);
+    if (!elem || elem_type == ICP_T_VOID)
+      invalid(what + ": invalid array element type " + std::to_string(elem_type));
     text += "<";
     text += elem;
     text += ">";
-  } else if (p.type == ICP_T_STRUCT || p.type == ICP_T_OBJECT) {
+  } else if (type == ICP_T_STRUCT || type == ICP_T_OBJECT) {
     text += ":" + checked_name(p.type_name, kMaxTypeName, what + ": type_name");
   }
 
-  const char* pass = pass_suffix(p.pass);
-  if (!pass) invalid(what + ": unknown passing mode " + std::to_string(static_cast<int>(p.pass)));
+  const char* pass = pass_suffix(raw(p.pass));
+  if (!pass) invalid(what + ": unknown passing mode " + std::to_string(raw(p.pass)));
   return text + pass;
 }
 
@@ -110,8 +124,8 @@ std::string canonical_signature(const icp_method_desc& desc) {
     const icp_param_desc& p = desc.params[i];
     const std::string what = method + " parameter " + std::to_string(i + 1);
     checked_name(p.name, kMaxTypeName, what + ": name");
-    const char* dir = dir_word(p.dir);
-    if (!dir) invalid(what + ": unknown direction " + std::to_string(static_cast<int>(p.dir)));
+    const char* dir = dir_word(raw(p.dir));
+    if (!dir) invalid(what + ": unknown direction " + std::to_string(raw(p.dir)));
     const std::string type = type_text(p, false, what);
 
     if (p.optional) {
