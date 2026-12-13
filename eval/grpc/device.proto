@@ -1,0 +1,23 @@
+// M0 test case: int Measure(int channel, ref double gain, out string unit).
+// Protobuf has no ref/out parameters: gain goes in the request and comes back in the
+// reply; each language's client wraps the call into the ref/out shape (see the programs).
+syntax = "proto3";
+
+package eval;
+
+option csharp_namespace = "GrpcEval";
+
+service Device {
+  rpc Measure(MeasureRequest) returns (MeasureReply);
+}
+
+message MeasureRequest {
+  int32 channel = 1;
+  double gain = 2;
+}
+
+message MeasureReply {
+  int32 code = 1;
+  double gain = 2;   // updated gain (the "ref" parameter)
+  string unit = 3;   // the "out" parameter
+}

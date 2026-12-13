@@ -1,0 +1,6 @@
+{
+  "name": "grpc-eval",
+  "version-string": "0.0.1",
+  "dependencies": ["grpc", "protobuf"],
+  "builtin-baseline": "d07e37a8b507a250a09696253b41e1a82df0240e"
+}
