@@ -1,0 +1,17 @@
+; Exports of the eCAL C API used by the C# evaluation program.
+; vcpkg builds eCAL as static libraries only, so this DLL links eCAL statically
+; and re-exports the needed C functions under the name ecal_core_c.dll.
+LIBRARY ecal_core_c
+EXPORTS
+    eCAL_Initialize
+    eCAL_Finalize
+    eCAL_Ok
+    eCAL_Malloc
+    eCAL_Free
+    eCAL_ServiceServer_New
+    eCAL_ServiceServer_Delete
+    eCAL_ServiceServer_SetMethodCallback
+    eCAL_ServiceClient_New
+    eCAL_ServiceClient_Delete
+    eCAL_ServiceClient_IsConnected
+    eCAL_ServiceClient_CallWithResponse
