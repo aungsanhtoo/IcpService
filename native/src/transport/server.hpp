@@ -51,6 +51,7 @@ class Server : public std::enable_shared_from_this<Server> {
 
   struct Impl;
   void accept_next();
+  void accept_next_pipe();
   void on_session(std::shared_ptr<Session> session);
   void on_frame(const std::shared_ptr<Session>& session, protocol::Frame&& frame);
 

@@ -14,6 +14,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <future>
 #include <span>
 #include <string>
@@ -315,14 +316,46 @@ TEST(Rpc, FailedStartCanBeRetried) {
   icp_server_destroy(second);
 }
 
-TEST(Rpc, NamedPipesAreNotSupportedYet) {
+#ifdef _WIN32
+TEST(Rpc, NamedPipeThroughTheCApi) {
+  const std::string endpoint = "pipe://IcpService.RpcTest." + std::to_string(std::random_device{}());
   icp_server* s = nullptr;
-  ASSERT_EQ(icp_server_create("pipe://IcpService.Test", nullptr, &s), ICP_OK);
-  EXPECT_EQ(icp_server_start(s, 0), ICP_ERR_INVALID_ARG);
+  ASSERT_EQ(icp_server_create(endpoint.c_str(), "secret", &s), ICP_OK);
+  Fn handler = echo;
+  ASSERT_EQ(icp_server_register(s, "Echo", trampoline, &handler), ICP_OK);
+  ASSERT_EQ(icp_server_start(s, 0), ICP_OK) << icp_last_error();
+  EXPECT_EQ(std::string(icp_server_endpoint(s)), endpoint);
+
+  TestClient c(endpoint, "secret");
+  ASSERT_EQ(c.status, ICP_OK) << c.error;
+  const Bytes req = {1, 2, 3};
+  EXPECT_EQ(c.call("Echo", req).data, req);
+
+  TestClient wrong(endpoint, "guess");
+  EXPECT_EQ(wrong.status, ICP_ERR_AUTH) << wrong.error;
+
+  // One-line call over the pipe, through the connection pool.
+  // (The pool connects without a token before Phase 5, so this server has none.)
+  icp_server* open_server = nullptr;
+  const std::string open_endpoint = endpoint + ".Open";
+  ASSERT_EQ(icp_server_create(open_endpoint.c_str(), nullptr, &open_server), ICP_OK);
+  ASSERT_EQ(icp_server_register(open_server, "Echo", trampoline, &handler), ICP_OK);
+  ASSERT_EQ(icp_server_start(open_server, 0), ICP_OK) << icp_last_error();
+  Bytes got;
+  const int rc = icp_call(open_endpoint.c_str(), "Echo", req.data(), req.size(), 2000,
+                          [](int, const uint8_t* data, size_t len, void* ud) {
+                            if (data) static_cast<Bytes*>(ud)->assign(data, data + len);
+                          },
+                          &got);
+  EXPECT_EQ(rc, ICP_OK) << icp_last_error();
+  EXPECT_EQ(got, req);
+
+  icp_server_destroy(open_server);
   icp_server_destroy(s);
-  icp_client* c = nullptr;
-  EXPECT_EQ(icp_client_connect("pipe://IcpService.Test", nullptr, 100, &c), ICP_ERR_INVALID_ARG);
+  icp_client* none = nullptr;
+  EXPECT_EQ(icp_client_connect(endpoint.c_str(), nullptr, 500, &none), ICP_ERR_DISCONNECTED);
 }
+#endif
 
 TEST(Rpc, StopWaitsForRunningHandlers) {
   TestServer s;

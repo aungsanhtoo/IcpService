@@ -34,6 +34,7 @@ add_library(icp_core STATIC
   native/src/transport/io_runtime.cpp
   native/src/transport/server.cpp
   native/src/transport/client.cpp
+  native/src/transport/pipe.cpp
   native/src/rpc/signature.cpp
   native/src/rpc/msgpack_scan.cpp
   native/src/rpc/worker_pool.cpp
@@ -92,6 +93,12 @@ if(ICP_BUILD_TESTS)
         COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/samples/cpp/measure/run_demo.py
                 $<TARGET_FILE:measure_server> $<TARGET_FILE:measure_client>)
       set_tests_properties(sample.cpp.measure PROPERTIES TIMEOUT 120)
+      if(WIN32)
+        add_test(NAME sample.cpp.measure.pipe
+          COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/samples/cpp/measure/run_demo.py
+                  $<TARGET_FILE:measure_server> $<TARGET_FILE:measure_client> pipe://IcpService.Sample.Measure)
+        set_tests_properties(sample.cpp.measure.pipe PROPERTIES TIMEOUT 120)
+      endif()
     endif()
   else()
     message(WARNING "Python 3.11+ not found: Python tests are skipped")

@@ -2,6 +2,8 @@
 
 #include "server.hpp"
 
+#include "transport/pipe.hpp"
+
 #include <asio/ip/tcp.hpp>
 #include <asio/steady_timer.hpp>
 #include <asio/strand.hpp>
@@ -36,7 +38,20 @@ Frame error_frame(std::uint64_t request_id, int code, std::string message) {
 
 struct Server::Impl {
   explicit Impl(asio::io_context& io) : acceptor(asio::make_strand(io)) {}
-  tcp::acceptor acceptor;
+
+  // On the acceptor's strand: no accept is in flight afterwards.
+  void close_listeners() {
+    std::error_code ignored;
+    acceptor.close(ignored);
+#ifdef _WIN32
+    if (pipe) pipe->close();
+#endif
+  }
+
+  tcp::acceptor acceptor;   // its strand also serializes the pipe listener
+#ifdef _WIN32
+  std::shared_ptr<PipeListener> pipe;
+#endif
 };
 
 std::shared_ptr<Server> Server::create(Endpoint endpoint, ServerOptions options,
@@ -53,14 +68,31 @@ Server::Server(Endpoint endpoint, ServerOptions options, std::shared_ptr<IoRunti
 Server::~Server() { stop(); }
 
 void Server::start(RequestHandler handler) {
-  if (endpoint_.kind != Endpoint::Kind::Tcp)
-    throw TransportError(ICP_ERR_INVALID_ARG, "named pipes are not supported yet: " + endpoint_.to_string());
+#ifndef _WIN32
+  if (endpoint_.kind == Endpoint::Kind::Pipe)
+    throw TransportError(ICP_ERR_INVALID_ARG, "named pipes are only available on Windows: " + endpoint_.to_string());
+#endif
   {
     std::lock_guard lock(mutex_);
     if (started_ || stopped_) throw TransportError(ICP_ERR_STATE, "server already started or stopped");
     started_ = true;
   }
   handler_ = std::move(handler);
+
+#ifdef _WIN32
+  if (endpoint_.kind == Endpoint::Kind::Pipe) {
+    impl_->pipe = PipeListener::create(runtime_->context(), impl_->acceptor.get_executor(), endpoint_.pipe_name);
+    try {
+      impl_->pipe->open();
+    } catch (...) {
+      std::lock_guard lock(mutex_);
+      started_ = false;   // may be retried, like a TCP port in use
+      throw;
+    }
+    asio::post(impl_->acceptor.get_executor(), [self = shared_from_this()] { self->accept_next_pipe(); });
+    return;
+  }
+#endif
 
   std::error_code ec;
   tcp::resolver resolver(runtime_->context());
@@ -108,6 +140,28 @@ void Server::accept_next() {
     }
     self->accept_next();   // keep accepting after a failed accept too
   });
+}
+
+void Server::accept_next_pipe() {
+#ifdef _WIN32
+  impl_->pipe->async_accept([weak = weak_from_this()](std::error_code ec, std::optional<PipeStream> stream,
+                                                      std::string peer) {
+    auto self = weak.lock();
+    if (!self) return;
+    if (ec == asio::error::operation_aborted || !self->impl_->pipe->is_open()) return;
+    if (!ec) {
+      self->on_session(std::make_shared<StreamSession<PipeStream>>(std::move(*stream), std::move(peer),
+                                                                   self->options_.max_payload));
+      return self->accept_next_pipe();
+    }
+    // A client that left during connect, or no new instance could be created: try again
+    // shortly instead of spinning.
+    auto timer = std::make_shared<asio::steady_timer>(self->impl_->acceptor.get_executor(), std::chrono::milliseconds(20));
+    timer->async_wait([timer, weak](std::error_code) {
+      if (auto s = weak.lock(); s && s->impl_->pipe->is_open()) s->accept_next_pipe();
+    });
+  });
+#endif
 }
 
 void Server::on_session(std::shared_ptr<Session> session) {
@@ -188,24 +242,13 @@ void Server::stop() {
   auto& acceptor = impl_->acceptor;
   if (runtime_->in_io_thread()) {
     // Waiting here could block the only thread that runs the strand: post instead.
-    if (auto keep = weak_from_this().lock()) {
-      asio::post(acceptor.get_executor(), [&acceptor, keep] {
-        std::error_code ignored;
-        acceptor.close(ignored);
-      });
-    } else {
-      // Destructor running on an I/O thread: close on the acceptor's own strand, which
-      // keeps the acceptor alive until then.
-      asio::post(acceptor.get_executor(), [impl = impl_] {
-        std::error_code ignored;
-        impl->acceptor.close(ignored);
-      });
-    }
+    // The posted function keeps the listeners alive until it runs (also when called
+    // from the destructor).
+    asio::post(acceptor.get_executor(), [impl = impl_] { impl->close_listeners(); });
   } else {
     std::promise<void> done;
-    asio::post(acceptor.get_executor(), [&acceptor, &done] {
-      std::error_code ignored;
-      acceptor.close(ignored);
+    asio::post(acceptor.get_executor(), [impl = impl_, &done] {
+      impl->close_listeners();
       done.set_value();
     });
     done.get_future().wait();

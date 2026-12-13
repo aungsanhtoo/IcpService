@@ -95,7 +95,8 @@ typedef int (*icp_handler)(const uint8_t* req, size_t req_len, icp_reply* reply,
 /* Create a server for an endpoint:
      "tcp://127.0.0.1:5555"   TCP (use 0.0.0.0 or an address to accept other PCs)
      "tcp://127.0.0.1:0"      TCP on a free port; read it with icp_server_endpoint
-     "pipe://IcpService.Name" Windows named pipe \\.\pipe\IcpService.Name
+     "pipe://IcpService.Name" Windows named pipe \\.\pipe\IcpService.Name: this PC
+                              only, and only the same Windows user may connect
    auth_token: shared secret every client must present, or NULL / "" for none. */
 ICP_API int icp_server_create(const char* endpoint, const char* auth_token,
                               icp_server** out);

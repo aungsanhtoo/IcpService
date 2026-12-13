@@ -1,7 +1,9 @@
 """Runs the Measure sample: starts measure_server on a free port, runs measure_client
 against it, then stops the server. Used by ctest (sample.cpp.measure).
 
-    python run_demo.py <measure_server.exe> <measure_client.exe>
+    python run_demo.py <measure_server.exe> <measure_client.exe> [endpoint]
+
+The endpoint defaults to tcp://127.0.0.1:0 (a free port); pipe://Name works the same way.
 """
 import subprocess
 import sys
@@ -9,7 +11,8 @@ import sys
 
 def main() -> int:
     server_exe, client_exe = sys.argv[1], sys.argv[2]
-    server = subprocess.Popen([server_exe, "tcp://127.0.0.1:0"], stdin=subprocess.PIPE,
+    endpoint = sys.argv[3] if len(sys.argv) > 3 else "tcp://127.0.0.1:0"
+    server = subprocess.Popen([server_exe, endpoint], stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, text=True)
     try:
         line = server.stdout.readline().strip()   # "listening on tcp://127.0.0.1:<port>"

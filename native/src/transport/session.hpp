@@ -3,7 +3,7 @@
 // All work of a session runs on its strand (the executor of its stream), so reads,
 // writes and close never race. send() and close() may be called from any thread.
 // Session is the interface used by servers and clients; StreamSession implements it
-// for any Asio stream (TCP socket now, Windows named pipe in task 7).
+// for any Asio stream (TCP socket, Windows named pipe).
 #pragma once
 
 #include "protocol/frame.hpp"
@@ -64,6 +64,15 @@ class Session : public std::enable_shared_from_this<Session> {
   std::uint32_t max_payload_;
 };
 
+// True for a normal end of the stream: EOF on a socket, a closed pipe on Windows.
+inline bool is_end_of_stream(const std::error_code& ec) {
+#ifdef _WIN32
+  constexpr int kErrorBrokenPipe = 109;   // ERROR_BROKEN_PIPE: the other end closed the pipe
+  if (ec.value() == kErrorBrokenPipe && ec.category() == asio::error::get_system_category()) return true;
+#endif
+  return ec == asio::error::eof;
+}
+
 template <typename Stream>
 class StreamSession final : public Session {
  public:
@@ -108,7 +117,7 @@ class StreamSession final : public Session {
 
   void read_header() {
     asio::async_read(stream_, asio::buffer(header_), [self = self_ptr()](std::error_code ec, std::size_t) {
-      if (ec) return self->do_close(ec == asio::error::eof ? "peer closed the connection" : ec.message());
+      if (ec) return self->do_close(is_end_of_stream(ec) ? "peer closed the connection" : ec.message());
       if (const auto e = protocol::decode_header(self->header_, self->current_, self->max_payload());
           e != protocol::Error::None)
         return self->do_close(std::string("protocol error: ") + protocol::to_string(e));

@@ -2,6 +2,8 @@
 
 #include "client.hpp"
 
+#include "transport/pipe.hpp"
+
 #include <asio/connect.hpp>
 #include <asio/ip/tcp.hpp>
 #include <asio/strand.hpp>
@@ -47,23 +49,20 @@ CallResult from_error_frame(const Frame& frame) {
 
 }  // namespace
 
-std::shared_ptr<Client> Client::connect(const Endpoint& endpoint, ClientOptions options,
-                                        std::chrono::milliseconds timeout,
-                                        std::shared_ptr<IoRuntime> runtime) {
-  if (endpoint.kind != Endpoint::Kind::Tcp)
-    throw TransportError(ICP_ERR_INVALID_ARG, "named pipes are not supported yet: " + endpoint.to_string());
-  const auto deadline = deadline_after(timeout);
-  const std::string target = endpoint.to_string();
+namespace {
 
-  // 1. Resolve and connect the socket.
+// Opens a TCP connection within the deadline. Throws TransportError.
+std::shared_ptr<Session> connect_tcp(const Endpoint& endpoint, const std::string& target,
+                                     std::optional<Clock::time_point> deadline, IoRuntime& runtime,
+                                     std::uint32_t max_payload) {
   std::error_code ec;
-  tcp::resolver resolver(runtime->context());
+  tcp::resolver resolver(runtime.context());
   const auto results = resolver.resolve(endpoint.host, std::to_string(endpoint.port),
                                         tcp::resolver::numeric_service, ec);
   if (ec || results.empty())
     throw TransportError(ICP_ERR_INVALID_ARG, "cannot resolve '" + endpoint.host + "': " + ec.message());
 
-  auto socket = std::make_shared<tcp::socket>(asio::make_strand(runtime->context()));
+  auto socket = std::make_shared<tcp::socket>(asio::make_strand(runtime.context()));
   auto connected = std::make_shared<std::promise<std::error_code>>();
   auto connected_future = connected->get_future();
   asio::post(socket->get_executor(), [socket, results, connected] {
@@ -82,11 +81,33 @@ std::shared_ptr<Client> Client::connect(const Endpoint& endpoint, ClientOptions 
   if (const auto e = connected_future.get())
     throw TransportError(ICP_ERR_DISCONNECTED, "cannot connect to " + target + ": " + e.message());
   socket->set_option(tcp::no_delay(true), ec);
+  return std::make_shared<StreamSession<tcp::socket>>(std::move(*socket), target, max_payload);
+}
 
-  // 2. Start the session and perform the handshake.
+}  // namespace
+
+std::shared_ptr<Client> Client::connect(const Endpoint& endpoint, ClientOptions options,
+                                        std::chrono::milliseconds timeout,
+                                        std::shared_ptr<IoRuntime> runtime) {
+  const auto deadline = deadline_after(timeout);
+  const std::string target = endpoint.to_string();
+
+  // 1. Open the stream.
+  std::shared_ptr<Session> session;
+  if (endpoint.kind == Endpoint::Kind::Pipe) {
+#ifdef _WIN32
+    session = std::make_shared<StreamSession<PipeStream>>(
+        connect_pipe(runtime->context(), endpoint.pipe_name, deadline), target, options.max_payload);
+#else
+    throw TransportError(ICP_ERR_INVALID_ARG, "named pipes are only available on Windows: " + target);
+#endif
+  } else {
+    session = connect_tcp(endpoint, target, deadline, *runtime, options.max_payload);
+  }
+
   auto client = std::shared_ptr<Client>(new Client(runtime, std::move(options), target));
-  client->session_ = std::make_shared<StreamSession<tcp::socket>>(std::move(*socket), target,
-                                                                  client->options_.max_payload);
+  client->session_ = std::move(session);
+  // 2. Start the session and perform the handshake.
   client->handshake_ = std::make_shared<Promise>();
   auto handshake_future = client->handshake_->get_future();
 

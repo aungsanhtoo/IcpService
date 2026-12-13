@@ -245,3 +245,34 @@ the public headers and the DLL. Sample: `samples/cpp/measure` (run by ctest as `
 
 Not yet in the wrapper: optional parameters (the C interface supports them), asynchronous calls
 (Phase 3) and proxies generated from a definition file (Phase 2).
+
+## Named pipes: decisions from task 7
+
+`native/src/transport/pipe.*` (Windows only), used by the same server, client and session code as
+TCP: handshake, token, framing and every function above work unchanged with `pipe://Name`
+(`\.\pipe\Name`). Tested in `tests/native/test_pipe.cpp`, `Rpc.NamedPipeThroughTheCApi`, and the
+sample run over a pipe (`sample.cpp.measure.pipe`).
+
+1. **Only the same user.** The pipe's DACL grants access to the user running the server and to
+   SYSTEM, nothing else (checked by a test that reads the DACL back). Other users get
+   `ICP_ERR_AUTH` ("access denied") before any byte is exchanged. A service running as another
+   account will need a configurable DACL (Phase 5, security).
+2. **This PC only.** `PIPE_REJECT_REMOTE_CLIENTS`: pipe access over the network (SMB) is refused.
+3. **No squatting.** The first instance is created with `FILE_FLAG_FIRST_PIPE_INSTANCE`: if another
+   process already owns the name, `icp_server_start` fails with "the name is already in use"
+   instead of sharing it. The server then always keeps one instance waiting, so the name never
+   disappears while it runs.
+4. **No impersonation.** Clients open the pipe with `SECURITY_IDENTIFICATION`: a server can
+   identify a client but cannot act with its rights.
+5. **Still a token.** The handshake with the auth token runs over pipes as over TCP. Open point
+   for Phase 5: a client does not check who runs the server, so a process of the same user that
+   creates the name before the real server could receive the client's token.
+6. **Busy and missing pipes.** When every instance is in use, the client waits for one within its
+   timeout. A missing pipe is reported at once (`ICP_ERR_DISCONNECTED`), unlike a refused TCP port
+   on Windows (about 2 s).
+7. **Peer names** of pipe sessions include the client's process id, for logs:
+   `pipe://Name (pid 1234)`.
+8. **Linux:** `pipe://` returns `ICP_ERR_INVALID_ARG` there for now. Unix domain sockets are the
+   natural counterpart; to be decided with the Linux build (task 9).
+9. **Measured:** 64-byte echo, Release, about 73–76 us p50 over a pipe against 97–117 us over TCP
+   loopback in the same runs (one outlier run of 176 us).
