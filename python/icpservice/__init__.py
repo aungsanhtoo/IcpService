@@ -46,7 +46,7 @@ def _load() -> ctypes.CDLL:
 
 
 def version() -> str:
-    """Version of the loaded icpservice.dll, for example '0.0.1'."""
+    """Version of the loaded icpservice.dll, for example '0.1.0'."""
     return _load().icp_version().decode("utf-8")
 
 

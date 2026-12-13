@@ -1,0 +1,67 @@
+# Phase 1: C interface design (task 1, for review)
+
+The header is [`native/include/icpservice.h`](../native/include/icpservice.h). It follows the
+Analysis Report: Section 7 (handle API), 21.5 (one-line calls), 22.3 (typed methods) and 5.1
+(wire protocol). Reviewing the header is part of milestone M1.
+
+## What is in the header
+
+| Group | Functions | Level | Implemented in |
+|---|---|---|---|
+| Basics | `icp_version`, `icp_last_error`, `icp_set_logger`, `icp_buffer_free` | 1 | Phase 1 |
+| Server | `icp_server_create`, `_register`, `_start`, `_endpoint`, `_stop`, `_destroy`, `icp_reply_set`, `icp_reply_error` | 2 | Phase 1 |
+| Client | `icp_client_connect`, `_call`, `_notify`, `_destroy` | 2 | Phase 1 |
+| One-line | `icp_call`, `icp_serve`, `icp_listen`, `icp_shutdown` | 3 | Phase 1 |
+| One-line | `icp_configure` (peer names from a file) | 3 | Phase 5 |
+| Typed | `icp_method_signature`, `icp_server_register_typed`, `icp_serve_typed` | 2/3 | Phase 1 (end) to Phase 2 |
+
+Not in the header yet, added later by appending: `icp_client_call_async` and async handlers
+(Phase 3), `icp_describe` (Phase 2), remote references, cancellation and the call context
+(Phase 3), security options (Phase 5).
+
+## Decisions that differ from or add to the report draft
+
+1. **`icp_call` is blocking, with the result delivered by callback.** The report (21.5) says the
+   result is valid only during the callback, but not on which thread it runs. Here it runs on the
+   calling thread before `icp_call` returns. That keeps the bindings simple: no thread hop, no
+   lifetime problem for `user_data`. An asynchronous variant follows in Phase 3.
+2. **`peer` may be an endpoint.** `icp_call("tcp://127.0.0.1:5555", ...)` works without a
+   configuration file, so Phase 1 to 4 need no `icp_configure`. Peer names come with Phase 5.
+3. **New `icp_listen(endpoint, worker_threads)`.** The report has `icp_serve` for the default
+   server but no way to say where it listens. `icp_listen` starts it; methods served later are
+   added while it runs.
+4. **New `icp_server_endpoint`.** Returns the actual endpoint, so tests and samples can bind to
+   port 0 and let the system choose a free port. This avoids port clashes in CI.
+5. **New status `ICP_ERR_STATE`** for calls in the wrong state (register on a stopped default
+   server, call after `icp_shutdown`, `icp_configure` before Phase 5). The report's codes keep
+   their numbers.
+6. **`icp_set_logger` gets `min_level`**, so the DLL can skip formatting messages nobody reads.
+7. **New `icp_method_signature`.** Every binding needs the same signature hash (Section 22.4);
+   computing it in the DLL means one implementation instead of three.
+8. **`icp_serve_typed`** is the typed form of `icp_serve`, for the default server.
+9. **Handler return value.** `ICP_OK` after `icp_reply_set` or `icp_reply_error`; any other value
+   without a reply sends a generic error. The report did not define this.
+10. **Explicit enum values** for `icp_type`, `icp_param_dir`, `icp_pass_mode` and `icp_log_level`,
+    because C# and Python copy them as numbers.
+
+## Rules the bindings rely on
+
+- Buffers passed in are copied before the function returns. Buffers from `icp_client_call` are
+  freed with `icp_buffer_free`; `icp_call` needs no freeing at all.
+- `req` in a handler and `data` in a result callback are valid only during the callback.
+- Handlers run on DLL worker threads. A handler that makes a blocking call back into the same
+  process with only one worker thread deadlocks; the default is 2 workers.
+- `user_data` must stay valid until the server is destroyed (handlers) or the call returns
+  (`icp_call`).
+- No exception leaves a function: every export catches all exceptions and returns
+  `ICP_ERR_INTERNAL` with the text in `icp_last_error`.
+
+## Open points for the reviewer
+
+1. Default worker threads: 2 (report Section 9.1 says 2–4).
+2. Should `icp_client_call` keep its buffer-returning form, or should it also deliver by callback
+   like `icp_call`? Keeping both costs little; removing one is easier before v1.0 than after.
+3. Wire protocol version 1 has no handshake frame layout yet. Proposal for task 2: the client sends
+   a Handshake frame (type 6) with a MessagePack map `{ "v": 1, "token": "...", "name": "..." }`,
+   the server answers with `{ "v": 1 }` or an Error frame. Wrong token gives `ICP_ERR_AUTH`.
+4. Maximum frame size: fixed at 64 MB in Phase 1, configurable later.

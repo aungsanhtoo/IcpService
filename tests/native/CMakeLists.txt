@@ -3,12 +3,14 @@ find_package(GTest CONFIG REQUIRED)
 add_executable(icp_native_tests
   test_version.cpp
   test_dependencies.cpp
+  test_c_api.cpp
+  test_header_c.c
 )
 target_link_libraries(icp_native_tests PRIVATE
   icpservice asio::asio msgpack-cxx GTest::gtest_main
 )
 if(MSVC)
-  target_compile_options(icp_native_tests PRIVATE /W4 /permissive- /utf-8)
+  target_compile_options(icp_native_tests PRIVATE /W4 /utf-8 $<$<COMPILE_LANGUAGE:CXX>:/permissive->)
 endif()
 target_compile_definitions(icp_native_tests PRIVATE
   ICP_EXPECTED_VERSION="${PROJECT_VERSION}" ${ICP_ASIO_DEFINITIONS}

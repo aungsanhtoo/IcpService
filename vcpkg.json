@@ -1,6 +1,6 @@
 {
   "name": "icpservice",
-  "version-string": "0.0.1",
+  "version-string": "0.1.0",
   "description": "Cross-language IPC service for C#, C++ and Python",
   "dependencies": [
     "asio",

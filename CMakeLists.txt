@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(IcpService VERSION 0.0.1 LANGUAGES CXX)
+project(IcpService VERSION 0.1.0 LANGUAGES C CXX)
+
+# C is used only to check that icpservice.h compiles as plain C.
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
