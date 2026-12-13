@@ -112,10 +112,12 @@ ICP_API int icp_server_start(icp_server* server, int worker_threads);
    Static for the server's lifetime; never free it. NULL if not started. */
 ICP_API const char* icp_server_endpoint(icp_server* server);
 
-/* Stop accepting, finish running handlers, close connections. Idempotent. */
+/* Stop accepting, close connections, drop requests still queued and wait for running
+   handlers. Idempotent. Fails with ICP_ERR_STATE inside one of the server's handlers. */
 ICP_API int icp_server_stop(icp_server* server);
 
-/* Stop if needed and release the server. NULL is allowed. */
+/* Stop if needed and release the server. NULL is allowed. Inside one of the server's
+   own handlers the release happens on a helper thread once that handler returns. */
 ICP_API void icp_server_destroy(icp_server* server);
 
 /* Set the result payload (copied). Call at most once per handler invocation. */
@@ -130,7 +132,8 @@ ICP_API int icp_reply_error(icp_reply* reply, const char* message);
 
 typedef struct icp_client icp_client;   /* opaque */
 
-/* Connect to a server endpoint (see icp_server_create) within timeout_ms. */
+/* Connect to a server endpoint (see icp_server_create) within timeout_ms.
+   In this function and icp_client_call, a negative timeout_ms waits without limit. */
 ICP_API int icp_client_connect(const char* endpoint, const char* auth_token,
                                int timeout_ms, icp_client** out);
 

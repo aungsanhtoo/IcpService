@@ -116,3 +116,50 @@ Implemented in `native/src/transport/` (endpoint, io_runtime, session, server, c
 8. **Measured:** 64-byte echo over loopback, Release, about 80 us p50 and 190 us p99 (target
    150 us p50). This is the transport alone; dispatch to handlers (task 4) adds to it.
 
+
+## Dispatch and typed methods: decisions from task 4
+
+Implemented in `native/src/rpc/` (signature, msgpack_scan, worker_pool, server) and in the
+server, reply and client functions of `c_api.cpp`. Tested in `tests/native/test_signature.cpp`
+and `tests/native/test_rpc.cpp`, through the DLL.
+
+1. **Handlers run on a worker pool**, 2 threads by default (`worker_threads` 0), at most 256.
+   The method is looked up on the I/O thread; an unknown method is answered at once with
+   `ICP_ERR_NOT_FOUND`, even while every worker is busy.
+2. **Handler results.** A reply set with `icp_reply_set` or `icp_reply_error` is sent whatever
+   the handler returns. `ICP_OK` without a reply sends an empty result (a void method); any other
+   status without a reply sends `ICP_ERR_REMOTE` with the status in the text. A reply can be set
+   once; a second `icp_reply_set` or `icp_reply_error` returns `ICP_ERR_STATE`. A reply above the
+   maximum payload is refused at `icp_reply_set`, inside the handler.
+3. **Stop.** `icp_server_stop` stops accepting, closes connections, drops requests still waiting
+   for a worker (their callers get `ICP_ERR_DISCONNECTED`) and waits for running handlers.
+   A stopped server cannot be started again. Inside one of its own handlers, stop returns
+   `ICP_ERR_STATE`, because it would wait for itself; `icp_server_destroy` there is allowed and
+   completes on a helper thread after the handler returns.
+4. **A failed start can be retried**, for example when the port was still in use.
+5. **Signature hash: FNV-1a 64 over a canonical text**, for example
+   `Measure@1(in i32,inout f64,out string)->i32` gives `0x32ca1932fce7092f`. The text format is
+   described in `native/src/rpc/signature.hpp`, so another implementation can reproduce it; the
+   bindings call `icp_method_signature` instead. Not part of the hash: parameter names (renaming
+   is harmless) and optional parameters, so adding an optional parameter at the end keeps old
+   callers working. Optional parameters must be `in` and come last.
+6. **Typed request check.** Before the handler runs, the DLL checks that the request is the map
+   `{ "sig", "a" }`, that the hash matches and that the argument count is between the required and
+   the total number of `in` and `in/out` parameters. Failures return `ICP_ERR_PROTOCOL` with a
+   clear text ("signature mismatch for 'Measure' version 1 ... caller 0x..., server 0x...").
+   The check walks the MessagePack bytes without decoding them: no memory is allocated, whatever
+   the payload claims. Unknown keys are skipped.
+7. **Copy-in, copy-out on the wire.** The handler reads `a` and replies `{ "r": result, "o": [out
+   and in/out values] }`. Writing the values back into the caller's variables is the job of the
+   C++ wrapper (task 6) and the bindings.
+8. **Only passing by value in Phase 1.** `icp_method_signature` accepts every passing mode, but
+   `icp_server_register_typed` refuses the others until their phases.
+9. **One name, one method.** Typed and untyped methods share the registry; two versions of one
+   method under the same name are not possible yet.
+10. **Measured:** 64-byte echo through the C API with dispatch to a worker, Release: about 91–94 us
+    p50 and 210–320 us p99, against about 90–119 us p50 for the transport alone in the same runs.
+    Handing off to a worker costs only a few microseconds.
+
+Open point: there is no limit yet on requests waiting for a worker. A client that sends faster
+than the handlers finish makes the queue grow; a limit with an "overloaded" error comes with the
+benchmark work (task 8).

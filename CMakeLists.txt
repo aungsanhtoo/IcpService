@@ -33,6 +33,10 @@ add_library(icp_core STATIC
   native/src/transport/io_runtime.cpp
   native/src/transport/server.cpp
   native/src/transport/client.cpp
+  native/src/rpc/signature.cpp
+  native/src/rpc/msgpack_scan.cpp
+  native/src/rpc/worker_pool.cpp
+  native/src/rpc/server.cpp
 )
 target_include_directories(icp_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/native/src

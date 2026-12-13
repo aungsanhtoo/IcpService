@@ -6,6 +6,8 @@ add_executable(icp_native_tests
   test_c_api.cpp
   test_frame.cpp
   test_transport.cpp
+  test_signature.cpp
+  test_rpc.cpp
   test_header_c.c
   crash_handler_win.cpp
 )
