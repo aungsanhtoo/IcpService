@@ -1,16 +1,799 @@
-// icp.hpp - header-only C++ wrapper over the C interface.
-// Exceptions are used only on the C++ side, never across the DLL boundary.
-// Phase 0 skeleton: version only; client, server, icp::call and icp::serve follow in Phase 1.
+// icp.hpp - header-only C++ wrapper over the C interface (report Sections 8.1, 21, 22, 24).
+//
+// Exceptions are used only on the C++ side; nothing but C types crosses the DLL
+// boundary, so the application may use another compiler than the DLL. Needs
+// msgpack-cxx (header-only) for packing values.
+//
+// Level 3, one-line calls through the process-wide connection pool:
+//
+//   int sum = icp::call<int>("tcp://127.0.0.1:5555", "Add", 2, 3);
+//   icp::serve("Add", [](int a, int b) { return a + b; });
+//   icp::listen("tcp://127.0.0.1:5555");
+//
+// Typed methods with in, out and in/out parameters (copy-in, copy-out, report 22):
+//
+//   // shared by caller and server
+//   inline const icp::Method<int(int, icp::InOut<double>, icp::Out<std::string>)>
+//       Measure{"Measure", 1, {"channel", "gain", "unit"}};
+//
+//   icp::serve(Measure, [](int channel, double& gain, std::string& unit) { ...; return 0; });
+//   int code = Measure.call(peer, 1, gain, unit);   // gain and unit written after return
+//
+// Level 2 objects (icp::Client, icp::Server) give control over connections, tokens
+// and threads; they release their handles in the destructor.
+//
+// Wire conventions:
+//   dynamic call (icp::call, Server::on with a plain function):
+//       request  MessagePack array of the arguments    reply  the result value
+//   typed call (icp::Method):
+//       request  { "sig": hash, "a": [in and in/out] }  reply  { "r": result, "o": [out and in/out] }
 #pragma once
 
 #include "icpservice.h"
 
+#include <msgpack.hpp>
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <span>
+#include <stdexcept>
 #include <string>
+#include <string_view>
+#include <tuple>
+#include <type_traits>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace icp {
 
-inline std::string version() { return icp_version(); }
+using bytes = std::vector<std::uint8_t>;
 
+inline constexpr int kDefaultCallTimeoutMs = 5000;
+inline constexpr int kDefaultConnectTimeoutMs = 3000;
+
+inline std::string version() { return icp_version(); }
 inline std::string last_error() { return icp_last_error(); }
+
+// ---- errors ------------------------------------------------------------------------
+
+// Any failure; status() is the icp_status code (ICP_ERR_TIMEOUT, ICP_ERR_NOT_FOUND, ...).
+class error : public std::runtime_error {
+ public:
+  error(int status, const std::string& message) : std::runtime_error(message), status_(status) {}
+  int status() const noexcept { return status_; }
+
+ private:
+  int status_;
+};
+
+// The remote handler reported an error (ICP_ERR_REMOTE); what() is its text. A C++
+// handler that throws any std::exception sends its what() this way.
+class remote_error : public error {
+ public:
+  explicit remote_error(const std::string& message) : error(ICP_ERR_REMOTE, message) {}
+};
+
+namespace detail {
+
+[[noreturn]] inline void throw_status(int status, std::string message) {
+  if (message.empty()) message = "icpservice error " + std::to_string(status);
+  if (status == ICP_ERR_REMOTE) throw remote_error(message);
+  throw error(status, message);
+}
+
+inline void check(int status) {
+  if (status != ICP_OK) throw_status(status, icp_last_error());
+}
+
+}  // namespace detail
+
+// ---- MessagePack helpers -------------------------------------------------------------
+
+template <typename T>
+bytes pack(const T& value) {
+  msgpack::sbuffer buffer;
+  msgpack::pack(buffer, value);
+  const auto* p = reinterpret_cast<const std::uint8_t*>(buffer.data());
+  return bytes(p, p + buffer.size());
+}
+
+// The arguments as one MessagePack array (request of a dynamic call).
+template <typename... A>
+bytes pack_args(const A&... args) {
+  msgpack::sbuffer buffer;
+  msgpack::packer<msgpack::sbuffer> pk(buffer);
+  pk.pack_array(static_cast<std::uint32_t>(sizeof...(A)));
+  (pk.pack(args), ...);
+  const auto* p = reinterpret_cast<const std::uint8_t*>(buffer.data());
+  return bytes(p, p + buffer.size());
+}
+
+// Reads one value; throws icp::error(ICP_ERR_PROTOCOL) if the bytes do not hold a T.
+template <typename T>
+T unpack(std::span<const std::uint8_t> data) {
+  try {
+    const auto handle = msgpack::unpack(reinterpret_cast<const char*>(data.data()), data.size());
+    return handle.get().as<T>();
+  } catch (const std::exception& ex) {
+    throw error(ICP_ERR_PROTOCOL, std::string("cannot read the reply: ") + ex.what());
+  }
+}
+
+// ---- struct names for typed methods --------------------------------------------------
+
+// A struct used in an icp::Method needs a name that is the same in every language:
+//   struct MoveResult { int code; double position; MSGPACK_DEFINE(code, position); };
+//   ICP_STRUCT_NAME(MoveResult, "MoveResult");     // at global scope
+template <typename T>
+struct type_name;
+
+#define ICP_STRUCT_NAME(Type, Name)                 \
+  template <>                                       \
+  struct icp::type_name<Type> {                     \
+    static constexpr const char* value = Name;      \
+  }
+
+// Parameter directions of an icp::Method; plain types are 'in'.
+template <typename T>
+struct InOut {};
+template <typename T>
+struct Out {};
+
+namespace detail {
+
+// ---- type mapping (C++ type -> icp_type) ----------------------------------------------
+
+template <typename T, typename = void>
+struct has_type_name : std::false_type {};
+template <typename T>
+struct has_type_name<T, std::void_t<decltype(type_name<T>::value)>> : std::true_type {};
+
+template <typename T>
+struct is_vector : std::false_type {};
+template <typename T, typename A>
+struct is_vector<std::vector<T, A>> : std::true_type {};
+
+template <typename T>
+struct is_map : std::false_type {};
+template <typename K, typename V, typename C, typename A>
+struct is_map<std::map<K, V, C, A>> : std::true_type {};
+template <typename K, typename V, typename H, typename E, typename A>
+struct is_map<std::unordered_map<K, V, H, E, A>> : std::true_type {};
+
+// std::vector<uint8_t> and std::vector<char> travel as MessagePack bin: bytes, not arrays.
+template <typename T>
+inline constexpr bool is_bytes_v = std::is_same_v<T, bytes> || std::is_same_v<T, std::vector<char>>;
+
+template <typename T>
+constexpr icp_type icp_type_of() {
+  using U = std::remove_cvref_t<T>;
+  if constexpr (std::is_void_v<U>) return ICP_T_VOID;
+  else if constexpr (std::is_same_v<U, bool>) return ICP_T_BOOL;
+  else if constexpr (std::is_integral_v<U>) {
+    if constexpr (std::is_signed_v<U>) return sizeof(U) <= 4 ? ICP_T_I32 : ICP_T_I64;
+    else return sizeof(U) <= 2 ? ICP_T_I32 : sizeof(U) <= 4 ? ICP_T_I64 : ICP_T_U64;
+  } else if constexpr (std::is_floating_point_v<U>) return ICP_T_F64;
+  else if constexpr (std::is_same_v<U, std::string>) return ICP_T_STRING;
+  else if constexpr (is_bytes_v<U>) return ICP_T_BYTES;
+  else if constexpr (is_vector<U>::value) return ICP_T_ARRAY;
+  else if constexpr (is_map<U>::value) return ICP_T_MAP;
+  else {
+    static_assert(has_type_name<U>::value,
+                  "a struct used in icp::Method needs a name: ICP_STRUCT_NAME(Type, \"Name\")");
+    return ICP_T_STRUCT;
+  }
+}
+
+template <typename T>
+void describe_type(icp_param_desc& d) {
+  using U = std::remove_cvref_t<T>;
+  d.type = icp_type_of<U>();
+  d.type_name = nullptr;
+  d.elem_type = ICP_T_VOID;
+  if constexpr (!std::is_void_v<U>) {
+    if constexpr (is_vector<U>::value && !is_bytes_v<U>) {
+      using E = typename U::value_type;
+      d.elem_type = icp_type_of<E>();
+      if constexpr (has_type_name<E>::value) d.type_name = type_name<E>::value;
+    } else if constexpr (has_type_name<U>::value) {
+      d.type_name = type_name<U>::value;
+    }
+  }
+}
+
+// ---- parameters of a typed method -----------------------------------------------------
+
+template <typename P>
+struct param {
+  static_assert(!std::is_reference_v<P>, "use icp::InOut<T> or icp::Out<T> instead of references");
+  using value = P;
+  using handler_arg = P;        // the handler receives a copy
+  using caller_arg = const P&;  // the caller passes a value
+  static constexpr icp_param_dir dir = ICP_DIR_IN;
+};
+template <typename T>
+struct param<InOut<T>> {
+  using value = T;
+  using handler_arg = T&;   // the handler reads and changes it
+  using caller_arg = T&;    // written back after the call
+  static constexpr icp_param_dir dir = ICP_DIR_INOUT;
+};
+template <typename T>
+struct param<Out<T>> {
+  using value = T;
+  using handler_arg = T&;   // the handler writes it
+  using caller_arg = T&;    // written after the call
+  static constexpr icp_param_dir dir = ICP_DIR_OUT;
+};
+
+// ---- function signatures of handlers ---------------------------------------------------
+
+template <typename T>
+struct fn_traits : fn_traits<decltype(&std::remove_cvref_t<T>::operator())> {};
+template <typename R, typename... A>
+struct fn_traits<R(A...)> {
+  using signature = R(A...);
+};
+template <typename R, typename... A>
+struct fn_traits<R (*)(A...)> : fn_traits<R(A...)> {};
+template <typename R, typename... A>
+struct fn_traits<R (*)(A...) noexcept> : fn_traits<R(A...)> {};
+template <typename C, typename R, typename... A>
+struct fn_traits<R (C::*)(A...)> : fn_traits<R(A...)> {};
+template <typename C, typename R, typename... A>
+struct fn_traits<R (C::*)(A...) const> : fn_traits<R(A...)> {};
+template <typename C, typename R, typename... A>
+struct fn_traits<R (C::*)(A...) noexcept> : fn_traits<R(A...)> {};
+template <typename C, typename R, typename... A>
+struct fn_traits<R (C::*)(A...) const noexcept> : fn_traits<R(A...)> {};
+
+// ---- MessagePack access ----------------------------------------------------------------
+
+inline msgpack::object_handle parse(std::span<const std::uint8_t> data) {
+  return msgpack::unpack(reinterpret_cast<const char*>(data.data()), data.size());
+}
+
+inline void pack_key(msgpack::packer<msgpack::sbuffer>& pk, std::string_view key) {
+  pk.pack_str(static_cast<std::uint32_t>(key.size()));
+  pk.pack_str_body(key.data(), static_cast<std::uint32_t>(key.size()));
+}
+
+inline bytes take(const msgpack::sbuffer& buffer) {
+  const auto* p = reinterpret_cast<const std::uint8_t*>(buffer.data());
+  return bytes(p, p + buffer.size());
+}
+
+// The value of 'key' in a MessagePack map, or nullptr.
+inline const msgpack::object* find_key(const msgpack::object& map, std::string_view key) {
+  if (map.type != msgpack::type::MAP) return nullptr;
+  for (std::uint32_t i = 0; i < map.via.map.size; ++i) {
+    const auto& kv = map.via.map.ptr[i];
+    if (kv.key.type == msgpack::type::STR && std::string_view(kv.key.via.str.ptr, kv.key.via.str.size) == key)
+      return &kv.val;
+  }
+  return nullptr;
+}
+
+template <typename T>
+void convert(const msgpack::object& o, T& out, const std::string& what) {
+  try {
+    o.convert(out);
+  } catch (const std::exception&) {
+    throw error(ICP_ERR_INVALID_ARG, what + " has the wrong type");
+  }
+}
+
+// ---- handlers ---------------------------------------------------------------------------
+
+struct Handler {
+  virtual ~Handler() = default;
+  virtual void handle(std::span<const std::uint8_t> request, icp_reply* reply) = 0;
+};
+
+inline void set_reply(icp_reply* reply, const bytes& data) { check(icp_reply_set(reply, data.data(), data.size())); }
+
+// The C handler for every C++ handler: exceptions become the caller's remote_error.
+inline int invoke_handler(const std::uint8_t* req, std::size_t len, icp_reply* reply, void* user_data) noexcept {
+  try {
+    static_cast<Handler*>(user_data)->handle({req, len}, reply);
+  } catch (const std::exception& ex) {
+    icp_reply_error(reply, ex.what());
+  } catch (...) {
+    icp_reply_error(reply, "unknown C++ exception in handler");
+  }
+  return ICP_OK;
+}
+
+class RawHandler final : public Handler {
+ public:
+  using Fn = std::function<bytes(std::span<const std::uint8_t>)>;
+  explicit RawHandler(Fn fn) : fn_(std::move(fn)) {}
+  void handle(std::span<const std::uint8_t> request, icp_reply* reply) override { set_reply(reply, fn_(request)); }
+
+ private:
+  Fn fn_;
+};
+
+// Plain function: arguments from a MessagePack array, result as one value.
+template <typename F, typename Sig = typename fn_traits<F>::signature>
+class DynamicHandler;
+
+template <typename F, typename R, typename... A>
+class DynamicHandler<F, R(A...)> final : public Handler {
+ public:
+  DynamicHandler(std::string method, F fn) : method_(std::move(method)), fn_(std::move(fn)) {}
+
+  void handle(std::span<const std::uint8_t> request, icp_reply* reply) override {
+    std::tuple<std::decay_t<A>...> args;
+    if constexpr (sizeof...(A) > 0) {
+      msgpack::object_handle handle;
+      try {
+        handle = parse(request);
+      } catch (const std::exception&) {
+        throw error(ICP_ERR_INVALID_ARG, "'" + method_ + "': request is not MessagePack");
+      }
+      const msgpack::object& o = handle.get();
+      if (o.type != msgpack::type::ARRAY || o.via.array.size != sizeof...(A))
+        throw error(ICP_ERR_INVALID_ARG, "'" + method_ + "' expects " + std::to_string(sizeof...(A)) +
+                                             " argument(s) in a MessagePack array");
+      read_args(o, args, std::index_sequence_for<A...>{});
+    }
+    if constexpr (std::is_void_v<R>) {
+      std::apply(fn_, std::move(args));
+      set_reply(reply, {});
+    } else {
+      set_reply(reply, pack(std::apply(fn_, std::move(args))));
+    }
+  }
+
+ private:
+  template <typename Tuple, std::size_t... I>
+  void read_args(const msgpack::object& o, Tuple& args, std::index_sequence<I...>) {
+    (convert(o.via.array.ptr[I], std::get<I>(args), "'" + method_ + "' argument " + std::to_string(I + 1)), ...);
+  }
+
+  std::string method_;
+  F fn_;
+};
+
+}  // namespace detail
+
+class Client;
+
+// ---- level 3: one-line calls ----------------------------------------------------------------
+
+// Raw call through the connection pool: request and reply bytes as they are.
+inline bytes call_raw(const std::string& peer, const std::string& method, std::span<const std::uint8_t> request,
+                      int timeout_ms = kDefaultCallTimeoutMs) {
+  bytes result;
+  const int status = icp_call(
+      peer.c_str(), method.c_str(), request.data(), request.size(), timeout_ms,
+      [](int st, const std::uint8_t* data, std::size_t len, void* user_data) {
+        if (st == ICP_OK && data) static_cast<bytes*>(user_data)->assign(data, data + len);
+      },
+      &result);
+  detail::check(status);
+  return result;
+}
+
+// Dynamic call: icp::call<int>("tcp://pc-b:5555", "Add", 2, 3).
+template <typename R = void, typename... A>
+R call(const std::string& peer, const std::string& method, const A&... args) {
+  const bytes reply = call_raw(peer, method, pack_args(args...));
+  if constexpr (!std::is_void_v<R>) return unpack<R>(reply);
+}
+
+// A peer with a fixed timeout: auto dev = icp::proxy("tcp://pc-b:5555"); dev.call<int>("Add", 2, 3).
+class Proxy {
+ public:
+  explicit Proxy(std::string peer, int timeout_ms = kDefaultCallTimeoutMs)
+      : peer_(std::move(peer)), timeout_ms_(timeout_ms) {}
+
+  template <typename R = void, typename... A>
+  R call(const std::string& method, const A&... args) const {
+    const bytes reply = call_raw(peer_, method, pack_args(args...), timeout_ms_);
+    if constexpr (!std::is_void_v<R>) return unpack<R>(reply);
+  }
+
+  const std::string& peer() const { return peer_; }
+  int timeout_ms() const { return timeout_ms_; }
+
+ private:
+  std::string peer_;
+  int timeout_ms_;
+};
+
+inline Proxy proxy(std::string peer, int timeout_ms = kDefaultCallTimeoutMs) {
+  return Proxy(std::move(peer), timeout_ms);
+}
+
+// ---- level 2: client --------------------------------------------------------------------------
+
+class Client {
+ public:
+  explicit Client(const std::string& endpoint, const std::string& token = {},
+                  int connect_timeout_ms = kDefaultConnectTimeoutMs) {
+    detail::check(icp_client_connect(endpoint.c_str(), token.c_str(), connect_timeout_ms, &h_));
+  }
+  ~Client() { icp_client_destroy(h_); }
+
+  Client(Client&& other) noexcept : h_(std::exchange(other.h_, nullptr)), timeout_ms_(other.timeout_ms_) {}
+  Client& operator=(Client&& other) noexcept {
+    if (this != &other) {
+      icp_client_destroy(h_);
+      h_ = std::exchange(other.h_, nullptr);
+      timeout_ms_ = other.timeout_ms_;
+    }
+    return *this;
+  }
+  Client(const Client&) = delete;
+  Client& operator=(const Client&) = delete;
+
+  // Timeout of the calls made through this object (default 5 s; negative: no limit).
+  void set_timeout(int timeout_ms) { timeout_ms_ = timeout_ms; }
+  int timeout_ms() const { return timeout_ms_; }
+
+  bytes call_raw(const std::string& method, std::span<const std::uint8_t> request) const {
+    std::uint8_t* out = nullptr;
+    std::size_t len = 0;
+    detail::check(icp_client_call(h_, method.c_str(), request.data(), request.size(), &out, &len, timeout_ms_));
+    bytes result(out, out + len);
+    icp_buffer_free(out);
+    return result;
+  }
+
+  template <typename R = void, typename... A>
+  R call(const std::string& method, const A&... args) const {
+    const bytes reply = call_raw(method, pack_args(args...));
+    if constexpr (!std::is_void_v<R>) return unpack<R>(reply);
+  }
+
+  // One-way call: no reply, no remote error.
+  template <typename... A>
+  void notify(const std::string& method, const A&... args) const {
+    const bytes request = pack_args(args...);
+    detail::check(icp_client_notify(h_, method.c_str(), request.data(), request.size()));
+  }
+
+  icp_client* handle() const { return h_; }
+
+ private:
+  icp_client* h_ = nullptr;
+  int timeout_ms_ = kDefaultCallTimeoutMs;
+};
+
+// ---- typed methods ----------------------------------------------------------------------------
+
+template <typename Sig>
+class Method;
+
+// A typed method: name, version and parameter list with directions. The descriptor and
+// its signature hash are built from the C++ types; caller and server share the object
+// (or the header that defines it).
+template <typename R, typename... P>
+class Method<R(P...)> {
+  template <std::size_t I>
+  using param_at = detail::param<std::tuple_element_t<I, std::tuple<P...>>>;
+  using values = std::tuple<typename detail::param<P>::value...>;
+
+  static constexpr std::size_t kSent = ((detail::param<P>::dir != ICP_DIR_OUT ? 1 : 0) + ... + 0);
+  static constexpr std::size_t kReturned = ((detail::param<P>::dir != ICP_DIR_IN ? 1 : 0) + ... + 0);
+
+ public:
+  // param_names: one per parameter, or empty for "p1", "p2", ... (names are documentation:
+  // they are not part of the signature hash).
+  explicit Method(std::string name, std::uint32_t version = 1, std::vector<std::string> param_names = {},
+                  int timeout_ms = kDefaultCallTimeoutMs)
+      : d_(std::make_shared<Data>()), timeout_ms_(timeout_ms) {
+    if (!param_names.empty() && param_names.size() != sizeof...(P))
+      throw error(ICP_ERR_INVALID_ARG, name + ": " + std::to_string(sizeof...(P)) + " parameter names expected");
+    for (std::size_t i = 0; i < sizeof...(P); ++i)
+      d_->names.push_back(param_names.empty() ? "p" + std::to_string(i + 1) : std::move(param_names[i]));
+    d_->name = std::move(name);
+
+    d_->params.resize(sizeof...(P));
+    describe_params(std::index_sequence_for<P...>{});
+    d_->desc.struct_size = sizeof(icp_method_desc);
+    d_->desc.method = d_->name.c_str();
+    d_->desc.version = version;
+    d_->desc.params = d_->params.data();
+    d_->desc.param_count = d_->params.size();
+    d_->desc.result = icp_param_desc{"", ICP_T_VOID, nullptr, ICP_T_VOID, ICP_DIR_OUT, ICP_PASS_VALUE, 0};
+    detail::describe_type<R>(d_->desc.result);
+    detail::check(icp_method_signature(&d_->desc, &d_->signature));
+  }
+
+  const std::string& name() const { return d_->name; }
+  std::uint32_t version() const { return d_->desc.version; }
+  std::uint64_t signature() const { return d_->signature; }
+  const icp_method_desc& desc() const { return d_->desc; }
+  int timeout_ms() const { return timeout_ms_; }
+
+  // The same method with another call timeout.
+  Method with_timeout(int timeout_ms) const {
+    Method copy = *this;
+    copy.timeout_ms_ = timeout_ms;
+    return copy;
+  }
+
+  // Call through the connection pool. In/out and out arguments are written after the
+  // call returns, and only if it succeeds.
+  R call(const std::string& peer, typename detail::param<P>::caller_arg... args) const {
+    const bytes request = make_request(args...);
+    return read_reply(call_raw(peer, d_->name, request, timeout_ms_), args...);
+  }
+
+  // Call through a level 2 client (its own timeout applies).
+  R call(const Client& client, typename detail::param<P>::caller_arg... args) const {
+    const bytes request = make_request(args...);
+    return read_reply(client.call_raw(d_->name, request), args...);
+  }
+
+  // Server side: decodes the request, runs the handler, encodes { r, o }.
+  template <typename F>
+  bytes serve_request(F& fn, std::span<const std::uint8_t> request) const {
+    const auto handle = detail::parse(request);   // layout already checked by the DLL
+    const msgpack::object* a = detail::find_key(handle.get(), "a");
+    if (!a || a->type != msgpack::type::ARRAY || a->via.array.size != kSent)
+      throw error(ICP_ERR_INVALID_ARG, "'" + d_->name + "': malformed typed request");
+
+    values vals{};
+    std::size_t k = 0;
+    read_in_values(*a, vals, k, std::index_sequence_for<P...>{});
+
+    msgpack::sbuffer buffer;
+    msgpack::packer<msgpack::sbuffer> pk(buffer);
+    pk.pack_map(2);
+    detail::pack_key(pk, "r");
+    if constexpr (std::is_void_v<R>) {
+      run(fn, vals, std::index_sequence_for<P...>{});
+      pk.pack_nil();
+    } else {
+      pk.pack(run(fn, vals, std::index_sequence_for<P...>{}));
+    }
+    detail::pack_key(pk, "o");
+    pk.pack_array(static_cast<std::uint32_t>(kReturned));
+    pack_out_values(pk, vals, std::index_sequence_for<P...>{});
+    return detail::take(buffer);
+  }
+
+ private:
+  struct Data {   // shared, so pointers inside desc stay valid in copies
+    std::string name;
+    std::vector<std::string> names;
+    std::vector<icp_param_desc> params;
+    icp_method_desc desc{};
+    std::uint64_t signature = 0;
+  };
+
+  template <std::size_t... I>
+  void describe_params(std::index_sequence<I...>) {
+    ((d_->params[I] = icp_param_desc{d_->names[I].c_str(), ICP_T_VOID, nullptr, ICP_T_VOID, param_at<I>::dir,
+                                     ICP_PASS_VALUE, 0},
+      detail::describe_type<typename param_at<I>::value>(d_->params[I])),
+     ...);
+  }
+
+  bytes make_request(typename detail::param<P>::caller_arg... args) const {
+    msgpack::sbuffer buffer;
+    msgpack::packer<msgpack::sbuffer> pk(buffer);
+    pk.pack_map(2);
+    detail::pack_key(pk, "sig");
+    pk.pack(d_->signature);
+    detail::pack_key(pk, "a");
+    pk.pack_array(static_cast<std::uint32_t>(kSent));
+    (pack_if<detail::param<P>::dir != ICP_DIR_OUT>(pk, args), ...);
+    return detail::take(buffer);
+  }
+
+  template <bool Send, typename T>
+  static void pack_if(msgpack::packer<msgpack::sbuffer>& pk, const T& value) {
+    if constexpr (Send) pk.pack(value);
+  }
+
+  R read_reply(const bytes& reply, typename detail::param<P>::caller_arg... args) const {
+    msgpack::object_handle handle;
+    try {
+      handle = detail::parse(reply);
+    } catch (const std::exception&) {
+      throw error(ICP_ERR_PROTOCOL, "'" + d_->name + "': reply is not MessagePack");
+    }
+    const msgpack::object& map = handle.get();
+    const msgpack::object* r = detail::find_key(map, "r");
+    const msgpack::object* o = detail::find_key(map, "o");
+    if (!r || !o || o->type != msgpack::type::ARRAY || o->via.array.size != kReturned)
+      throw error(ICP_ERR_PROTOCOL, "'" + d_->name + "': malformed typed reply");
+
+    // Decode everything first, then write back: a bad reply changes no argument.
+    values vals{};
+    std::size_t k = 0;
+    read_out_values(*o, vals, k, std::index_sequence_for<P...>{});
+    auto refs = std::forward_as_tuple(args...);
+    if constexpr (std::is_void_v<R>) {
+      write_back(refs, vals, std::index_sequence_for<P...>{});
+    } else {
+      R result{};
+      detail::convert(*r, result, "'" + d_->name + "' result");
+      write_back(refs, vals, std::index_sequence_for<P...>{});
+      return result;
+    }
+  }
+
+  template <std::size_t... I>
+  void read_in_values(const msgpack::object& a, values& vals, std::size_t& k, std::index_sequence<I...>) const {
+    ((param_at<I>::dir != ICP_DIR_OUT
+          ? detail::convert(a.via.array.ptr[k++], std::get<I>(vals), "'" + d_->name + "' argument '" + d_->names[I] + "'")
+          : void()),
+     ...);
+  }
+
+  template <std::size_t... I>
+  void read_out_values(const msgpack::object& o, values& vals, std::size_t& k, std::index_sequence<I...>) const {
+    ((param_at<I>::dir != ICP_DIR_IN
+          ? detail::convert(o.via.array.ptr[k++], std::get<I>(vals), "'" + d_->name + "' value '" + d_->names[I] + "'")
+          : void()),
+     ...);
+  }
+
+  template <typename Refs, std::size_t... I>
+  static void write_back(Refs& refs, values& vals, std::index_sequence<I...>) {
+    (assign_if<param_at<I>::dir != ICP_DIR_IN>(std::get<I>(refs), std::get<I>(vals)), ...);
+  }
+
+  template <bool Assign, typename Ref, typename V>
+  static void assign_if(Ref&& target, V& value) {
+    if constexpr (Assign) target = std::move(value);
+  }
+
+  template <std::size_t I>
+  static decltype(auto) handler_arg(values& vals) {
+    if constexpr (param_at<I>::dir == ICP_DIR_IN) return std::move(std::get<I>(vals));
+    else return static_cast<typename param_at<I>::value&>(std::get<I>(vals));
+  }
+
+  template <typename F, std::size_t... I>
+  static decltype(auto) run(F& fn, values& vals, std::index_sequence<I...>) {
+    static_assert(std::is_invocable_v<F&, typename detail::param<P>::handler_arg...>,
+                  "handler parameters must match the method: T for in, T& for InOut<T> and Out<T>");
+    return fn(handler_arg<I>(vals)...);
+  }
+
+  template <std::size_t... I>
+  static void pack_out_values(msgpack::packer<msgpack::sbuffer>& pk, values& vals, std::index_sequence<I...>) {
+    (pack_if<param_at<I>::dir != ICP_DIR_IN>(pk, std::get<I>(vals)), ...);
+  }
+
+  std::shared_ptr<Data> d_;
+  int timeout_ms_;
+};
+
+namespace detail {
+
+template <typename Sig, typename F>
+class TypedHandler final : public Handler {
+ public:
+  TypedHandler(Method<Sig> method, F fn) : method_(std::move(method)), fn_(std::move(fn)) {}
+  void handle(std::span<const std::uint8_t> request, icp_reply* reply) override {
+    set_reply(reply, method_.serve_request(fn_, request));
+  }
+
+ private:
+  Method<Sig> method_;
+  F fn_;
+};
+
+}  // namespace detail
+
+// ---- level 2: server ----------------------------------------------------------------------------
+
+class Server {
+ public:
+  // auth_token "" accepts every client; use a token when listening for other PCs.
+  explicit Server(const std::string& endpoint, const std::string& token = {}) : s_(std::make_unique<State>()) {
+    detail::check(icp_server_create(endpoint.c_str(), token.c_str(), &s_->h));
+  }
+  // Stops the server and waits for running handlers. Never destroy a Server from one
+  // of its own handlers.
+  ~Server() = default;
+  Server(Server&&) noexcept = default;
+  Server& operator=(Server&&) noexcept = default;
+
+  // Plain function: srv.on("Add", [](int a, int b) { return a + b; }).
+  template <typename F>
+  Server& on(const std::string& method, F fn) {
+    return add(method, std::make_unique<detail::DynamicHandler<F>>(method, std::move(fn)), nullptr);
+  }
+
+  // Typed method with in, out and in/out parameters.
+  template <typename Sig, typename F>
+  Server& on(const Method<Sig>& method, F fn) {
+    return add(method.name(), std::make_unique<detail::TypedHandler<Sig, F>>(method, std::move(fn)), &method.desc());
+  }
+
+  // Bytes in, bytes out, for your own serialization.
+  Server& on_raw(const std::string& method, detail::RawHandler::Fn fn) {
+    return add(method, std::make_unique<detail::RawHandler>(std::move(fn)), nullptr);
+  }
+
+  void start(int worker_threads = 0) { detail::check(icp_server_start(s_->h, worker_threads)); }
+  void stop() { detail::check(icp_server_stop(s_->h)); }
+
+  // Actual endpoint after start (with the port chosen for ":0"), "" before.
+  std::string endpoint() const {
+    const char* ep = icp_server_endpoint(s_->h);
+    return ep ? ep : "";
+  }
+
+  icp_server* handle() const { return s_->h; }
+
+ private:
+  struct State {
+    icp_server* h = nullptr;
+    std::vector<std::unique_ptr<detail::Handler>> handlers;
+    // The server goes first: it waits for running handlers before they are freed.
+    ~State() { icp_server_destroy(h); }
+  };
+
+  Server& add(const std::string& method, std::unique_ptr<detail::Handler> handler, const icp_method_desc* desc) {
+    detail::Handler* raw = handler.get();
+    s_->handlers.push_back(std::move(handler));
+    const int status = desc ? icp_server_register_typed(s_->h, desc, detail::invoke_handler, raw)
+                            : icp_server_register(s_->h, method.c_str(), detail::invoke_handler, raw);
+    if (status != ICP_OK) {
+      const std::string message = icp_last_error();
+      s_->handlers.pop_back();
+      detail::throw_status(status, message);
+    }
+    return *this;
+  }
+
+  std::unique_ptr<State> s_;
+};
+
+// ---- level 3: default server --------------------------------------------------------------------
+// Handlers given to icp::serve live as long as the process: the default server is
+// never destroyed (see icp_shutdown).
+
+namespace detail {
+
+inline void serve_handler(const std::string& method, std::unique_ptr<Handler> handler, const icp_method_desc* desc) {
+  const int status = desc ? icp_serve_typed(desc, invoke_handler, handler.get())
+                          : icp_serve(method.c_str(), invoke_handler, handler.get());
+  if (status != ICP_OK) throw_status(status, icp_last_error());
+  handler.release();   // owned by the default server from now on
+}
+
+}  // namespace detail
+
+template <typename F>
+void serve(const std::string& method, F fn) {
+  detail::serve_handler(method, std::make_unique<detail::DynamicHandler<F>>(method, std::move(fn)), nullptr);
+}
+
+template <typename Sig, typename F>
+void serve(const Method<Sig>& method, F fn) {
+  detail::serve_handler(method.name(), std::make_unique<detail::TypedHandler<Sig, F>>(method, std::move(fn)),
+                        &method.desc());
+}
+
+inline void serve_raw(const std::string& method, detail::RawHandler::Fn fn) {
+  detail::serve_handler(method, std::make_unique<detail::RawHandler>(std::move(fn)), nullptr);
+}
+
+inline void listen(const std::string& endpoint, int worker_threads = 0) {
+  detail::check(icp_listen(endpoint.c_str(), worker_threads));
+}
+
+// Actual endpoint of the default server, "" before listen.
+inline std::string listen_endpoint() {
+  const char* ep = icp_listen_endpoint();
+  return ep ? ep : "";
+}
+
+inline void shutdown() { icp_shutdown(); }
 
 }  // namespace icp

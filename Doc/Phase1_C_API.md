@@ -203,3 +203,45 @@ is once per process, `test_shutdown.cpp`.
 
 Open points: idle connections are never closed (fine for a few peers; an idle timeout can come
 with Phase 5), and the pool has no limit on the number of peers.
+
+## C++ wrapper: decisions from task 6
+
+`native/include/icp.hpp`, header-only, over the C interface only: the application may use another
+compiler than the DLL. Tested in `tests/native/test_wrapper.cpp`, a separate program that uses only
+the public headers and the DLL. Sample: `samples/cpp/measure` (run by ctest as `sample.cpp.measure`).
+
+1. **Two calling conventions.**
+   - *Plain functions* (`icp::call<int>(peer, "Add", 2, 3)`, `icp::serve("Add", [](int a, int b) {...})`):
+     the request is a MessagePack array of the arguments, the reply one value. No shared
+     definition is needed; this matches the report's Python example `msgpack.packb([2, 3])`.
+   - *Typed methods* (`icp::Method<int(int, icp::InOut<double>, icp::Out<std::string>)>`): the
+     report 22.4 layout `{ sig, a }` / `{ r, o }`, with the signature checked by the DLL.
+2. **Directions in the C++ type.** `icp::InOut<T>` and `icp::Out<T>` mark the parameters. The caller
+   passes variables (`Measure.call(peer, 1, gain, unit)`), the handler receives `T&`; a handler with
+   the wrong parameter types does not compile. The descriptor and the signature hash are built from
+   the C++ types and give the same hash as a hand-written descriptor (checked against the golden
+   value of task 4).
+3. **Copy-out only on success.** The reply is decoded completely before any argument is written:
+   a failed or malformed reply changes no caller variable.
+4. **Type mapping.** `bool`; signed integers up to 32 bits and unsigned up to 16 → `i32`; `int64_t`
+   and `uint32_t` → `i64`; `uint64_t` → `u64`; `float`, `double` → `f64`; `std::string`;
+   `std::vector<uint8_t>` and `std::vector<char>` → `bytes`; other `std::vector` → `array`;
+   `std::map`, `std::unordered_map` → `map`; anything else is a struct and needs
+   `ICP_STRUCT_NAME(Type, "Name")`, because the name is part of the signature and must be the same
+   in every language (compiler type names differ between compilers).
+5. **Errors.** A handler that throws sends its `what()`; the caller gets `icp::remote_error`. Every
+   other failure is `icp::error` with `status()` (timeout, not found, protocol, ...). Wrong argument
+   count or types for a plain function are reported by the server as a remote error naming the
+   argument.
+6. **Lifetimes.** `icp::Server` and `icp::Client` are move-only and release their handles in the
+   destructor; a server waits for running handlers before its handler objects are freed. Never
+   destroy an `icp::Server` from one of its own handlers. Handlers given to `icp::serve` live as long
+   as the process, like the default server.
+7. **msgpack-cxx is a dependency of `icp.hpp`** (header-only; the `icpservice` CMake target brings
+   it along).
+8. **Measured:** typed `Measure` call through `icp.hpp`, Release, about 100 us p50 and 190 us p99,
+   against 84–97 us p50 for a raw 64-byte `icp_call` in the same runs: packing and unpacking cost
+   about 5–15 us.
+
+Not yet in the wrapper: optional parameters (the C interface supports them), asynchronous calls
+(Phase 3) and proxies generated from a definition file (Phase 2).

@@ -34,3 +34,12 @@ if(MSVC)
   target_compile_options(icp_shutdown_tests PRIVATE /W4 /utf-8 /permissive-)
 endif()
 gtest_discover_tests(icp_shutdown_tests DISCOVERY_MODE PRE_TEST)
+
+# The C++ wrapper icp.hpp, used like an application uses it: public headers and the
+# DLL only. Its own program, because it starts the process-wide default server.
+add_executable(icp_wrapper_tests test_wrapper.cpp crash_handler_win.cpp)
+target_link_libraries(icp_wrapper_tests PRIVATE icpservice GTest::gtest_main)
+if(MSVC)
+  target_compile_options(icp_wrapper_tests PRIVATE /W4 /utf-8 /permissive-)
+endif()
+gtest_discover_tests(icp_wrapper_tests DISCOVERY_MODE PRE_TEST)

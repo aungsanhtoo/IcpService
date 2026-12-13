@@ -17,6 +17,7 @@ set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 
 option(ICP_BUILD_TESTS "Build and register the native, Python and .NET tests" ON)
+option(ICP_BUILD_SAMPLES "Build the samples" ON)
 
 find_package(asio CONFIG REQUIRED)
 find_package(msgpack-cxx CONFIG REQUIRED)
@@ -61,8 +62,15 @@ target_compile_definitions(icpservice PRIVATE
   ICP_BUILD ICP_VERSION_STRING="${PROJECT_VERSION}" ${ICP_ASIO_DEFINITIONS}
 )
 target_link_libraries(icpservice PRIVATE icp_core)
+# icp.hpp, the header-only C++ wrapper, packs values with msgpack-cxx (header-only).
+target_link_libraries(icpservice INTERFACE msgpack-cxx)
 if(MSVC)
   target_compile_options(icpservice PRIVATE /W4 /permissive- /utf-8)
+endif()
+
+# ---- samples ---------------------------------------------------------------
+if(ICP_BUILD_SAMPLES)
+  add_subdirectory(samples/cpp/measure)
 endif()
 
 # ---- tests -----------------------------------------------------------------
@@ -78,6 +86,13 @@ if(ICP_BUILD_TESTS)
       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/python)
     set_tests_properties(python.version PROPERTIES ENVIRONMENT
       "ICPSERVICE_DLL=$<TARGET_FILE:icpservice>;ICP_EXPECTED_VERSION=${PROJECT_VERSION}")
+    # C++ sample run end to end: server and client in two processes.
+    if(ICP_BUILD_SAMPLES)
+      add_test(NAME sample.cpp.measure
+        COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/samples/cpp/measure/run_demo.py
+                $<TARGET_FILE:measure_server> $<TARGET_FILE:measure_client>)
+      set_tests_properties(sample.cpp.measure PROPERTIES TIMEOUT 120)
+    endif()
   else()
     message(WARNING "Python 3.11+ not found: Python tests are skipped")
   endif()
