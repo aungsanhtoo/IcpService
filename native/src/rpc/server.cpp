@@ -8,6 +8,7 @@
 #include "transport/errors.hpp"
 #include "transport/server.hpp"
 
+#include <atomic>
 #include <cstdio>
 #include <shared_mutex>
 #include <unordered_map>
@@ -99,12 +100,34 @@ void run_handler(const std::shared_ptr<Session>& session, const Method& method, 
 }  // namespace
 
 struct Server::Core {
+  explicit Core(std::size_t max_count, std::size_t max_bytes) : max_queued(max_count), max_queued_bytes(max_bytes) {}
+
   std::shared_mutex methods_mutex;
   std::unordered_map<std::string, std::shared_ptr<const Method>> methods;
 
   // Set by start before the transport runs; not changed while it runs.
   std::unique_ptr<WorkerPool> pool;
   std::shared_ptr<transport::Server> transport;
+
+  // Requests waiting for a worker (admission control).
+  const std::size_t max_queued;
+  const std::size_t max_queued_bytes;
+  std::atomic<std::size_t> queued{0};
+  std::atomic<std::size_t> queued_bytes{0};
+  std::atomic<std::uint64_t> dropped{0};
+
+  // Reserves room for one request; false if a limit would be exceeded.
+  bool admit(std::size_t bytes) {
+    const std::size_t n = queued.fetch_add(1) + 1;
+    const std::size_t b = queued_bytes.fetch_add(bytes) + bytes;
+    if (n <= max_queued && b <= max_queued_bytes) return true;
+    release(bytes);
+    return false;
+  }
+  void release(std::size_t bytes) {
+    queued.fetch_sub(1);
+    queued_bytes.fetch_sub(bytes);
+  }
 
   // Runs on the connection's I/O strand.
   void dispatch(const std::shared_ptr<Session>& session, Frame&& frame) {
@@ -120,15 +143,30 @@ struct Server::Core {
       return;
     }
     const std::uint64_t id = frame.request_id;
+    const std::size_t bytes = frame.payload.size();
+    if (!admit(bytes)) {
+      if (reply_wanted)
+        send_error(session, id, ICP_ERR_BUSY,
+                   "server is busy: " + std::to_string(queued.load()) + " requests are waiting for a worker; retry later");
+      else
+        ++dropped;
+      return;
+    }
     auto request = std::make_shared<const Frame>(std::move(frame));
-    const bool queued = pool->post([session, method, request, reply_wanted] {
+    // 'this' is safe in the job: jobs run only while the pool exists, and the pool is
+    // owned by this Core.
+    const bool posted = pool->post([this, session, method, request, reply_wanted, bytes] {
+      release(bytes);   // no longer waiting
       try {
         run_handler(session, *method, *request, reply_wanted);
       } catch (const std::exception& ex) {   // e.g. out of memory while encoding the reply
         if (reply_wanted) send_error(session, request->request_id, ICP_ERR_INTERNAL, ex.what());
       }
     });
-    if (!queued && reply_wanted) send_error(session, id, ICP_ERR_STATE, "server is stopping");
+    if (!posted) {
+      release(bytes);
+      if (reply_wanted) send_error(session, id, ICP_ERR_STATE, "server is stopping");
+    }
   }
 };
 
@@ -137,7 +175,7 @@ Server::Server(transport::Endpoint endpoint, ServerOptions options,
     : endpoint_(std::move(endpoint)),
       options_(std::move(options)),
       runtime_(runtime ? std::move(runtime) : transport::IoRuntime::shared()),
-      core_(std::make_shared<Core>()) {}
+      core_(std::make_shared<Core>(options_.max_queued, options_.max_queued_bytes)) {}
 
 Server::~Server() { stop(); }
 
@@ -208,6 +246,8 @@ bool Server::in_handler_thread() const {
   std::lock_guard lock(mutex_);
   return core_->pool && core_->pool->in_worker_thread();
 }
+
+std::uint64_t Server::dropped_notifications() const { return core_->dropped.load(); }
 
 bool Server::is_running() const {
   std::lock_guard lock(mutex_);

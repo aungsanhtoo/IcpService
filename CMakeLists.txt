@@ -18,6 +18,7 @@ set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 
 option(ICP_BUILD_TESTS "Build and register the native, Python and .NET tests" ON)
 option(ICP_BUILD_SAMPLES "Build the samples" ON)
+option(ICP_BUILD_BENCH "Build the benchmark program (bench/)" ON)
 
 find_package(asio CONFIG REQUIRED)
 find_package(msgpack-cxx CONFIG REQUIRED)
@@ -72,6 +73,16 @@ endif()
 # ---- samples ---------------------------------------------------------------
 if(ICP_BUILD_SAMPLES)
   add_subdirectory(samples/cpp/measure)
+endif()
+
+# ---- benchmark -------------------------------------------------------------
+# C++ side of bench/run_bench.ps1 (M0 harness test case).
+if(ICP_BUILD_BENCH)
+  add_executable(icp_bench bench/cpp/icp_bench.cpp)
+  target_link_libraries(icp_bench PRIVATE icpservice)
+  if(MSVC)
+    target_compile_options(icp_bench PRIVATE /W4 /permissive- /utf-8)
+  endif()
 endif()
 
 # ---- tests -----------------------------------------------------------------

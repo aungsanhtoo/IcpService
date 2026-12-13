@@ -43,6 +43,12 @@ struct ServerOptions {
   // false: methods may only be added before start (icp_server_*).
   // true:  methods may be added while running (the default server of icp_serve).
   bool allow_late_registration = false;
+
+  // Requests waiting for a worker, at most (count and payload bytes). Beyond either limit a
+  // call gets ICP_ERR_BUSY at once and a one-way call is dropped, so a client that sends
+  // faster than the handlers run cannot make the server's memory grow without bound.
+  std::size_t max_queued = 10000;
+  std::size_t max_queued_bytes = 256u * 1024 * 1024;
 };
 
 class Server {
@@ -76,6 +82,9 @@ class Server {
 
   bool in_handler_thread() const;
   bool is_running() const;
+
+  // One-way requests dropped because the queue was full (for tests and diagnostics).
+  std::uint64_t dropped_notifications() const;
 
  private:
   struct Core;

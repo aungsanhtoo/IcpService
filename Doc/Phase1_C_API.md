@@ -160,9 +160,7 @@ and `tests/native/test_rpc.cpp`, through the DLL.
     p50 and 210–320 us p99, against about 90–119 us p50 for the transport alone in the same runs.
     Handing off to a worker costs only a few microseconds.
 
-Open point: there is no limit yet on requests waiting for a worker. A client that sends faster
-than the handlers finish makes the queue grow; a limit with an "overloaded" error comes with the
-benchmark work (task 8).
+Requests waiting for a worker are limited since task 8 (see below).
 
 ## One-line calls and connection pool: decisions from task 5
 
@@ -276,3 +274,24 @@ sample run over a pipe (`sample.cpp.measure.pipe`).
    natural counterpart; to be decided with the Linux build (task 9).
 9. **Measured:** 64-byte echo, Release, about 73–76 us p50 over a pipe against 97–117 us over TCP
    loopback in the same runs (one outlier run of 176 us).
+
+## Benchmark and overload: decisions from task 8
+
+1. **Harness:** `bench/` runs the M0 test case (typed `Measure`) as a 3 × 3 C++/C#/Python
+   matrix over TCP and named pipes, plus a throughput run. C# and Python use the C interface
+   directly until their bindings exist (Phase 2). Results and findings: `bench/RESULTS.md`.
+2. **Measured (Release, same load as Ice, eCAL and gRPC):** C++ ↔ C++ p50 about 115 µs over
+   TCP and 90 µs over a pipe; Ice 70–80, eCAL 162, gRPC 301. The Phase 1 target (≤ 150 µs) is
+   met. Most of the gap to Ice is in the TCP transport itself.
+3. **Queue limit:** a server holds at most `max_queued` requests (10,000) and `max_queued_bytes`
+   of payload (256 MB) waiting for a worker. A request that would exceed either limit gets the
+   new status `ICP_ERR_BUSY` (9) at once; a one-way request is dropped and counted. Running
+   requests do not count, only waiting ones.
+4. **Why reject instead of slowing the reader:** pausing reads on a busy connection would also
+   hold back replies the client is waiting for on other threads, and a slow handler would stall
+   every caller on that connection. A fast, explicit "busy" lets the caller decide (retry,
+   back off, give up). `icp_call` does not retry by itself, as for other errors.
+5. **Limits are not configurable through the C interface yet.** The defaults are far above
+   what the benchmark reaches (at most 8 waiting requests); an option comes when a user needs
+   one.
+

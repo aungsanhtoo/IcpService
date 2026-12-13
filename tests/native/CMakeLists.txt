@@ -10,6 +10,7 @@ add_executable(icp_native_tests
   test_signature.cpp
   test_rpc.cpp
   test_pool.cpp
+  test_overload.cpp
   test_oneline.cpp
   test_header_c.c
   crash_handler_win.cpp

@@ -28,7 +28,7 @@ struct CallResult {
 
 // True for the codes a peer may legitimately send in an Error frame.
 inline bool is_known_status(int code) {
-  return (code >= ICP_ERR_INVALID_ARG && code <= ICP_ERR_STATE) || code == ICP_ERR_INTERNAL;
+  return (code >= ICP_ERR_INVALID_ARG && code <= ICP_ERR_BUSY) || code == ICP_ERR_INTERNAL;
 }
 
 }  // namespace icp::transport

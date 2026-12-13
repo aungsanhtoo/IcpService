@@ -54,6 +54,7 @@ typedef enum icp_status {
   ICP_ERR_PROTOCOL     = 6,   /* malformed frame, version or signature mismatch        */
   ICP_ERR_AUTH         = 7,   /* wrong auth token                                      */
   ICP_ERR_STATE        = 8,   /* wrong state, e.g. register after start               */
+  ICP_ERR_BUSY         = 9,   /* server overloaded: too many requests waiting; retry  */
   ICP_ERR_INTERNAL     = 99   /* unexpected failure inside the DLL                     */
 } icp_status;
 
