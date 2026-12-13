@@ -5,7 +5,9 @@ add_executable(icp_native_tests
   test_dependencies.cpp
   test_c_api.cpp
   test_frame.cpp
+  test_transport.cpp
   test_header_c.c
+  crash_handler_win.cpp
 )
 target_link_libraries(icp_native_tests PRIVATE
   icpservice icp_core GTest::gtest_main

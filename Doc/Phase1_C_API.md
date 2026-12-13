@@ -90,3 +90,29 @@ Implemented in `native/src/protocol/frame.hpp` and `.cpp`, tested in `tests/nati
 8. **Hostile input.** The protocol's own MessagePack maps (context, handshake, error) are decoded
    with limits (64 entries, 64 KB strings, depth 4), so a peer cannot make the DLL allocate huge
    amounts of memory. The application payload is not decoded by the DLL at all.
+
+## TCP transport: decisions from task 3
+
+Implemented in `native/src/transport/` (endpoint, io_runtime, session, server, client), tested in
+`tests/native/test_transport.cpp`.
+
+1. **Threads.** One process-wide Asio runtime with 2 I/O threads, shared by every server and
+   client and reference counted. It stops when the last user releases it, never while the DLL is
+   unloading, because joining threads then deadlocks on Windows. If the last user is released on
+   an I/O thread, a helper thread does the teardown.
+2. **One strand per connection.** Reads, writes and close of a connection never run at the same
+   time. `send` and `close` can be called from any thread.
+3. **Handshake enforced.** A connection that sends anything other than a valid handshake first, or
+   nothing within 5 seconds, gets an Error frame and is closed. The token comparison takes the same
+   time wherever the tokens differ.
+4. **Clean close.** Sockets are shut down before closing. On Windows, closing a socket with a read
+   still pending sends a reset, which the peer would see as an error instead of a normal close.
+5. **Port safety on Windows.** The listening socket uses `SO_EXCLUSIVEADDRUSE`, so another process
+   cannot bind the same port and take over connections.
+6. **No Nagle delay.** `TCP_NODELAY` on every connection; small requests are sent at once.
+7. **Timeouts.** A call that times out is forgotten; a late reply is dropped. The connection stays
+   usable. Connecting to a closed port on Windows takes about 2 seconds before it is reported as
+   refused (Windows retries the connection).
+8. **Measured:** 64-byte echo over loopback, Release, about 80 us p50 and 190 us p99 (target
+   150 us p50). This is the transport alone; dispatch to handlers (task 4) adds to it.
+

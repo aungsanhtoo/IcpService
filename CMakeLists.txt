@@ -29,8 +29,15 @@ set(ICP_ASIO_DEFINITIONS ASIO_STANDALONE ASIO_NO_DEPRECATED _WIN32_WINNT=0x0A00)
 # tests, which test internal parts (framing, transport) directly.
 add_library(icp_core STATIC
   native/src/protocol/frame.cpp
+  native/src/transport/endpoint.cpp
+  native/src/transport/io_runtime.cpp
+  native/src/transport/server.cpp
+  native/src/transport/client.cpp
 )
-target_include_directories(icp_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/native/src)
+target_include_directories(icp_core PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/native/src
+  ${CMAKE_CURRENT_SOURCE_DIR}/native/include
+)
 target_compile_definitions(icp_core PUBLIC ${ICP_ASIO_DEFINITIONS})
 target_link_libraries(icp_core PUBLIC asio::asio msgpack-cxx)
 set_target_properties(icp_core PROPERTIES POSITION_INDEPENDENT_CODE ON)

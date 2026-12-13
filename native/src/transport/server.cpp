@@ -1,0 +1,223 @@
+// server.cpp - see server.hpp.
+
+#include "server.hpp"
+
+#include <asio/ip/tcp.hpp>
+#include <asio/steady_timer.hpp>
+#include <asio/strand.hpp>
+
+#include <future>
+
+namespace icp::transport {
+
+using asio::ip::tcp;
+using protocol::Frame;
+using protocol::FrameType;
+
+namespace {
+
+// Compares two tokens in time independent of where they differ.
+bool token_equal(const std::string& a, const std::string& b) {
+  if (a.size() != b.size()) return false;
+  unsigned char diff = 0;
+  for (std::size_t i = 0; i < a.size(); ++i) diff |= static_cast<unsigned char>(a[i] ^ b[i]);
+  return diff == 0;
+}
+
+Frame error_frame(std::uint64_t request_id, int code, std::string message) {
+  Frame f;
+  f.type = FrameType::Error;
+  f.request_id = request_id;
+  f.payload = protocol::encode_error({code, std::move(message)});
+  return f;
+}
+
+}  // namespace
+
+struct Server::Impl {
+  explicit Impl(asio::io_context& io) : acceptor(asio::make_strand(io)) {}
+  tcp::acceptor acceptor;
+};
+
+std::shared_ptr<Server> Server::create(Endpoint endpoint, ServerOptions options,
+                                       std::shared_ptr<IoRuntime> runtime) {
+  return std::shared_ptr<Server>(new Server(std::move(endpoint), std::move(options), std::move(runtime)));
+}
+
+Server::Server(Endpoint endpoint, ServerOptions options, std::shared_ptr<IoRuntime> runtime)
+    : runtime_(std::move(runtime)),
+      endpoint_(std::move(endpoint)),
+      options_(std::move(options)),
+      impl_(std::make_shared<Impl>(runtime_->context())) {}
+
+Server::~Server() { stop(); }
+
+void Server::start(RequestHandler handler) {
+  if (endpoint_.kind != Endpoint::Kind::Tcp)
+    throw TransportError(ICP_ERR_INVALID_ARG, "named pipes are not supported yet: " + endpoint_.to_string());
+  {
+    std::lock_guard lock(mutex_);
+    if (started_ || stopped_) throw TransportError(ICP_ERR_STATE, "server already started or stopped");
+    started_ = true;
+  }
+  handler_ = std::move(handler);
+
+  std::error_code ec;
+  tcp::resolver resolver(runtime_->context());
+  const auto results = resolver.resolve(endpoint_.host, std::to_string(endpoint_.port),
+                                        tcp::resolver::passive | tcp::resolver::numeric_service, ec);
+  if (ec || results.empty())
+    throw TransportError(ICP_ERR_INVALID_ARG, "cannot resolve '" + endpoint_.host + "': " + ec.message());
+
+  auto& acceptor = impl_->acceptor;
+  const tcp::endpoint bind_to = results.begin()->endpoint();
+  acceptor.open(bind_to.protocol(), ec);
+#ifdef _WIN32
+  // Keep other processes from binding the same port (no SO_REUSEADDR hijacking).
+  if (!ec) acceptor.set_option(asio::detail::socket_option::boolean<SOL_SOCKET, SO_EXCLUSIVEADDRUSE>(true), ec);
+#else
+  if (!ec) acceptor.set_option(tcp::acceptor::reuse_address(true), ec);
+#endif
+  if (!ec) acceptor.bind(bind_to, ec);
+  if (!ec) acceptor.listen(asio::socket_base::max_listen_connections, ec);
+  if (ec) {
+    std::error_code ignored;
+    acceptor.close(ignored);
+    throw TransportError(ICP_ERR_INVALID_ARG, "cannot listen on " + endpoint_.to_string() + ": " + ec.message());
+  }
+  const auto local = acceptor.local_endpoint(ec);
+  endpoint_.host = local.address().to_string();
+  endpoint_.port = local.port();
+
+  asio::post(acceptor.get_executor(), [self = shared_from_this()] { self->accept_next(); });
+}
+
+void Server::accept_next() {
+  impl_->acceptor.async_accept(asio::make_strand(runtime_->context()),
+                               [weak = weak_from_this()](std::error_code ec, tcp::socket socket) {
+    auto self = weak.lock();
+    if (!self) return;
+    if (ec == asio::error::operation_aborted || !self->impl_->acceptor.is_open()) return;
+    if (!ec) {
+      std::error_code ignored;
+      socket.set_option(tcp::no_delay(true), ignored);
+      const auto remote = socket.remote_endpoint(ignored);
+      const std::string peer = "tcp://" + remote.address().to_string() + ":" + std::to_string(remote.port());
+      self->on_session(std::make_shared<StreamSession<tcp::socket>>(std::move(socket), peer,
+                                                                    self->options_.max_payload));
+    }
+    self->accept_next();   // keep accepting after a failed accept too
+  });
+}
+
+void Server::on_session(std::shared_ptr<Session> session) {
+  {
+    std::lock_guard lock(mutex_);
+    if (stopped_) {
+      session->close("server stopped");
+      return;
+    }
+    sessions_.insert(session);
+  }
+
+  // Close connections that do not complete the handshake in time.
+  auto timer = std::make_shared<asio::steady_timer>(session->executor(), options_.handshake_timeout);
+  timer->async_wait([timer, weak = std::weak_ptr<Session>(session)](std::error_code ec) {
+    if (ec) return;
+    if (auto s = weak.lock(); s && !s->authenticated) s->close("handshake timeout");
+  });
+
+  std::weak_ptr<Server> weak = weak_from_this();
+  session->start(
+      [weak](const std::shared_ptr<Session>& s, Frame&& frame) {
+        if (auto self = weak.lock()) self->on_frame(s, std::move(frame));
+      },
+      [weak](const std::shared_ptr<Session>& s, const std::string&) {
+        if (auto self = weak.lock()) {
+          std::lock_guard lock(self->mutex_);
+          self->sessions_.erase(s);
+        }
+      });
+}
+
+void Server::on_frame(const std::shared_ptr<Session>& session, Frame&& frame) {
+  if (!session->authenticated) {
+    if (frame.type != FrameType::Handshake)
+      return session->send(error_frame(0, ICP_ERR_PROTOCOL, "handshake expected"), true);
+    protocol::Hello hello;
+    if (protocol::decode_hello(frame.payload, hello) != protocol::Error::None)
+      return session->send(error_frame(0, ICP_ERR_PROTOCOL, "malformed handshake"), true);
+    if (hello.version != protocol::kVersion)
+      return session->send(error_frame(0, ICP_ERR_PROTOCOL,
+                                       "unsupported protocol version " + std::to_string(hello.version)),
+                           true);
+    if (!token_equal(hello.token, options_.auth_token))
+      return session->send(error_frame(0, ICP_ERR_AUTH, "invalid auth token"), true);
+
+    session->authenticated = true;
+    Frame reply;
+    reply.type = FrameType::Handshake;
+    reply.payload = protocol::encode_hello({protocol::kVersion, "", ""});
+    return session->send(reply);
+  }
+
+  switch (frame.type) {
+    case FrameType::Request:
+    case FrameType::Event:
+      if (handler_) handler_(session, std::move(frame));
+      return;
+    case FrameType::Heartbeat: {
+      Frame pong;
+      pong.type = FrameType::Heartbeat;
+      return session->send(pong);
+    }
+    default:
+      return session->send(error_frame(0, ICP_ERR_PROTOCOL, "unexpected frame type from client"), true);
+  }
+}
+
+void Server::stop() {
+  std::set<std::shared_ptr<Session>> sessions;
+  {
+    std::lock_guard lock(mutex_);
+    if (stopped_) return;
+    stopped_ = true;
+    sessions.swap(sessions_);
+  }
+  // Close the acceptor on its strand and wait, so no accept is in flight afterwards.
+  auto& acceptor = impl_->acceptor;
+  if (runtime_->in_io_thread()) {
+    // Waiting here could block the only thread that runs the strand: post instead.
+    if (auto keep = weak_from_this().lock()) {
+      asio::post(acceptor.get_executor(), [&acceptor, keep] {
+        std::error_code ignored;
+        acceptor.close(ignored);
+      });
+    } else {
+      // Destructor running on an I/O thread: close on the acceptor's own strand, which
+      // keeps the acceptor alive until then.
+      asio::post(acceptor.get_executor(), [impl = impl_] {
+        std::error_code ignored;
+        impl->acceptor.close(ignored);
+      });
+    }
+  } else {
+    std::promise<void> done;
+    asio::post(acceptor.get_executor(), [&acceptor, &done] {
+      std::error_code ignored;
+      acceptor.close(ignored);
+      done.set_value();
+    });
+    done.get_future().wait();
+  }
+  for (const auto& s : sessions) s->close("server stopped");
+}
+
+Endpoint Server::local_endpoint() const { return endpoint_; }
+
+std::size_t Server::session_count() const {
+  std::lock_guard lock(mutex_);
+  return sessions_.size();
+}
+
+}  // namespace icp::transport
