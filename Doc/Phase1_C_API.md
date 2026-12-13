@@ -61,7 +61,32 @@ Not in the header yet, added later by appending: `icp_client_call_async` and asy
 1. Default worker threads: 2 (report Section 9.1 says 2–4).
 2. Should `icp_client_call` keep its buffer-returning form, or should it also deliver by callback
    like `icp_call`? Keeping both costs little; removing one is easier before v1.0 than after.
-3. Wire protocol version 1 has no handshake frame layout yet. Proposal for task 2: the client sends
-   a Handshake frame (type 6) with a MessagePack map `{ "v": 1, "token": "...", "name": "..." }`,
-   the server answers with `{ "v": 1 }` or an Error frame. Wrong token gives `ICP_ERR_AUTH`.
-4. Maximum frame size: fixed at 64 MB in Phase 1, configurable later.
+3. Maximum frame size: fixed at 64 MB in Phase 1, configurable later.
+
+## Wire protocol version 1: decisions from task 2
+
+Implemented in `native/src/protocol/frame.hpp` and `.cpp`, tested in `tests/native/test_frame.cpp`
+(golden bytes, round trips, every rejection rule, random input).
+
+1. **Magic is the byte sequence `I C P 1`.** The report writes it as the integer `0x49435031`
+   and also says integers are little-endian, which would put `1 P C I` on the wire. The readable
+   order is used, so the magic shows as `ICP1` in a hex dump.
+2. **Handshake.** After connecting, the client sends a Handshake frame (type 6) with the
+   MessagePack map `{ "v": 1, "token": "...", "name": "..." }`. The server answers with a Handshake
+   frame `{ "v": 1 }`, or an Error frame and closes. Wrong token gives `ICP_ERR_AUTH`. The token
+   travels in clear text until TLS arrives in Phase 5.
+3. **Error frames** carry `{ "code": <icp_status>, "msg": "..." }`, so the caller gets both the
+   status and the text. An Error frame with request id 0 is a connection-level error, for example
+   a failed handshake.
+4. **Request ids.** A request needs a non-zero id unless it has the no-reply flag; responses need
+   the id of their request; events and heartbeats use 0.
+5. **Flags.** Compression (bit 0) is reserved and rejected in version 1. No-reply (bit 1) and the
+   context block (bit 2) are only valid on requests. Unknown bits are rejected, so a later
+   feature needs a new protocol version or a handshake agreement.
+6. **Method names** are required on requests and events, forbidden on other types, at most
+   1024 bytes and free of NUL characters.
+7. **Context block.** Only the fields that are set are sent; `hop` is always present. Unknown keys
+   are ignored, so later versions can add fields.
+8. **Hostile input.** The protocol's own MessagePack maps (context, handshake, error) are decoded
+   with limits (64 entries, 64 KB strings, depth 4), so a peer cannot make the DLL allocate huge
+   amounts of memory. The application payload is not decoded by the DLL at all.

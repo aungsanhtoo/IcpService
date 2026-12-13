@@ -4,10 +4,11 @@ add_executable(icp_native_tests
   test_version.cpp
   test_dependencies.cpp
   test_c_api.cpp
+  test_frame.cpp
   test_header_c.c
 )
 target_link_libraries(icp_native_tests PRIVATE
-  icpservice asio::asio msgpack-cxx GTest::gtest_main
+  icpservice icp_core GTest::gtest_main
 )
 if(MSVC)
   target_compile_options(icp_native_tests PRIVATE /W4 /utf-8 $<$<COMPILE_LANGUAGE:CXX>:/permissive->)
