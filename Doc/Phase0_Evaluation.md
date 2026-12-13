@@ -28,16 +28,20 @@ The call must return the result, the updated `gain` and the `unit`.
 
 | Criterion | Weight | Ice | eCAL / Zenoh | gRPC + wrapper | IcpService |
 |---|---|---|---|---|---|
-| License fits (permissive needed for v2.0 Public) | Must | | | | |
-| Out / in-out parameters | High | | | | |
-| One-line call API achievable | High | | | | |
-| C# binding quality and maintenance | High | | | | |
-| One shared native library | Medium | | | | |
-| Remote object references | Medium | | | | |
-| Shared memory on the same PC | Low | | | | |
-| Round-trip latency, 64 B (p50 / p99) | Medium | | | | |
-| Setup and build effort on Windows | Medium | | | | |
-| Remaining effort to the v1.0 scope | High | | | | |
+| License fits (permissive needed for v2.0 Public) | Must | ✗ GPLv2 or commercial | | | |
+| Out / in-out parameters | High | Out ✓; in-out ✗ (in + out) | | | |
+| One-line call API achievable | High | Partly: typed proxies; call by name needs a layer | | | |
+| C# binding quality and maintenance | High | ✓ First-class, released with C++ | | | |
+| One shared native library | Medium | ✗ Three runtimes | | | |
+| Remote object references | Medium | ✓ Proxies, object adapters | | | |
+| Shared memory on the same PC | Low | ✗ | | | |
+| Round-trip latency, 64 B (p50 / p99) | Medium | C++↔C++ 81 / 194 µs; cross-language 136–431 / 419–1534 µs | | | |
+| Setup and build effort on Windows | Medium | Low: pip and NuGet; two CMake fixes for C++ | | | |
+| Remaining effort to the v1.0 scope | High | Lower: transport, TLS, async, proxies exist; simple-call layer still needed | | | |
+
+## Detailed results
+
+- ZeroC Ice 3.8.3: [`eval/ice/RESULTS.md`](../eval/ice/RESULTS.md), all 9 language pairs pass.
 
 ## Result
 

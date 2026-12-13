@@ -1,0 +1,3 @@
+# Downloaded packages, venv, generated code and build output (recreated by run_matrix.ps1)
+_deps/
+cs/generated/
