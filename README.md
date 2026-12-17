@@ -12,7 +12,9 @@ defined by an annotated stub, with out values returned as a tuple). It needs the
 package (`python -m pip install msgpack`). Typed proxies call a whole service like a local
 object: `Icp.Proxy<IDevice>(peer)` in C#, `icp.proxy(Device, peer)` in Python, structs of
 `Method::bind(peer)` in C++. A service can be defined once in a TOML file (`idl/`) and
-generated for all three languages with `tools/icpgen.py`. It builds and is tested
+generated for all three languages with `tools/icpgen.py`. Sample servers and clients in
+the three languages work in every combination: ctest runs all nine server/client pairs
+(`interop.<server>.<client>`), over TCP and, on Windows, named pipes. It builds and is tested
 on Windows x64 and Linux x64. Design and plan: [`Doc/`](Doc/); decisions and open points:
 [`Doc/Phase1_C_API.md`](Doc/Phase1_C_API.md), [`Doc/Phase2_Bindings.md`](Doc/Phase2_Bindings.md).
 
@@ -29,6 +31,9 @@ on Windows x64 and Linux x64. Design and plan: [`Doc/`](Doc/); decisions and ope
 | `tools/` | `icpgen.py`: C++, C# and Python code from a definition file |
 | `cmake/` | `icp_generate_cpp()`: generate a C++ header at build time |
 | `samples/cpp/measure/` | C++ server and client of the `idl/device.toml` service |
+| `samples/dotnet/measure/` | The same in C#: `MeasureSample server` / `client` |
+| `samples/python/measure/` | The same in Python: `measure.py server` / `client` |
+| `samples/run_pair.py` | Runs one server/client pair (used by ctest) |
 | `bench/` | Benchmark against the M0 frameworks; results in `bench/RESULTS.md` |
 | `eval/` | Phase 0 evaluation of Ice, eCAL and gRPC |
 | `Doc/` | Analysis report, development plan, Phase 0 evaluation, Phase 1 and 2 decisions |
@@ -49,7 +54,8 @@ Run from the **Developer PowerShell for VS 2026** (it puts `cmake` on the PATH a
 ```powershell
 cmake --preset windows-x64          # first run downloads asio, msgpack and gtest through vcpkg
 cmake --build --preset release
-ctest --preset release              # C++, Python and C# tests
+ctest --preset release              # C++, Python and C# tests, and the language matrix
+ctest --preset release -R interop   # only the server/client pairs
 ```
 
 The DLL is written to `build/bin/Release/icpservice.dll`. The Python and C# tests load it through

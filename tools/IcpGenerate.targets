@@ -1,0 +1,37 @@
+<!-- Generates C# code from IcpService definition files with tools/icpgen.py before compiling.
+
+     In a project:
+       <ItemGroup> <IcpDefinition Include="path/to/device.toml" /> </ItemGroup>
+       <Import Project="path/to/tools/IcpGenerate.targets" />
+
+     Each definition becomes obj/.../icpgen/<name>.icp.cs, regenerated when the definition or
+     the generator changes. IcpPython selects the Python command (default: python), which
+     must be Python 3.11 or newer. -->
+<Project>
+  <PropertyGroup>
+    <IcpPython Condition="'$(IcpPython)' == ''">python</IcpPython>
+    <IcpGenScript>$(MSBuildThisFileDirectory)icpgen.py</IcpGenScript>
+  </PropertyGroup>
+
+  <!-- IntermediateOutputPath is defined after the project body, so the output folder is set here. -->
+  <Target Name="IcpGeneratePaths">
+    <PropertyGroup>
+      <IcpGenDir>$(IntermediateOutputPath)icpgen/</IcpGenDir>
+    </PropertyGroup>
+  </Target>
+
+  <Target Name="IcpGenerate" BeforeTargets="CoreCompile" DependsOnTargets="IcpGeneratePaths"
+          Condition="'@(IcpDefinition)' != ''"
+          Inputs="@(IcpDefinition);$(IcpGenScript)"
+          Outputs="@(IcpDefinition->'$(IcpGenDir)%(Filename).icp.cs')">
+    <Exec Command="&quot;$(IcpPython)&quot; &quot;$(IcpGenScript)&quot; &quot;%(IcpDefinition.FullPath)&quot; --csharp &quot;$(IcpGenDir)%(IcpDefinition.Filename).icp.cs&quot;" />
+  </Target>
+
+  <Target Name="IcpIncludeGenerated" BeforeTargets="CoreCompile" DependsOnTargets="IcpGenerate"
+          Condition="'@(IcpDefinition)' != ''">
+    <ItemGroup>
+      <Compile Include="@(IcpDefinition->'$(IcpGenDir)%(Filename).icp.cs')" />
+      <FileWrites Include="@(IcpDefinition->'$(IcpGenDir)%(Filename).icp.cs')" />
+    </ItemGroup>
+  </Target>
+</Project>

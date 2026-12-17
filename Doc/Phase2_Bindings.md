@@ -236,7 +236,7 @@ argument and handler errors, notify, typed calls with outs as a tuple, structs, 
 mapping, integer ranges, version and signature mismatches, GC with 8 threads. They also
 start the C++ sample server and call `Measure`, `MoveTo` (struct result) and `Add` from
 Python. With task 2 this covers the C++ server with C# and Python clients; the full
-9-pair matrix is task 7.
+9-pair matrix is task 7 (done: see below).
 
 ## Typed proxies: decisions from task 5
 
@@ -362,3 +362,47 @@ type mapping, determinism, the command line and `--check`, and the generated Pyt
 against the library); one C# test calls the C++ service through the generated C# interface,
 where both sides come from `idl/device.toml`. ctest: 147 tests, all passing in Release and
 Debug.
+
+## Language matrix: decisions from task 7
+
+Every sample server is called by every sample client, in separate processes: the Phase 2
+exit criterion (M2). The three samples implement the same service, generated from
+`idl/device.toml`, and make the same checks: a plain call (`Add`), `Measure` with in/out and
+out parameters, `MoveTo` with a struct result, an exception in the server arriving as a
+remote error with its text, and a call through a peer with a timeout.
+
+| | C++ client | C# client | Python client |
+|---|---|---|---|
+| **C++ server** | `interop.cpp.cpp` | `interop.cpp.dotnet` | `interop.cpp.python` |
+| **C# server** | `interop.dotnet.cpp` | `interop.dotnet.dotnet` | `interop.dotnet.python` |
+| **Python server** | `interop.python.cpp` | `interop.python.dotnet` | `interop.python.python` |
+
+1. **Samples are the test.** Instead of test-only programs, the matrix runs the samples
+   users read: `samples/cpp/measure` (`measure_server`, `measure_client`),
+   `samples/dotnet/measure` (one program, `MeasureSample server|client`) and
+   `samples/python/measure/measure.py server|client`. All servers print
+   `listening on <endpoint>` and stop when their input closes; all clients exit 0 only if
+   every check passed.
+2. **One runner for all pairs.** `samples/run_pair.py` (replaces
+   `samples/cpp/measure/run_demo.py`) starts the server on a free port, passes the actual
+   endpoint to the client and returns the client's exit code; a server that does not start
+   or does not stop fails the test.
+3. **Both transports.** On Windows each pair also runs over a named pipe
+   (`interop.<server>.<client>.pipe`, 18 tests); on Linux TCP only, until the Unix domain
+   socket transport of Phase 6. `sample.cpp.measure` and `sample.cpp.measure.pipe` became
+   `interop.cpp.cpp` and `interop.cpp.cpp.pipe`.
+4. **Generated code in the samples.** The C# sample generates its interface at build time
+   through `tools/IcpGenerate.targets`, now shared with the test project (an `IcpDefinition`
+   item per definition file). The Python sample's `device_icp.py` is committed, as a project
+   without a build step would do; ctest `tools.icpgen.samples` fails when it no longer
+   matches `idl/device.toml` (`icpgen --check`).
+5. **Build of the C# sample.** A ctest fixture (`dotnet.sample.build`) builds it in the
+   configuration under test, as `dotnet.binding` does; the pairs with a C# side require it.
+6. **Sanitizer run.** The ASan/UBSan preset already left out the Python and .NET tests (their
+   runtimes cannot load an instrumented library); it now also leaves out `tools.*` and every
+   pair with a Python or C# side, so `interop.cpp.cpp` still runs there. This also fixes
+   task 6, whose `tools.icpgen` loads the library from Python and was not excluded.
+
+The in-process cross-language tests of tasks 2 to 6 (`CppInteropTests`, `test_cpp_interop`)
+stay: they check details (every error status, argument checks) that the samples do not.
+ctest: 165 tests, all passing in Release and Debug on Windows.

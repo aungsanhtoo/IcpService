@@ -24,30 +24,10 @@
     <Using Include="Xunit" />
   </ItemGroup>
 
-  <!-- Generate the sample service (idl/device.toml) with tools/icpgen.py before compiling,
-       as an application would. IcpPython overrides the Python command. The output path is
-       set inside the targets: IntermediateOutputPath is defined only after this file. -->
-  <PropertyGroup>
-    <IcpPython Condition="'$(IcpPython)' == ''">python</IcpPython>
-    <IcpRoot>$(MSBuildThisFileDirectory)../../</IcpRoot>
-  </PropertyGroup>
-
-  <Target Name="IcpGeneratePaths">
-    <PropertyGroup>
-      <IcpGenerated>$(IntermediateOutputPath)icpgen/Device.icp.cs</IcpGenerated>
-    </PropertyGroup>
-  </Target>
-
-  <Target Name="IcpGenerate" BeforeTargets="CoreCompile" DependsOnTargets="IcpGeneratePaths"
-          Inputs="$(IcpRoot)idl/device.toml;$(IcpRoot)tools/icpgen.py" Outputs="$(IcpGenerated)">
-    <Exec Command="&quot;$(IcpPython)&quot; &quot;$(IcpRoot)tools/icpgen.py&quot; &quot;$(IcpRoot)idl/device.toml&quot; --csharp &quot;$(IcpGenerated)&quot;" />
-  </Target>
-
-  <Target Name="IcpIncludeGenerated" BeforeTargets="CoreCompile" DependsOnTargets="IcpGenerate">
-    <ItemGroup>
-      <Compile Include="$(IcpGenerated)" />
-      <FileWrites Include="$(IcpGenerated)" />
-    </ItemGroup>
-  </Target>
+  <!-- The sample service, generated from idl/device.toml before compiling. -->
+  <ItemGroup>
+    <IcpDefinition Include="../../idl/device.toml" />
+  </ItemGroup>
+  <Import Project="../../tools/IcpGenerate.targets" />
 
 </Project>

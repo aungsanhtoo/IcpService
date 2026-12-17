@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- C# sample of the idl/device.toml service: "MeasureSample server" and
+       "MeasureSample client", interchangeable with the C++ and Python samples. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="MessagePack" Version="3.1.12" />
+    <ProjectReference Include="../../../dotnet/IcpService.Net/IcpService.Net.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <IcpDefinition Include="../../../idl/device.toml" />
+  </ItemGroup>
+  <Import Project="../../../tools/IcpGenerate.targets" />
+
+</Project>
