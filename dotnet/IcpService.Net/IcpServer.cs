@@ -50,6 +50,13 @@ public sealed class IcpServer : IDisposable
         RegisterRaw(method, method.Handler(handler));
     }
 
+    /// <summary>Registers every method of a service interface, implemented by
+    /// <paramref name="implementation"/>; each becomes a typed method (name and version from
+    /// <see cref="IcpMethodAttribute"/>, else the method name and 1).
+    /// <c>server.Register&lt;IDevice&gt;(new Device());</c></summary>
+    public void Register<TService>(TService implementation) where TService : class =>
+        ServiceContract.For(typeof(TService)).Register(implementation, RegisterRaw);
+
     /// <summary>Registers a byte-level handler before <see cref="Start"/>. A name can be registered once.</summary>
     public unsafe void RegisterRaw(string method, IcpHandler handler)
     {

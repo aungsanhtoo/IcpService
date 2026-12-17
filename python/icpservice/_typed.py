@@ -345,7 +345,9 @@ class Method(MethodDescription):
     def from_function(cls, fn: Callable, name: str | None = None, version: int = 1) -> "Method":
         hints = _annotations(fn)
         params = []
-        for p in inspect.signature(fn).parameters.values():
+        for i, p in enumerate(inspect.signature(fn).parameters.values()):
+            if i == 0 and p.name == "self":   # a method stub in an interface class
+                continue
             if p.name not in hints:
                 raise TypeError(f"{fn.__name__}: parameter '{p.name}' needs a type annotation")
             params.append((p.name, hints[p.name]))
@@ -511,7 +513,15 @@ def call(peer: str, method: str, *args: Any, timeout: float | None = DEFAULT_TIM
 
 
 def _register(name_or_method: Any, fn: Callable | None, add_raw: Callable[[Any, Callable], None]) -> Any:
-    """Shared by serve() and Server.register(): direct call or decorator, plain or typed."""
+    """Shared by serve() and Server.register(): direct call or decorator, plain or typed,
+    or every method of an interface class."""
+    if isinstance(name_or_method, type):
+        if fn is None:
+            raise TypeError(f"pass an object that implements {name_or_method.__name__}: "
+                            f"serve({name_or_method.__name__}, implementation)")
+        for attr, m in _contract(name_or_method).items():
+            add_raw(m, m._handler(_implementation_of(name_or_method, fn, attr)))
+        return fn
     if callable(name_or_method) and not isinstance(name_or_method, Method) and fn is None:
         fn, name_or_method = name_or_method, name_or_method.__name__   # bare @serve
 
@@ -527,9 +537,9 @@ def _register(name_or_method: Any, fn: Callable | None, add_raw: Callable[[Any, 
     return add(fn) if fn is not None else add
 
 
-def serve(name_or_method: Any, fn: Callable | None = None) -> Any:
-    """Serve a plain function or a typed method on the default server. Direct or as a
-    decorator; the function is returned unchanged:
+def serve(name_or_method: Any, fn: Any = None) -> Any:
+    """Serve a plain function, a typed method or an interface on the default server. Direct
+    or as a decorator; the function is returned unchanged:
 
         icp.serve("Add", lambda a, b: a + b)
 
@@ -538,6 +548,8 @@ def serve(name_or_method: Any, fn: Callable | None = None) -> Any:
 
         @icp.serve(Measure)        # typed method
         def measure(channel, gain): return 100 * channel * gain, gain, "mV"
+
+        icp.serve(Device, DeviceImpl())   # every method of an @icp.interface class
     """
     return _register(name_or_method, fn, serve_raw)
 
@@ -554,3 +566,85 @@ class Peer:
 
     def __repr__(self) -> str:
         return f"Peer({self.peer!r}, timeout={self.timeout!r})"
+
+
+# ---- interfaces and proxies -------------------------------------------------------------
+
+
+def interface(cls: type) -> type:
+    """Mark a class of annotated method stubs as a service interface. Each public method is a
+    typed method (named after the method, version 1, unless decorated with @icp.method):
+
+        @icp.interface
+        class Device:
+            def Measure(self, channel: int, gain: icp.InOut[float], unit: icp.Out[str]) -> int: ...
+            def MoveTo(self, target: float, speed: float) -> MoveResult: ...
+
+            @icp.method("Sum", version=2)
+            def Add(self, a: int, b: int) -> int: ...
+
+    Callers use icp.proxy(Device, peer); servers serve an object with the same methods:
+    icp.serve(Device, DeviceImpl()). Methods of base interfaces are included.
+    """
+    methods: dict[str, Method] = {}
+    for klass in reversed(cls.__mro__[:-1]):   # bases first, object excluded
+        for attr, value in vars(klass).items():
+            if attr.startswith("_"):
+                continue
+            if isinstance(value, Method):
+                methods[attr] = value
+            elif inspect.isfunction(value):
+                methods[attr] = Method.from_function(value)
+    names = [m.name for m in methods.values()]
+    duplicate = next((n for n in names if names.count(n) > 1), None)
+    if duplicate is not None:
+        raise TypeError(f"{cls.__name__}: more than one method is named {duplicate!r}")
+    for m in methods.values():
+        m.signature   # an invalid description fails now
+    cls.__icp_methods__ = methods
+    return cls
+
+
+def _contract(cls: type) -> dict[str, Method]:
+    if "__icp_methods__" not in vars(cls):
+        interface(cls)
+    return cls.__icp_methods__
+
+
+def _implementation_of(cls: type, implementation: Any, attr: str) -> Callable:
+    fn = getattr(implementation, attr, None)
+    stub = next((vars(k)[attr] for k in cls.__mro__ if attr in vars(k)), None)
+    if fn is None or isinstance(fn, Method) or getattr(fn, "__func__", None) is stub:
+        raise TypeError(f"{type(implementation).__name__} does not implement {cls.__name__}.{attr}")
+    return fn
+
+
+_proxy_types: dict[type, type] = {}
+
+
+def proxy(cls: type, target: "str | Client", timeout: float | None = DEFAULT_TIMEOUT) -> Any:
+    """An object whose methods call the interface's typed methods on ``target`` (a peer
+    endpoint, through the connection pool, or a Client). It is an instance of ``cls``.
+    In/out and out values come back after the result, as with Method.call:
+
+        device = icp.proxy(Device, "tcp://pc-b:5555")
+        value, gain, unit = device.Measure(1, 2.0)
+    """
+    methods = _contract(cls)
+    proxy_type = _proxy_types.get(cls)
+    if proxy_type is None:
+        def make(attr: str, m: Method) -> Callable:
+            def call(self, *args: Any) -> Any:
+                return m.call(self._icp_target, *args, timeout=self._icp_timeout)
+
+            call.__name__ = attr
+            call.__doc__ = f"Remote call of {m.name}@{m.version}."
+            return call
+
+        namespace = {attr: make(attr, m) for attr, m in methods.items()}
+        namespace["__repr__"] = lambda self: f"<{cls.__name__} proxy for {self._icp_target!r}>"
+        proxy_type = _proxy_types.setdefault(cls, type(f"{cls.__name__}Proxy", (cls,), namespace))
+    instance = object.__new__(proxy_type)
+    instance._icp_target = target
+    instance._icp_timeout = timeout
+    return instance

@@ -9,9 +9,12 @@ namespace IcpService;
 internal sealed class DelegateShape
 {
     public DelegateShape(Type delegateType)
+        : this(delegateType.GetMethod("Invoke") ?? throw new ArgumentException($"{delegateType.Name} is not a delegate type")) { }
+
+    /// <summary>The shape of any method: a delegate's Invoke or an interface method.</summary>
+    public DelegateShape(MethodInfo method)
     {
-        Invoke = delegateType.GetMethod("Invoke")
-            ?? throw new ArgumentException($"{delegateType.Name} is not a delegate type");
+        Invoke = method;
         var ps = Invoke.GetParameters();
         Names = ps.Select((p, i) => string.IsNullOrEmpty(p.Name) ? $"p{i + 1}" : p.Name).ToArray();
         Types = ps.Select(p => p.ParameterType.IsByRef ? p.ParameterType.GetElementType()! : p.ParameterType).ToArray();
@@ -42,10 +45,11 @@ internal static class Invoker
     private static Expression CastTo(Expression value, Type type) =>
         Expression.Call(CastMethod.MakeGenericMethod(type), value);
 
-    /// <summary>Server side: runs <paramref name="fn"/> with values[i] as argument i. Values of
+    /// <summary>Server side: runs the shape's method on <paramref name="target"/> (a delegate,
+    /// or an object implementing an interface) with values[i] as argument i. Values of
     /// ref and out parameters are written back into the array. Returns the boxed result, or
     /// null for void.</summary>
-    public static Func<object?[], object?> ForHandler(Delegate fn, DelegateShape shape)
+    public static Func<object?[], object?> ForHandler(object target, DelegateShape shape)
     {
         var values = Expression.Parameter(typeof(object[]), "values");
         var locals = shape.Types.Select((t, i) => Expression.Variable(t, shape.Names[i])).ToArray();
@@ -53,7 +57,8 @@ internal static class Invoker
         for (int i = 0; i < locals.Length; i++)
             body.Add(Expression.Assign(locals[i], CastTo(Expression.ArrayIndex(values, Expression.Constant(i)), shape.Types[i])));
 
-        Expression call = Expression.Call(Expression.Constant(fn), shape.Invoke, locals);
+        var instance = Expression.Convert(Expression.Constant(target), shape.Invoke.DeclaringType!);
+        Expression call = Expression.Call(instance, shape.Invoke, locals);
         var result = Expression.Variable(typeof(object), "result");
         body.Add(shape.Return == typeof(void)
             ? call

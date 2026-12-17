@@ -46,6 +46,13 @@ public sealed class CppMeasureServer : IDisposable
     }
 }
 
+/// <summary>The typed methods of the C++ sample (samples/cpp/measure/device_api.hpp).</summary>
+public interface ICppDevice
+{
+    int Measure(int channel, ref double gain, out string unit);
+    MoveResult MoveTo(double target, double speed);
+}
+
 public class CppInteropTests(CppMeasureServer cpp) : IClassFixture<CppMeasureServer>
 {
     private string Endpoint => cpp.Endpoint!;
@@ -82,6 +89,17 @@ public class CppInteropTests(CppMeasureServer cpp) : IClassFixture<CppMeasureSer
         var moveTo = TypedApiTests.MoveTo.Bind(Endpoint);
         Assert.Equal(new MoveResult(0, 12.5), moveTo(12.5, 3.0));
         Assert.Equal(new MoveResult(1, 0.0), moveTo(12.5, 0.0));
+    }
+
+    [Fact]
+    public void ProxyForTheCppServer()
+    {
+        if (cpp.Endpoint is null) return;
+        var device = Icp.Proxy<ICppDevice>(Endpoint);
+        double gain = 9.0;
+        Assert.Equal(800, device.Measure(1, ref gain, out string unit));
+        Assert.Equal((8.0, "mV"), (gain, unit));
+        Assert.Equal(new MoveResult(0, 1.5), device.MoveTo(1.5, 1.0));
     }
 
     [Fact]

@@ -23,6 +23,16 @@ come back after the result, as a tuple:
 
     value, gain, unit = Measure.call("tcp://127.0.0.1:5555", 1, 2.0)
 
+Interfaces: a class of method stubs, served by an object and called through a proxy:
+
+    @icp.interface
+    class Device:
+        def Measure(self, channel: int, gain: icp.InOut[float], unit: icp.Out[str]) -> int: ...
+
+    icp.serve(Device, MyDevice())
+    device = icp.proxy(Device, "tcp://127.0.0.1:5555")
+    value, gain, unit = device.Measure(1, 2.0)
+
 Byte-level API (requests and replies are MessagePack payloads you build yourself):
 
     import icpservice as icp
@@ -68,13 +78,14 @@ from ._core import (
     set_logger,
     shutdown,
 )
-from ._typed import InOut, Method, Out, Peer, call, f64, i32, i64, method, pack, serve, struct, u64, unpack
+from ._typed import (InOut, Method, Out, Peer, call, f64, i32, i64, interface, method, pack, proxy, serve,
+                     struct, u64, unpack)
 from ._native import library_path
 from ._native import last_error as _last_error
 from ._native import lib as _lib
 
 __all__ = [
-    "DEFAULT_TIMEOUT", "Client", "InOut", "Method", "Out", "Peer", "call", "f64", "i32", "i64", "method",
+    "DEFAULT_TIMEOUT", "Client", "InOut", "Method", "Out", "Peer", "call", "f64", "i32", "i64", "interface", "method", "proxy",
     "pack", "serve", "struct", "u64", "unpack", "Direction", "Handler", "IcpError", "LogLevel", "MethodDescription",
     "Param", "PassMode", "RemoteError", "Server", "Status", "Type", "call_raw", "configure", "last_error",
     "library_path", "listen", "listen_endpoint", "serve_raw", "set_logger", "shutdown", "version",

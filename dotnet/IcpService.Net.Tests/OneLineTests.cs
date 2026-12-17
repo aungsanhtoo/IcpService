@@ -119,6 +119,17 @@ public class OneLineTests(DefaultServerFixture fixture)
     }
 
     [Fact]
+    public void ServiceOnTheDefaultServer()
+    {
+        Icp.Serve<IDevice>(new Device());
+        var proxy = Icp.Proxy<IDevice>(fixture.Endpoint);
+        Assert.Equal(9, proxy.Add(4, 5));
+        double gain = 2;
+        Assert.Equal(400, proxy.Measure(2, ref gain, out var unit));
+        Assert.Equal("mV", unit);
+    }
+
+    [Fact]
     public void SetLoggerAcceptsAndClears()
     {
         Icp.SetLogger((_, _) => { }, IcpLogLevel.Debug);

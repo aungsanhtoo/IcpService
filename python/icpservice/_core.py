@@ -349,6 +349,8 @@ class Server:
 
             @server.register(Measure)
             def measure(channel, gain): return 100 * channel * gain, gain, "mV"
+
+            server.register(Device, MyDevice())   # every method of an @icp.interface class
         """
         from ._typed import _register
 

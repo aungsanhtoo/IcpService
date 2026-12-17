@@ -46,6 +46,28 @@ public static unsafe class Icp
     public static T Call<T>(string peer, string method, params object?[] args) =>
         new IcpPeer(peer).Call<T>(method, args);
 
+    /// <summary>
+    /// A proxy for a service interface on <paramref name="peer"/>: every method call is a typed
+    /// call through the connection pool, with ref and out arguments written back.
+    /// <code>
+    /// var device = Icp.Proxy&lt;IDevice&gt;("tcp://pc-b:5555");
+    /// int value = device.Measure(1, ref gain, out string unit);
+    /// </code>
+    /// </summary>
+    /// <exception cref="ArgumentException">The type is not a usable service interface.</exception>
+    public static TService Proxy<TService>(string peer, int timeoutMs = IcpClient.DefaultTimeoutMs) where TService : class
+    {
+        ArgumentNullException.ThrowIfNull(peer);
+        return IcpProxy.Create<TService>((method, request) => CallRaw(peer, method, request, timeoutMs));
+    }
+
+    /// <summary>A proxy for a service interface through a level 2 client.</summary>
+    public static TService Proxy<TService>(IcpClient client, int timeoutMs = IcpClient.DefaultTimeoutMs) where TService : class
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        return IcpProxy.Create<TService>((method, request) => client.CallRaw(method, request, timeoutMs));
+    }
+
     /// <summary>Calls a plain function on a peer and ignores its result.</summary>
     public static void Call(string peer, string method, params object?[] args) =>
         new IcpPeer(peer).Call(method, args);
@@ -140,6 +162,11 @@ public static unsafe class Icp
             status = Native.icp_serve_typed(native.Pointer, Dispatch.Entry, user);
         Dispatch.CheckOrUnpin(status, user);
     }
+
+    /// <summary>Serves every method of a service interface on the default server:
+    /// <c>Icp.Serve&lt;IDevice&gt;(new Device())</c>.</summary>
+    public static void Serve<TService>(TService implementation) where TService : class =>
+        ServiceContract.For(typeof(TService)).Register(implementation, ServeRaw);
 
     /// <summary>Starts the default server, once per process (a failed listen may be retried).
     /// It requires no auth token yet: listen on 127.0.0.1, or use <see cref="IcpServer"/>

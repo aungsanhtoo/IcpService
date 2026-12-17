@@ -9,7 +9,9 @@ Windows named pipes, with a C interface (`icpservice.h`) and a header-only C++ w
 typed methods with `ref` and `out` parameters, tested against the C++ sample server. The
 Python binding has the same two levels (`icp.call(peer, "Add", 2, 3)`, and typed methods
 defined by an annotated stub, with out values returned as a tuple). It needs the `msgpack`
-package (`python -m pip install msgpack`). It builds and is tested
+package (`python -m pip install msgpack`). Typed proxies call a whole service like a local
+object: `Icp.Proxy<IDevice>(peer)` in C#, `icp.proxy(Device, peer)` in Python, structs of
+`Method::bind(peer)` in C++. It builds and is tested
 on Windows x64 and Linux x64. Design and plan: [`Doc/`](Doc/); decisions and open points:
 [`Doc/Phase1_C_API.md`](Doc/Phase1_C_API.md), [`Doc/Phase2_Bindings.md`](Doc/Phase2_Bindings.md).
 

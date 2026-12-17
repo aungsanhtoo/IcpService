@@ -180,6 +180,39 @@ TEST(Wrapper, CopyInCopyOut) {
   EXPECT_EQ(unit, "mV");         // out: written by the server
 }
 
+// A typed proxy: a struct of bound methods (what the code generator will write).
+struct DeviceProxy {
+  explicit DeviceProxy(const std::string& peer) : Measure(::Measure.bind(peer)), MoveTo(::MoveTo.bind(peer)) {}
+  icp::Bound<decltype(::Measure)> Measure;
+  icp::Bound<decltype(::MoveTo)> MoveTo;
+};
+
+TEST(Wrapper, BoundMethodsAndProxyStruct) {
+  const auto measure = Measure.bind(default_peer());
+  double gain = 2.0;
+  std::string unit;
+  EXPECT_EQ(measure(3, gain, unit), 30);
+  EXPECT_DOUBLE_EQ(gain, 3.0);
+  EXPECT_EQ(unit, "mV");
+  EXPECT_EQ(measure.peer(), default_peer());
+  EXPECT_EQ(measure.method().signature(), Measure.signature());
+
+  DeviceProxy device(default_peer());
+  gain = 2.0;
+  EXPECT_EQ(device.Measure(1, gain, unit), 10);
+  const MoveResult moved = device.MoveTo(7.5, 1.0);
+  EXPECT_EQ(moved.code, 0);
+  EXPECT_DOUBLE_EQ(moved.position, 7.5);
+  EXPECT_THROW(device.Measure(99, gain, unit), icp::remote_error);
+
+  icp::Client client(default_peer());
+  const auto through_client = Measure.bind(client);
+  gain = 2.0;
+  EXPECT_EQ(through_client(4, gain, unit), 40);
+  EXPECT_EQ(through_client.peer(), "");
+  static_assert(std::is_same_v<icp::Bound<decltype(Measure)>, std::remove_const_t<decltype(measure)>>);
+}
+
 TEST(Wrapper, FailedTypedCallLeavesArgumentsUnchanged) {
   double gain = 2.0;
   std::string unit = "unchanged";

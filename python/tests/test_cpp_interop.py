@@ -14,6 +14,15 @@ from icpservice import IcpError, RemoteError, Status
 from .test_typed import Measure, MoveResult, MoveTo
 
 
+@icp.interface
+class CppDevice:
+    """The typed methods of the C++ sample (samples/cpp/measure/device_api.hpp)."""
+
+    def Measure(self, channel: int, gain: icp.InOut[float], unit: icp.Out[str]) -> int: ...
+
+    def MoveTo(self, target: float, speed: float) -> MoveResult: ...
+
+
 def _server_path():
     dll = os.environ.get("ICPSERVICE_DLL")
     if not dll:
@@ -56,6 +65,11 @@ class CppInteropTest(unittest.TestCase):
     def test_struct_result(self):
         self.assertEqual(MoveTo.call(self.endpoint, 12.5, 3.0), MoveResult(0, 12.5))
         self.assertEqual(MoveTo.call(self.endpoint, 12.5, 0.0), MoveResult(1, 0.0))
+
+    def test_proxy(self):
+        device = icp.proxy(CppDevice, self.endpoint)
+        self.assertEqual(device.Measure(1, 9.0), (800, 8.0, "mV"))
+        self.assertEqual(device.MoveTo(1.5, 1.0), MoveResult(0, 1.5))
 
     def test_plain_function(self):
         self.assertEqual(icp.call(self.endpoint, "Add", 2, 3), 5)

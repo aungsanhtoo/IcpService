@@ -237,3 +237,76 @@ mapping, integer ranges, version and signature mismatches, GC with 8 threads. Th
 start the C++ sample server and call `Measure`, `MoveTo` (struct result) and `Add` from
 Python. With task 2 this covers the C++ server with C# and Python clients; the full
 9-pair matrix is task 7.
+
+## Typed proxies: decisions from task 5
+
+A service is a set of typed methods; a proxy is an object whose methods call them. Each
+language uses its own way to describe the set. All of them use the typed-method wire layout
+and signature, so a C# proxy calls a C++ server, a Python proxy a C# service, and so on.
+
+```csharp
+// C#: an interface
+public interface IDevice
+{
+    int Measure(int channel, ref double gain, out string unit);
+    MoveResult MoveTo(double target, double speed);
+    [IcpMethod("Sum", Version = 2)] int Add(int a, int b);
+}
+server.Register<IDevice>(new Device());          // or Icp.Serve<IDevice>(...)
+IDevice device = Icp.Proxy<IDevice>("tcp://pc-b:5555");
+int value = device.Measure(1, ref gain, out string unit);
+```
+
+```python
+# Python: a class of annotated method stubs
+@icp.interface
+class Device:
+    def Measure(self, channel: int, gain: icp.InOut[float], unit: icp.Out[str]) -> int: ...
+    def MoveTo(self, target: float, speed: float) -> MoveResult: ...
+
+icp.serve(Device, MyDevice())                     # or server.register(Device, ...)
+device = icp.proxy(Device, "tcp://pc-b:5555")
+value, gain, unit = device.Measure(1, 2.0)
+```
+
+```cpp
+// C++: a struct of bound methods (no runtime reflection)
+struct DeviceProxy {
+  explicit DeviceProxy(const std::string& peer)
+      : Measure(device::Measure.bind(peer)), MoveTo(device::MoveTo.bind(peer)) {}
+  icp::Bound<decltype(device::Measure)> Measure;
+  icp::Bound<decltype(device::MoveTo)> MoveTo;
+};
+```
+
+1. **One typed method per interface method.** The wire name is the method name and the
+   version 1, unless `[IcpMethod("Name", Version = n)]` (C#) or `@icp.method("Name",
+   version=n)` (Python) says otherwise. Two methods with the same wire name are refused
+   (C# overloads need distinct names), as are properties and events in C#. Methods of base
+   interfaces are included.
+2. **Interfaces and single-method definitions are interchangeable.** A server registered from
+   an interface answers callers that use `IcpMethod<TDelegate>` or `icp.method`, and the
+   other way round: only name, version and signature matter (tested in both bindings).
+3. **C#: `DispatchProxy`**, part of .NET, with no code generation at build time. `ref` and
+   `out` arguments are written back only after a successful reply. The interface is checked
+   once per type (and cached); invalid interfaces raise `ArgumentException` when the proxy or
+   service is created. The shared request and reply code moved from `IcpMethod<TDelegate>`
+   into an internal `TypedCodec`, used by both.
+4. **Python: `icp.proxy` returns an instance of a subclass of the interface class**, so
+   `isinstance(device, Device)` holds. As with `Method.call`, in/out and out values come back
+   after the result. Implementations may subclass the interface or be any object with the
+   methods; a method left unimplemented (still the stub) is refused at registration.
+   `@icp.interface` is optional: `icp.proxy` and `icp.serve` describe an undecorated class
+   on first use.
+5. **C++: `Method::bind(peer)` and `Method::bind(client)`** return an `icp::BoundMethod`,
+   callable like the method itself; `icp::Bound<decltype(method)>` names its type. A proxy
+   for a service is a struct of these, written by hand for now and by the code generator
+   (task 6) from a definition file. Serving a whole C++ service at once also comes with the
+   generator; today each method is served with `icp::serve(Method, handler)`.
+6. **Proxies are thread-safe** and hold no connection of their own: they use the connection
+   pool or the given client.
+
+New tests: C# 9 (69 in total), Python 12 (88), C++ 1 (146 in ctest). They cover calls with
+ref, out and struct results, base interfaces, wire names and versions, invalid interfaces,
+interface ↔ single-method interoperation, the default server, 8 threads, and C# and Python
+proxies calling the C++ sample server.
