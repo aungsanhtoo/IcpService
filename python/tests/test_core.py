@@ -33,9 +33,9 @@ class ServerClientTest(unittest.TestCase):
     def test_echo_over_named_pipe(self):
         endpoint = f"pipe://IcpService.PyTests.{os.getpid()}.{uuid.uuid4().hex}"
         if sys.platform != "win32":
-            # Named pipes are Windows only (until Phase 6): the endpoint parses, start() refuses it.
-            with Server(endpoint) as server, self.assertRaises(IcpError) as ctx:
-                server.start()
+            # Named pipes are Windows only (until Phase 6): the server refuses them when created.
+            with self.assertRaises(IcpError) as ctx:
+                Server(endpoint)
             self.assertEqual(ctx.exception.status, Status.INVALID_ARG)
             return
         with start_echo(endpoint), Client(endpoint) as client:

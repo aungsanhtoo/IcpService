@@ -16,7 +16,9 @@ The CI workflow runs the same ctest presets on `windows-latest` and `ubuntu-24.0
 CI runs of the branch failed in `linux-release` only: two binding tests (since task 1) expected
 `pipe://` to be refused when a server is created on Linux, but the library refuses it in
 `start()`. Fixed on `main` in 281b587 and checked first on Linux (WSL, Ubuntu 24.04: 144 of 144
-tests, including the .NET tests and all 9 pairs); CI is green since then.
+tests, including the .NET tests and all 9 pairs); CI is green since then. After the C header
+review input, `icp_server_create` itself now refuses `pipe://` off Windows, and the tests
+expect the error there again.
 
 ## Result matrix
 
@@ -101,7 +103,7 @@ criterion. Throughput was not measured in Phase 2.
 | Open point | Planned for |
 |---|---|
 | Measure the binding overhead again on a quiet machine | Early Phase 3 |
-| Formal review and sign-off of `icpservice.h` (M1 criterion, still open) | Before the bindings are frozen (M3) |
+| Formal review and sign-off of `icpservice.h` (M1 criterion): review input and proposals applied, sign-off by a reviewer still open | Before Phase 3 freezes the API (M3) |
 | Async calls in C# (`Task`) and Python (`asyncio`); handlers returning `Task` are refused today | Phase 3 |
 | NuGet and PyPI packages; a NuGet build task for the generator | Phase 4 |
 | `pipe://` on Linux (Unix domain sockets) | Phase 6 |

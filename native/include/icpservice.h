@@ -97,7 +97,8 @@ typedef int (*icp_handler)(const uint8_t* req, size_t req_len, icp_reply* reply,
      "tcp://127.0.0.1:5555"   TCP (use 0.0.0.0 or an address to accept other PCs)
      "tcp://127.0.0.1:0"      TCP on a free port; read it with icp_server_endpoint
      "pipe://IcpService.Name" Windows named pipe \\.\pipe\IcpService.Name: this PC
-                              only, and only the same Windows user may connect
+                              only, and only the same Windows user may connect;
+                              fails with ICP_ERR_INVALID_ARG on other systems
    auth_token: shared secret every client must present, or NULL / "" for none. */
 ICP_API int icp_server_create(const char* endpoint, const char* auth_token,
                               icp_server** out);
@@ -119,7 +120,9 @@ ICP_API const char* icp_server_endpoint(icp_server* server);
 ICP_API int icp_server_stop(icp_server* server);
 
 /* Stop if needed and release the server. NULL is allowed. Inside one of the server's
-   own handlers the release happens on a helper thread once that handler returns. */
+   own handlers the release happens on a helper thread once that handler returns; the
+   reply of that call may then be lost (the caller gets ICP_ERR_DISCONNECTED), because
+   the connections close while the handler finishes. */
 ICP_API void icp_server_destroy(icp_server* server);
 
 /* Set the result payload (copied). Call at most once per handler invocation. */

@@ -16,7 +16,7 @@ Analysis Report: Section 7 (handle API), 21.5 (one-line calls), 22.3 (typed meth
 | Typed | `icp_method_signature`, `icp_server_register_typed`, `icp_serve_typed` | 2/3 | Phase 1 (end) to Phase 2 |
 
 Not in the header yet, added later by appending: `icp_client_call_async` and async handlers
-(Phase 3), `icp_describe` (Phase 2), remote references, cancellation and the call context
+(Phase 3), `icp_describe` (Phase 5, with discovery; see the Phase 2 input below), remote references, cancellation and the call context
 (Phase 3), security options (Phase 5).
 
 ## Decisions that differ from or add to the report draft
@@ -81,13 +81,19 @@ bindings showed about the open points and the header:
    endpoint on Linux, and `icp_server_start` then fails with `ICP_ERR_INVALID_ARG`. The C# and
    Python tests first expected the error from create (see Phase 2 M2 report). Refusing it in
    create would report the error earlier; it becomes moot in Phase 6 (Unix domain sockets).
-   Reviewer to decide: change now, or document the current behaviour.
+   **Applied (fix/open-issues):** `icp_server_create` now refuses `pipe://` off Windows, as
+   `icp_listen` and `icp_client_connect` already did; the header comment says so, and the
+   native, C# and Python tests check it.
 5. **New: `icp_describe` (planned for Phase 2) was not needed.** The bindings and the
    generator take method descriptions from code or from `idl/` files, so nothing asks a server
-   for its methods. Proposal: move it to Phase 5 (discovery), or drop it.
+   for its methods. **Applied:** moved to Phase 5, where discovery can use it; dropped then if
+   discovery does without it.
 6. **New: destroying a server inside its own handler.** It works (destruction is deferred),
    but the reply of that call may be lost (`ICP_ERR_DISCONNECTED`). Both bindings document
-   this; the header comment should say it too.
+   this. **Applied:** the comment on `icp_server_destroy` now says so.
+
+Points 1 to 3 need no change. With points 4 to 6 applied, nothing in the header is waiting
+for a decision; what remains is the review itself.
 
 ### Sign-off
 
