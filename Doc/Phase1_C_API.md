@@ -63,6 +63,38 @@ Not in the header yet, added later by appending: `icp_client_call_async` and asy
    like `icp_call`? Keeping both costs little; removing one is easier before v1.0 than after.
 3. Maximum frame size: fixed at 64 MB in Phase 1, configurable later.
 
+### Input from Phase 2 for the review (17 December 2026)
+
+The C# and Python bindings, the typed proxies and the code generator were built on the header
+unchanged: all 25 functions are used as they are, and no function had to be added. What the
+bindings showed about the open points and the header:
+
+1. **Worker threads (point 1).** The default of 2 was enough for every test and sample in all
+   three languages, including handlers that call back into the same process. No change
+   proposed.
+2. **Two call forms (point 2).** Both are used. The `Client` classes in C# and Python use the
+   buffer-returning `icp_client_call` (one copy into a managed array, then `icp_buffer_free`), and the
+   one-line calls use the callback form `icp_call`. Proposal: keep both.
+3. **Frame size (point 3).** No binding needed more than 64 MB. No change proposed before
+   Phase 3.
+4. **New: where `pipe://` is refused off Windows.** `icp_server_create` accepts a `pipe://`
+   endpoint on Linux, and `icp_server_start` then fails with `ICP_ERR_INVALID_ARG`. The C# and
+   Python tests first expected the error from create (see Phase 2 M2 report). Refusing it in
+   create would report the error earlier; it becomes moot in Phase 6 (Unix domain sockets).
+   Reviewer to decide: change now, or document the current behaviour.
+5. **New: `icp_describe` (planned for Phase 2) was not needed.** The bindings and the
+   generator take method descriptions from code or from `idl/` files, so nothing asks a server
+   for its methods. Proposal: move it to Phase 5 (discovery), or drop it.
+6. **New: destroying a server inside its own handler.** It works (destruction is deferred),
+   but the reply of that call may be lost (`ICP_ERR_DISCONNECTED`). Both bindings document
+   this; the header comment should say it too.
+
+### Sign-off
+
+| Reviewer | Date | Result |
+|---|---|---|
+| _(open)_ | | |
+
 ## Wire protocol version 1: decisions from task 2
 
 Implemented in `native/src/protocol/frame.hpp` and `.cpp`, tested in `tests/native/test_frame.cpp`
