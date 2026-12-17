@@ -341,6 +341,19 @@ class Server:
         finally:
             self._handle.release()
 
+    def register(self, name_or_method, fn=None):
+        """Register a plain function or a typed method (icp.Method) before start(); directly
+        or as a decorator, like icp.serve:
+
+            server.register("Add", lambda a, b: a + b)
+
+            @server.register(Measure)
+            def measure(channel, gain): return 100 * channel * gain, gain, "mV"
+        """
+        from ._typed import _register
+
+        return _register(name_or_method, fn, self.register_raw)
+
     def start(self, workers: int = 0) -> None:
         """Start listening with ``workers`` handler threads (0: the default, 2). A failed
         start, for example a port in use, may be retried."""
@@ -429,6 +442,19 @@ class Client:
             return ctypes.string_at(resp, length.value) if length.value else b""
         finally:
             lib().icp_buffer_free(resp)
+
+    def call(self, method: str, *args):
+        """Call a plain function: ``client.call("Add", 2, 3)``. Returns the decoded result
+        (None for a void function)."""
+        from ._typed import _plain_result, pack
+
+        return _plain_result(self.call_raw(method, pack(list(args))), method)
+
+    def notify(self, method: str, *args) -> None:
+        """One-way call of a plain function: no reply, no remote error."""
+        from ._typed import pack
+
+        self.notify_raw(method, pack(list(args)))
 
     def notify_raw(self, method: str, request: bytes | bytearray | memoryview = b"") -> None:
         """One-way call: returns once the request is queued; no reply, no remote error."""

@@ -7,8 +7,9 @@ Status: **Phase 2 (bindings), in progress**. The DLL serves and calls methods ov
 Windows named pipes, with a C interface (`icpservice.h`) and a header-only C++ wrapper
 (`icp.hpp`). The C# binding is usable: plain calls (`Icp.Call<int>(peer, "Add", 2, 3)`) and
 typed methods with `ref` and `out` parameters, tested against the C++ sample server. The
-Python binding covers the whole C interface at byte level (`icp.Server`, `icp.Client`,
-`icp.call_raw`); its typed calls follow. It builds and is tested
+Python binding has the same two levels (`icp.call(peer, "Add", 2, 3)`, and typed methods
+defined by an annotated stub, with out values returned as a tuple). It needs the `msgpack`
+package (`python -m pip install msgpack`). It builds and is tested
 on Windows x64 and Linux x64. Design and plan: [`Doc/`](Doc/); decisions and open points:
 [`Doc/Phase1_C_API.md`](Doc/Phase1_C_API.md), [`Doc/Phase2_Bindings.md`](Doc/Phase2_Bindings.md).
 
@@ -33,7 +34,7 @@ Folders from the report's Section 13.1 that are not here yet (`idl/`, `tools/`,
 
 - Visual Studio 2026 with "Desktop development with C++" (includes MSVC, CMake and vcpkg)
 - .NET SDK 10
-- Python 3.11 or newer, 64-bit
+- Python 3.11 or newer, 64-bit, with `msgpack` (`python -m pip install msgpack`)
 
 ## Build and test
 

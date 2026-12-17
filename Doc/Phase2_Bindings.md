@@ -171,3 +171,69 @@ hash; the library's typed-request checks with hand-written MessagePack; `shutdow
 interpreter exit in child processes. A rough in-process timing gave about 220–290 µs per call
 with client and server in one interpreter (they share the GIL); task 8 measures across
 processes.
+
+## Python typed API: decisions from task 4
+
+`python/icpservice/_typed.py`, plus `Server.register`, `Client.call` and `Client.notify`.
+Same wire conventions as `icp.hpp` and the C# binding.
+
+```python
+import icpservice as icp
+
+# Plain functions: no definition needed
+@icp.serve
+def Add(a, b):
+    return a + b
+
+total = icp.call("tcp://pc-b:5555", "Add", 2, 3)
+
+# Typed method: an annotated stub is the definition (its body never runs)
+@icp.method(version=1)
+def Measure(channel: int, gain: icp.InOut[float], unit: icp.Out[str]) -> int: ...
+
+@icp.serve(Measure)
+def measure(channel, gain):                 # receives in and in/out values
+    return 100 * channel * gain, gain, "mV" # returns result, then in/out and out values
+
+value, gain, unit = Measure.call("tcp://pc-b:5555", 1, 2.0)
+```
+
+1. **`msgpack` is a required dependency** (`msgpack>=1.0,<2` in `pyproject.toml`), installed in
+   CI before the tests. The byte-level API still works without importing it.
+2. **An annotated stub defines a typed method**, the Python counterpart of the C# delegate and
+   `icp::Method<...>`: `icp.InOut[T]` and `icp.Out[T]` mark directions, and parameter names
+   come from the stub. The golden `Measure` hash matches C++ and C#. `icp.Method(name,
+   [(name, type), ...], result, version)` builds the same thing without a stub.
+3. **Out values come back as a tuple**, as the development plan says: the result first (if
+   not void), then in/out and out values in parameter order; a single value comes back
+   plainly, no values as `None`. The handler returns values in the same order and the
+   binding checks how many (`'Measure' handler must return 3 values (result, gain, unit)`).
+4. **Type mapping as in C++ and C#.** Python's `int` is `i32`; `icp.i64` and `icp.u64` mark
+   wider integers, and values are range-checked before sending. `float` is `f64`, `str`,
+   `bytes`, `list[T]`, `dict[K, V]`. Dataclasses marked `@icp.struct("Name")` are structs.
+   Other types are refused when the method is defined. Typed values are checked when they
+   arrive: a wrong argument type becomes an error reply, a wrong reply type an `IcpError`
+   with `PROTOCOL`, the same rules as C#. An `int` sent for a `float` is accepted.
+5. **Structs travel as an array of their fields in declaration order.** This is the
+   cross-language rule left open in task 2: it is what C++ `MSGPACK_DEFINE` and C#
+   `[Key(0)]`, `[Key(1)]` produce. When reading, Python also accepts the map form (field
+   names as keys), which C# produces for classes without `[Key]` attributes.
+6. **Plain functions are not type-checked**; Python has no types to check them against. The
+   argument count is checked against the function's signature (default values allowed), with
+   the same error text as C++ and C#.
+7. **Direct call or decorator.** `icp.serve(name, fn)`, `@icp.serve`, `@icp.serve("Name")` and
+   `@icp.serve(Method)`, and the same forms for `Server.register`. The decorated function is
+   returned unchanged and stays callable locally.
+8. **Timeouts:** keyword `timeout=` in seconds on `icp.call` and `Method.call`,
+   `Method.timeout` as the default for a method, `icp.Peer(peer, timeout)` for plain calls
+   (the counterpart of `icp::proxy` and `IcpPeer`). `Method.bind(target)` returns a function.
+9. **Annotations are evaluated in the stub's module globals** (they may be strings with
+   `from __future__ import annotations`), so types used in a stub must be defined at module
+   level.
+
+76 Python tests, of which 29 are new: plain functions with common types, decorator forms,
+argument and handler errors, notify, typed calls with outs as a tuple, structs, type
+mapping, integer ranges, version and signature mismatches, GC with 8 threads. They also
+start the C++ sample server and call `Measure`, `MoveTo` (struct result) and `Add` from
+Python. With task 2 this covers the C++ server with C# and Python clients; the full
+9-pair matrix is task 7.

@@ -11,14 +11,15 @@ from concurrent.futures import ThreadPoolExecutor
 import icpservice as icp
 from icpservice import Direction, IcpError, MethodDescription, Param, PassMode, RemoteError, Server, Status, Type
 
+from . import _default
+
 ENDPOINT = None
 
 
 def setUpModule():
     global ENDPOINT
-    icp.serve_raw("Upper", lambda req: req.upper())   # before listen
-    icp.listen("tcp://127.0.0.1:0")
-    ENDPOINT = icp.listen_endpoint()
+    icp.serve_raw("Upper", lambda req: req.upper())   # before listen, unless another module listened first
+    ENDPOINT = _default.endpoint()
 
 
 class OneLineTest(unittest.TestCase):
@@ -26,7 +27,7 @@ class OneLineTest(unittest.TestCase):
         self.assertTrue(ENDPOINT.startswith("tcp://127.0.0.1:"))
         self.assertFalse(ENDPOINT.endswith(":0"))
 
-    def test_method_served_before_listen(self):
+    def test_method_served_by_setup(self):
         self.assertEqual(icp.call_raw(ENDPOINT, "Upper", b"abc"), b"ABC")
 
     def test_method_served_after_listen(self):

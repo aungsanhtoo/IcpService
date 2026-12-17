@@ -1,11 +1,33 @@
 """Python binding for icpservice (ctypes): call C#, C++ and Python functions across processes.
 
-Byte-level API (requests and replies are MessagePack payloads):
+Plain functions (arguments and result as MessagePack values, no definition needed):
+
+    import icpservice as icp
+
+    @icp.serve
+    def Add(a, b):
+        return a + b
+
+    icp.listen("tcp://127.0.0.1:5555")
+    icp.call("tcp://127.0.0.1:5555", "Add", 2, 3)          # 5
+
+Typed methods with in, out and in/out parameters, shared by caller and server; out values
+come back after the result, as a tuple:
+
+    @icp.method(version=1)
+    def Measure(channel: int, gain: icp.InOut[float], unit: icp.Out[str]) -> int: ...
+
+    @icp.serve(Measure)
+    def measure(channel, gain):
+        return 100 * channel * gain, gain, "mV"
+
+    value, gain, unit = Measure.call("tcp://127.0.0.1:5555", 1, 2.0)
+
+Byte-level API (requests and replies are MessagePack payloads you build yourself):
 
     import icpservice as icp
 
     icp.serve_raw("Echo", lambda request: request)
-    icp.listen("tcp://127.0.0.1:5555")
     reply = icp.call_raw("tcp://127.0.0.1:5555", "Echo", b"hello")
 
     with icp.Server("tcp://127.0.0.1:0", token="secret") as server:
@@ -46,12 +68,14 @@ from ._core import (
     set_logger,
     shutdown,
 )
+from ._typed import InOut, Method, Out, Peer, call, f64, i32, i64, method, pack, serve, struct, u64, unpack
 from ._native import library_path
 from ._native import last_error as _last_error
 from ._native import lib as _lib
 
 __all__ = [
-    "DEFAULT_TIMEOUT", "Client", "Direction", "Handler", "IcpError", "LogLevel", "MethodDescription",
+    "DEFAULT_TIMEOUT", "Client", "InOut", "Method", "Out", "Peer", "call", "f64", "i32", "i64", "method",
+    "pack", "serve", "struct", "u64", "unpack", "Direction", "Handler", "IcpError", "LogLevel", "MethodDescription",
     "Param", "PassMode", "RemoteError", "Server", "Status", "Type", "call_raw", "configure", "last_error",
     "library_path", "listen", "listen_endpoint", "serve_raw", "set_logger", "shutdown", "version",
 ]
