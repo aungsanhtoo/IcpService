@@ -95,6 +95,38 @@ bindings showed about the open points and the header:
 Points 1 to 3 need no change. With points 4 to 6 applied, nothing in the header is waiting
 for a decision; what remains is the review itself.
 
+### Header review findings (17 December 2026)
+
+A review of `icpservice.h` against the implementation and both bindings, looking for what
+cannot change after v1.0 (from then on functions are only appended).
+
+1. **The signature hash covered only the top level of a type.** `array<array<f64>>` hashed as
+   "array<array>", an array of structs lost the struct name, and a map lost its key and value
+   types. A caller and a server that disagreed on such a type were not rejected as a signature
+   mismatch; the call failed later while decoding, or not at all when the values happened to
+   decode (`i32` elements read as `i64`). Changing the hash after v1.0 would break every deployed
+   caller. **Fixed:** the whole type is hashed, e.g. `map<string,array<i64>>` or
+   `array<struct:MoveResult>`. Scalars, structs and arrays of scalars hash as before, so the
+   `Measure` golden value is unchanged; a new golden value for nested types
+   (`0xc001b71998440f86`) is checked in the native, C++ wrapper, C# and Python tests.
+2. **`icp_param_desc` could not grow after v1.0,** and its single `elem_type` could not
+   describe nested types. **Fixed:** `elem_type` is replaced by `type_text`, the full wire
+   type, required for arrays and maps and checked against `type` and `type_name` when given.
+   The DLL parses it, ignores spaces and hashes the canonical form; map keys must be `bool`,
+   `i32`, `i64`, `u64` or `string`, and nesting is limited to 16 levels. `icp_method_desc.struct_size`
+   now identifies the layout of both structs, so a later DLL can read older layouts.
+   Typed methods in the bindings now need element types: a bare `list` or `dict` in Python is
+   refused, as are map keys of other types in all three languages (plain calls are unchanged).
+3. **Enum-typed struct fields** had a compiler-dependent size. **Fixed:** they are `int32_t`;
+   the enums stay as named constants. The layout is the same on MSVC, GCC and Clang, but the
+   structs grew by the new pointer: `icp_param_desc` is 48 bytes and `icp_method_desc` 88 on x64.
+4. **`timeout_ms` of 0 was not documented.** **Fixed:** the header says that 0 does not wait,
+   so a call fails with `ICP_ERR_TIMEOUT` unless it can complete at once.
+
+Not changed: status codes, error text per thread, buffer ownership, threading rules, the
+server, client and one-line functions, shutdown. A numeric version function can be appended
+later. With these fixes nothing in the header is waiting for a decision.
+
 ### Sign-off
 
 | Reviewer | Date | Result |

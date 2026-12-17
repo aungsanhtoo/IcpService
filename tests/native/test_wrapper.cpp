@@ -157,18 +157,37 @@ TEST(Wrapper, TypeMapping) {
   EXPECT_EQ(p[3].type, ICP_T_F64);
   EXPECT_EQ(p[4].type, ICP_T_BOOL);
   EXPECT_EQ(p[5].type, ICP_T_ARRAY);
-  EXPECT_EQ(p[5].elem_type, ICP_T_F64);
+  EXPECT_STREQ(p[5].type_text, "array<f64>");
   EXPECT_EQ(p[6].type, ICP_T_MAP);
+  EXPECT_STREQ(p[6].type_text, "map<string,i32>");
   EXPECT_EQ(p[7].type, ICP_T_BYTES);
   EXPECT_EQ(p[8].type, ICP_T_STRUCT);
   EXPECT_STREQ(p[8].type_name, "MoveResult");
-  EXPECT_EQ(p[9].elem_type, ICP_T_STRUCT);
+  EXPECT_STREQ(p[8].type_text, "struct:MoveResult");
+  EXPECT_STREQ(p[9].type_text, "array<struct:MoveResult>");
   EXPECT_EQ(p[10].type, ICP_T_I32);
   EXPECT_STREQ(p[0].name, "p1");
   EXPECT_EQ(m.desc().result.type, ICP_T_VOID);
 
   using Bad = icp::Method<int(int)>;
   EXPECT_THROW(Bad("Bad", 1, {"a", "b"}), icp::error);   // two names for one parameter
+  using BadKey = icp::Method<void(std::map<double, int>)>;
+  EXPECT_THROW(BadKey("BadKey"), icp::error);             // map keys: bool, integers or string
+}
+
+// The full type is in the signature, the same in every language: the C# and Python tests
+// check the same golden value for this method.
+TEST(Wrapper, NestedTypesAreInTheSignature) {
+  const icp::Method<icp::bytes(std::vector<int>, std::vector<std::vector<int>>, std::vector<MoveResult>,
+                               std::map<std::string, double>)>
+      lists{"Lists"};
+  EXPECT_EQ(lists.signature(), 0xc001b71998440f86ull);   // see test_signature.cpp
+
+  // Caller and server that differ only in an element type no longer match.
+  const icp::Method<icp::bytes(std::vector<int>, std::vector<std::vector<std::int64_t>>, std::vector<MoveResult>,
+                               std::map<std::string, double>)>
+      other{"Lists"};
+  EXPECT_NE(other.signature(), lists.signature());
 }
 
 TEST(Wrapper, CopyInCopyOut) {

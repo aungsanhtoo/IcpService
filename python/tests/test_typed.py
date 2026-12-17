@@ -146,9 +146,25 @@ class TypedMethodTest(unittest.TestCase):
         self.assertEqual([p.type for p in m.params],
                          [Type.BOOL, Type.I32, Type.I64, Type.U64, Type.F64, Type.STRING, Type.BYTES,
                           Type.ARRAY, Type.ARRAY, Type.ARRAY, Type.MAP])
-        self.assertEqual((m.params[7].elem_type, m.params[8].elem_type), (Type.I32, Type.ARRAY))
-        self.assertEqual((m.params[9].elem_type, m.params[9].type_name), (Type.STRUCT, "MoveResult"))
+        self.assertEqual([p.type_text for p in m.params[7:]],
+                         ["array<i32>", "array<array<f64>>", "array<struct:MoveResult>", "map<string,f64>"])
         self.assertEqual(m.result.type, Type.VOID)
+
+    def test_nested_types_are_in_the_signature(self):
+        # The same golden value as the native (test_signature.cpp, test_wrapper.cpp) and C# tests.
+        lists = icp.Method("Lists", [("a", list[int]), ("b", list[list[int]]), ("c", list[MoveResult]),
+                                     ("d", dict[str, float])], result=bytes)
+        self.assertEqual(lists.signature, 0xC001B71998440F86)
+        other = icp.Method("Lists", [("a", list[int]), ("b", list[list[icp.i64]]), ("c", list[MoveResult]),
+                                     ("d", dict[str, float])], result=bytes)
+        self.assertNotEqual(other.signature, lists.signature)
+
+    def test_containers_need_element_types(self):
+        for bare in (list, dict):
+            with self.assertRaisesRegex(TypeError, "element types"):
+                icp.Method("Bare", [("x", bare)])
+        with self.assertRaisesRegex(TypeError, "map keys"):
+            icp.Method("BadKey", [("x", dict[float, int])])
 
     def test_unsupported_types(self):
         with self.assertRaises(TypeError):

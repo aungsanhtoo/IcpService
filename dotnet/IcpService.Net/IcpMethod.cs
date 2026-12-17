@@ -22,7 +22,10 @@ public enum IcpPassMode { Value = 0, RemoteRef = 1, SharedBuffer = 2, Callback =
 /// <param name="Type">Wire type.</param>
 /// <param name="Direction">In, out or in/out.</param>
 /// <param name="TypeName">Struct or object name, the same in every language; else null.</param>
-/// <param name="ElementType">Element type when <paramref name="Type"/> is Array.</param>
+/// <param name="TypeText">
+/// Full wire type, required for Array and Map: <c>"array&lt;f64&gt;"</c>,
+/// <c>"map&lt;string,array&lt;i64&gt;&gt;"</c>, <c>"array&lt;struct:MoveResult&gt;"</c>. Part of the signature.
+/// </param>
 /// <param name="Pass">Passing mode.</param>
 /// <param name="Optional">May be left out by older callers; only trailing in parameters.</param>
 public sealed record IcpParam(
@@ -30,7 +33,7 @@ public sealed record IcpParam(
     IcpType Type,
     IcpDirection Direction = IcpDirection.In,
     string? TypeName = null,
-    IcpType ElementType = IcpType.Void,
+    string? TypeText = null,
     IcpPassMode Pass = IcpPassMode.Value,
     bool Optional = false);
 
@@ -120,7 +123,7 @@ internal sealed unsafe class NativeMethod : IDisposable
             Name = Utf8(p.Name ?? ""),
             Type = (int)p.Type,
             TypeName = p.TypeName is null ? null : Utf8(p.TypeName),
-            ElemType = (int)p.ElementType,
+            TypeText = p.TypeText is null ? null : Utf8(p.TypeText),
             Dir = (int)p.Direction,
             Pass = (int)p.Pass,
             Optional = p.Optional ? 1 : 0,

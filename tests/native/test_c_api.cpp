@@ -23,8 +23,8 @@ TEST(CApi, StructLayoutIsTheSameInCAndCpp) {
   EXPECT_EQ(icp_test_c_param_desc_size(), sizeof(icp_param_desc));
   EXPECT_EQ(icp_test_c_method_desc_size(), sizeof(icp_method_desc));
   static_assert(sizeof(void*) == 8, "x64 only");
-  EXPECT_EQ(sizeof(icp_param_desc), 40u);
-  EXPECT_EQ(sizeof(icp_method_desc), 80u);
+  EXPECT_EQ(sizeof(icp_param_desc), 48u);
+  EXPECT_EQ(sizeof(icp_method_desc), 88u);
 }
 
 TEST(CApi, NullOutputPointersAreCleared) {

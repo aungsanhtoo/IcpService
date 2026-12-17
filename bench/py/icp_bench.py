@@ -27,7 +27,7 @@ ICP_DIR_IN, ICP_DIR_OUT, ICP_DIR_INOUT = 0, 1, 2
 
 class ParamDesc(ctypes.Structure):
     _fields_ = [("name", ctypes.c_char_p), ("type", ctypes.c_int), ("type_name", ctypes.c_char_p),
-                ("elem_type", ctypes.c_int), ("dir", ctypes.c_int), ("pass_mode", ctypes.c_int),
+                ("type_text", ctypes.c_char_p), ("dir", ctypes.c_int), ("pass_mode", ctypes.c_int),
                 ("optional", ctypes.c_int)]
 
 
@@ -62,11 +62,11 @@ def check(status):
 
 
 # int Measure(int channel, ref double gain, out string unit)
-_PARAMS = (ParamDesc * 3)(ParamDesc(b"channel", ICP_T_I32, None, 0, ICP_DIR_IN, 0, 0),
-                          ParamDesc(b"gain", ICP_T_F64, None, 0, ICP_DIR_INOUT, 0, 0),
-                          ParamDesc(b"unit", ICP_T_STRING, None, 0, ICP_DIR_OUT, 0, 0))
+_PARAMS = (ParamDesc * 3)(ParamDesc(b"channel", ICP_T_I32, None, None, ICP_DIR_IN, 0, 0),
+                          ParamDesc(b"gain", ICP_T_F64, None, None, ICP_DIR_INOUT, 0, 0),
+                          ParamDesc(b"unit", ICP_T_STRING, None, None, ICP_DIR_OUT, 0, 0))
 MEASURE = MethodDesc(ctypes.sizeof(MethodDesc), b"Measure", 1, _PARAMS, 3,
-                     ParamDesc(b"", ICP_T_I32, None, 0, ICP_DIR_OUT, 0, 0))
+                     ParamDesc(b"", ICP_T_I32, None, None, ICP_DIR_OUT, 0, 0))
 _sig = ctypes.c_uint64()
 check(lib.icp_method_signature(ctypes.byref(MEASURE), ctypes.byref(_sig)))
 SIG = _sig.value
