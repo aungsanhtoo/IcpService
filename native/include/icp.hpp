@@ -189,20 +189,37 @@ constexpr icp_type icp_type_of() {
   }
 }
 
+// Full wire type of T (icp_param_desc.type_text): "f64", "array<struct:Point>",
+// "map<string,array<i64>>".
 template <typename T>
-void describe_type(icp_param_desc& d) {
+std::string type_text() {
+  using U = std::remove_cvref_t<T>;
+  if constexpr (std::is_void_v<U>) {
+    return "void";
+  } else if constexpr (is_vector<U>::value && !is_bytes_v<U>) {
+    return "array<" + type_text<typename U::value_type>() + ">";
+  } else if constexpr (is_map<U>::value) {
+    return "map<" + type_text<typename U::key_type>() + "," + type_text<typename U::mapped_type>() + ">";
+  } else if constexpr (icp_type_of<U>() == ICP_T_STRUCT) {
+    return std::string("struct:") + type_name<U>::value;
+  } else {
+    constexpr icp_type t = icp_type_of<U>();
+    return t == ICP_T_BOOL ? "bool" : t == ICP_T_I32 ? "i32" : t == ICP_T_I64 ? "i64" : t == ICP_T_U64 ? "u64"
+         : t == ICP_T_F64 ? "f64" : t == ICP_T_STRING ? "string" : "bytes";
+  }
+}
+
+// Fills type, type_name and type_text; 'text' keeps the type text alive.
+template <typename T>
+void describe_type(icp_param_desc& d, std::string& text) {
   using U = std::remove_cvref_t<T>;
   d.type = icp_type_of<U>();
   d.type_name = nullptr;
-  d.elem_type = ICP_T_VOID;
+  d.type_text = nullptr;
   if constexpr (!std::is_void_v<U>) {
-    if constexpr (is_vector<U>::value && !is_bytes_v<U>) {
-      using E = typename U::value_type;
-      d.elem_type = icp_type_of<E>();
-      if constexpr (has_type_name<E>::value) d.type_name = type_name<E>::value;
-    } else if constexpr (has_type_name<U>::value) {
-      d.type_name = type_name<U>::value;
-    }
+    text = type_text<U>();
+    d.type_text = text.c_str();
+    if constexpr (has_type_name<U>::value) d.type_name = type_name<U>::value;
   }
 }
 
@@ -501,14 +518,15 @@ class Method<R(P...)> {
     d_->name = std::move(name);
 
     d_->params.resize(sizeof...(P));
+    d_->texts.resize(sizeof...(P) + 1);   // sized once: the descriptors point into it
     describe_params(std::index_sequence_for<P...>{});
     d_->desc.struct_size = sizeof(icp_method_desc);
     d_->desc.method = d_->name.c_str();
     d_->desc.version = version;
     d_->desc.params = d_->params.data();
     d_->desc.param_count = d_->params.size();
-    d_->desc.result = icp_param_desc{"", ICP_T_VOID, nullptr, ICP_T_VOID, ICP_DIR_OUT, ICP_PASS_VALUE, 0};
-    detail::describe_type<R>(d_->desc.result);
+    d_->desc.result = icp_param_desc{"", ICP_T_VOID, nullptr, nullptr, ICP_DIR_OUT, ICP_PASS_VALUE, 0};
+    detail::describe_type<R>(d_->desc.result, d_->texts[sizeof...(P)]);
     detail::check(icp_method_signature(&d_->desc, &d_->signature));
   }
 
@@ -577,15 +595,16 @@ class Method<R(P...)> {
     std::string name;
     std::vector<std::string> names;
     std::vector<icp_param_desc> params;
+    std::vector<std::string> texts;   // type_text of each parameter, then of the result
     icp_method_desc desc{};
     std::uint64_t signature = 0;
   };
 
   template <std::size_t... I>
   void describe_params(std::index_sequence<I...>) {
-    ((d_->params[I] = icp_param_desc{d_->names[I].c_str(), ICP_T_VOID, nullptr, ICP_T_VOID, param_at<I>::dir,
+    ((d_->params[I] = icp_param_desc{d_->names[I].c_str(), ICP_T_VOID, nullptr, nullptr, param_at<I>::dir,
                                      ICP_PASS_VALUE, 0},
-      detail::describe_type<typename param_at<I>::value>(d_->params[I])),
+      detail::describe_type<typename param_at<I>::value>(d_->params[I], d_->texts[I])),
      ...);
   }
 

@@ -73,7 +73,7 @@ internal static unsafe partial class Native
     [StructLayout(LayoutKind.Sequential)]
     internal struct ParamDescNative
     {
-        public byte* Name; public int Type; public byte* TypeName; public int ElemType;
+        public byte* Name; public int Type; public byte* TypeName; public byte* TypeText;
         public int Dir; public int Pass; public int Optional;
     }
 

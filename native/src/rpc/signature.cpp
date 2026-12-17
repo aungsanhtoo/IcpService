@@ -6,6 +6,8 @@
 
 #include <cstring>
 #include <stdexcept>
+#include <string_view>
+#include <utility>
 
 namespace icp::rpc {
 
@@ -13,6 +15,8 @@ namespace {
 
 constexpr std::size_t kMaxParams = 64;
 constexpr std::size_t kMaxTypeName = 256;
+constexpr std::size_t kMaxTypeText = 1024;
+constexpr int kMaxTypeDepth = 16;
 
 [[noreturn]] void invalid(const std::string& what) { throw std::invalid_argument(what); }
 
@@ -21,17 +25,6 @@ std::string checked_name(const char* name, std::size_t max_len, const std::strin
   std::string s(name);
   if (s.size() > max_len) invalid(what + " is longer than " + std::to_string(max_len) + " bytes");
   return s;
-}
-
-// The enum fields of a description come from C, C# or Python and may hold any int. Reading
-// an out-of-range value as the C++ enum type is undefined behaviour, so validation reads the
-// stored int instead (the C enums are int-sized).
-template <typename Enum>
-int raw(const Enum& field) {
-  static_assert(sizeof(Enum) == sizeof(int), "C enums in icpservice.h are int-sized");
-  int value;
-  std::memcpy(&value, &field, sizeof value);
-  return value;
 }
 
 const char* type_word(int t) {
@@ -71,28 +64,115 @@ const char* pass_suffix(int p) {
   return nullptr;
 }
 
+// Parses a wire type text ("array<map<string,i64>>", "struct:Point"; spaces ignored)
+// into its canonical form without spaces, and reports the top-level type.
+class TypeParser {
+ public:
+  TypeParser(std::string_view text, std::string what) : text_(text), what_(std::move(what)) {}
+
+  std::string parse(int& top, std::string& name) {
+    if (text_.size() > kMaxTypeText) fail("longer than " + std::to_string(kMaxTypeText) + " bytes");
+    std::string out = type(0, &top, &name);
+    skip();
+    if (pos_ != text_.size()) fail("unexpected '" + std::string(1, text_[pos_]) + "'");
+    return out;
+  }
+
+ private:
+  [[noreturn]] void fail(const std::string& why) const {
+    invalid(what_ + ": type_text \"" + std::string(text_) + "\": " + why);
+  }
+
+  void skip() {
+    while (pos_ < text_.size() && (text_[pos_] == ' ' || text_[pos_] == '\t')) ++pos_;
+  }
+
+  void expect(char c) {
+    skip();
+    if (pos_ >= text_.size() || text_[pos_] != c) fail(std::string("expected '") + c + "'");
+    ++pos_;
+  }
+
+  // A word or a name: anything up to a space or one of < > , :
+  std::string word() {
+    skip();
+    const std::size_t start = pos_;
+    while (pos_ < text_.size() && !std::strchr(" \t<>,:", text_[pos_])) ++pos_;
+    if (pos_ == start) fail(pos_ < text_.size() ? "expected a type" : "ends early");
+    return std::string(text_.substr(start, pos_ - start));
+  }
+
+  std::string type(int depth, int* top = nullptr, std::string* name = nullptr) {
+    if (depth > kMaxTypeDepth) fail("nested deeper than " + std::to_string(kMaxTypeDepth) + " levels");
+    const std::string w = word();
+    if (w == "array") {
+      expect('<');
+      std::string elem = type(depth + 1);
+      expect('>');
+      if (top) *top = ICP_T_ARRAY;
+      return "array<" + elem + ">";
+    }
+    if (w == "map") {
+      expect('<');
+      const std::string key = word();
+      if (key != "string" && key != "i32" && key != "i64" && key != "u64" && key != "bool")
+        fail("map keys must be bool, i32, i64, u64 or string, not '" + key + "'");
+      expect(',');
+      std::string value = type(depth + 1);
+      expect('>');
+      if (top) *top = ICP_T_MAP;
+      return "map<" + key + "," + value + ">";
+    }
+    if (w == "struct" || w == "object") {
+      expect(':');
+      std::string n = word();
+      if (n.size() > kMaxTypeName) fail("name longer than " + std::to_string(kMaxTypeName) + " bytes");
+      if (top) *top = w == "struct" ? ICP_T_STRUCT : ICP_T_OBJECT;
+      if (name) *name = n;
+      return w + ":" + n;
+    }
+    for (int t : {ICP_T_BOOL, ICP_T_I32, ICP_T_I64, ICP_T_U64, ICP_T_F64, ICP_T_STRING, ICP_T_BYTES}) {
+      if (w == type_word(t)) {
+        if (top) *top = t;
+        return w;
+      }
+    }
+    fail("unknown type '" + w + "'");
+  }
+
+  std::string_view text_;
+  std::string what_;
+  std::size_t pos_ = 0;
+};
+
 // "<type>[ <pass>]" for a parameter or the result. 'what' names it in errors.
 std::string type_text(const icp_param_desc& p, bool is_result, const std::string& what) {
-  const int type = raw(p.type);
+  const int type = p.type;
   const char* word = type_word(type);
   if (!word) invalid(what + ": unknown type " + std::to_string(type));
   if (type == ICP_T_VOID && !is_result) invalid(what + ": a parameter cannot be void");
 
-  std::string text = word;
-  if (type == ICP_T_ARRAY) {
-    const int elem_type = raw(p.elem_type);
-    const char* elem = type_word(elem_type);
-    if (!elem || elem_type == ICP_T_VOID)
-      invalid(what + ": invalid array element type " + std::to_string(elem_type));
-    text += "<";
-    text += elem;
-    text += ">";
+  std::string text;
+  if (p.type_text) {
+    int top = ICP_T_VOID;
+    std::string name;
+    text = TypeParser(p.type_text, what).parse(top, name);
+    if (top != type)
+      invalid(what + ": type_text \"" + std::string(p.type_text) + "\" does not match type " + word);
+    if ((type == ICP_T_STRUCT || type == ICP_T_OBJECT) && p.type_name && name != p.type_name)
+      invalid(what + ": type_text \"" + std::string(p.type_text) + "\" does not match type_name \"" +
+              p.type_name + "\"");
+  } else if (type == ICP_T_ARRAY || type == ICP_T_MAP) {
+    invalid(what + ": type_text is required for " + word + " types, e.g. \"" +
+            (type == ICP_T_ARRAY ? "array<f64>" : "map<string,i64>") + "\"");
   } else if (type == ICP_T_STRUCT || type == ICP_T_OBJECT) {
-    text += ":" + checked_name(p.type_name, kMaxTypeName, what + ": type_name");
+    text = std::string(word) + ":" + checked_name(p.type_name, kMaxTypeName, what + ": type_name");
+  } else {
+    text = word;
   }
 
-  const char* pass = pass_suffix(raw(p.pass));
-  if (!pass) invalid(what + ": unknown passing mode " + std::to_string(raw(p.pass)));
+  const char* pass = pass_suffix(p.pass);
+  if (!pass) invalid(what + ": unknown passing mode " + std::to_string(p.pass));
   return text + pass;
 }
 
@@ -124,8 +204,8 @@ std::string canonical_signature(const icp_method_desc& desc) {
     const icp_param_desc& p = desc.params[i];
     const std::string what = method + " parameter " + std::to_string(i + 1);
     checked_name(p.name, kMaxTypeName, what + ": name");
-    const char* dir = dir_word(raw(p.dir));
-    if (!dir) invalid(what + ": unknown direction " + std::to_string(raw(p.dir)));
+    const char* dir = dir_word(p.dir);
+    if (!dir) invalid(what + ": unknown direction " + std::to_string(p.dir));
     const std::string type = type_text(p, false, what);
 
     if (p.optional) {

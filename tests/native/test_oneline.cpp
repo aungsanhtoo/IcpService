@@ -62,8 +62,8 @@ int nested(const uint8_t* req, size_t len, icp_reply* reply, void*) {
 }
 
 const icp_param_desc kAddParams[] = {
-    {"a", ICP_T_I32, nullptr, ICP_T_VOID, ICP_DIR_IN, ICP_PASS_VALUE, 0},
-    {"b", ICP_T_I32, nullptr, ICP_T_VOID, ICP_DIR_IN, ICP_PASS_VALUE, 0},
+    {"a", ICP_T_I32, nullptr, nullptr, ICP_DIR_IN, ICP_PASS_VALUE, 0},
+    {"b", ICP_T_I32, nullptr, nullptr, ICP_DIR_IN, ICP_PASS_VALUE, 0},
 };
 
 icp_method_desc add_desc() {
@@ -73,7 +73,7 @@ icp_method_desc add_desc() {
   d.version = 1;
   d.params = kAddParams;
   d.param_count = 2;
-  d.result = {"", ICP_T_I32, nullptr, ICP_T_VOID, ICP_DIR_OUT, ICP_PASS_VALUE, 0};
+  d.result = {"", ICP_T_I32, nullptr, nullptr, ICP_DIR_OUT, ICP_PASS_VALUE, 0};
   return d;
 }
 

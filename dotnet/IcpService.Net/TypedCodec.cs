@@ -24,12 +24,12 @@ internal sealed class TypedCodec
     /// <summary>The wire description of a shape: result and parameters.</summary>
     public static (IcpParam Result, IcpParam[] Params) Describe(DelegateShape shape)
     {
-        var (type, typeName, elem) = Codec.Describe(shape.Return);
-        var result = new IcpParam("", type, IcpDirection.Out, typeName, elem);
+        var (type, typeName, text) = Codec.Describe(shape.Return);
+        var result = new IcpParam("", type, IcpDirection.Out, typeName, text);
         var ps = shape.Types.Select((t, i) =>
         {
-            var (pt, pn, pe) = Codec.Describe(t);
-            return new IcpParam(shape.Names[i], pt, shape.Directions[i], pn, pe);
+            var (pt, pn, px) = Codec.Describe(t);
+            return new IcpParam(shape.Names[i], pt, shape.Directions[i], pn, px);
         }).ToArray();
         return (result, ps);
     }

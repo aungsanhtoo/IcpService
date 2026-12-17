@@ -78,19 +78,32 @@ internal static class Codec
     /// <summary>Wire type of a C# type: integers by size and sign as in C++ (up to 32-bit
     /// signed and 16-bit unsigned → I32; long, uint → I64; ulong → U64), byte[] → Bytes,
     /// arrays and lists → Array, dictionaries → Map, [IcpStruct] types → Struct.</summary>
-    internal static (IcpType Type, string? TypeName, IcpType ElementType) Describe(Type type)
+    /// <summary>Wire type of a .NET type: top-level type, struct name and the full type text
+    /// (<c>icp_param_desc.type_text</c>), e.g. <c>"map&lt;string,array&lt;f64&gt;&gt;"</c>.</summary>
+    internal static (IcpType Type, string? TypeName, string? TypeText) Describe(Type type)
     {
-        if (type == typeof(void)) return (IcpType.Void, null, IcpType.Void);
-        if (IsBytes(type)) return (IcpType.Bytes, null, IcpType.Void);
+        if (type == typeof(void)) return (IcpType.Void, null, null);
+        if (IsBytes(type)) return (IcpType.Bytes, null, "bytes");
         if (ElementOf(type) is { } element)
+            return (IcpType.Array, null, $"array<{Describe(element).TypeText}>");
+        if (MapTypes(type) is var (key, value))
         {
-            var (elemType, elemName, _) = Describe(element);
-            return (IcpType.Array, elemName, elemType);
+            var k = Describe(key);
+            if (k.Type is not (IcpType.String or IcpType.I32 or IcpType.I64 or IcpType.U64 or IcpType.Bool))
+                throw new ArgumentException($"Map keys must be string, bool or an integer type, not {key.Name}.");
+            return (IcpType.Map, null, $"map<{k.TypeText},{Describe(value).TypeText}>");
         }
-        if (IsMap(type)) return (IcpType.Map, null, IcpType.Void);
-        if (StructName(type) is { } name) return (IcpType.Struct, name, IcpType.Void);
-        return (Scalar(type) ?? throw Unsupported(type), null, IcpType.Void);
+        if (StructName(type) is { } name) return (IcpType.Struct, name, $"struct:{name}");
+        var scalar = Scalar(type) ?? throw Unsupported(type);
+        return (scalar, null, Word(scalar));
     }
+
+    private static string Word(IcpType t) => t switch
+    {
+        IcpType.Bool => "bool", IcpType.I32 => "i32", IcpType.I64 => "i64", IcpType.U64 => "u64",
+        IcpType.F64 => "f64", IcpType.String => "string", IcpType.Bytes => "bytes",
+        _ => throw new ArgumentOutOfRangeException(nameof(t)),
+    };
 
     private static IcpType? Scalar(Type type)
     {
@@ -122,12 +135,14 @@ internal static class Codec
             : null;
     }
 
-    private static bool IsMap(Type t)
+    private static (Type Key, Type Value)? MapTypes(Type t)
     {
-        if (!t.IsGenericType) return false;
+        if (!t.IsGenericType) return null;
         var def = t.GetGenericTypeDefinition();
-        return def == typeof(Dictionary<,>) || def == typeof(IDictionary<,>) ||
-               def == typeof(IReadOnlyDictionary<,>) || def == typeof(SortedDictionary<,>);
+        if (def != typeof(Dictionary<,>) && def != typeof(IDictionary<,>) &&
+            def != typeof(IReadOnlyDictionary<,>) && def != typeof(SortedDictionary<,>)) return null;
+        var args = t.GetGenericArguments();
+        return (args[0], args[1]);
     }
 
     private static string? StructName(Type t) =>

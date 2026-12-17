@@ -21,9 +21,9 @@ namespace {
 
 // int Measure(int channel, ref double gain, out string unit)  - report Section 22.5
 const icp_param_desc kMeasureParams[] = {
-    {"channel", ICP_T_I32, nullptr, ICP_T_VOID, ICP_DIR_IN, ICP_PASS_VALUE, 0},
-    {"gain", ICP_T_F64, nullptr, ICP_T_VOID, ICP_DIR_INOUT, ICP_PASS_VALUE, 0},
-    {"unit", ICP_T_STRING, nullptr, ICP_T_VOID, ICP_DIR_OUT, ICP_PASS_VALUE, 0},
+    {"channel", ICP_T_I32, nullptr, nullptr, ICP_DIR_IN, ICP_PASS_VALUE, 0},
+    {"gain", ICP_T_F64, nullptr, nullptr, ICP_DIR_INOUT, ICP_PASS_VALUE, 0},
+    {"unit", ICP_T_STRING, nullptr, nullptr, ICP_DIR_OUT, ICP_PASS_VALUE, 0},
 };
 
 icp_method_desc measure_desc() {
@@ -33,7 +33,7 @@ icp_method_desc measure_desc() {
   d.version = 1;
   d.params = kMeasureParams;
   d.param_count = 3;
-  d.result = {"", ICP_T_I32, nullptr, ICP_T_VOID, ICP_DIR_OUT, ICP_PASS_VALUE, 0};
+  d.result = {"", ICP_T_I32, nullptr, nullptr, ICP_DIR_OUT, ICP_PASS_VALUE, 0};
   return d;
 }
 
@@ -83,25 +83,43 @@ TEST(Signature, CanonicalTextAndGoldenHash) {
 
 TEST(Signature, AllTypeSpellings) {
   const icp_param_desc params[] = {
-      {"a", ICP_T_BOOL, nullptr, ICP_T_VOID, ICP_DIR_IN, ICP_PASS_VALUE, 0},
-      {"b", ICP_T_I64, nullptr, ICP_T_VOID, ICP_DIR_IN, ICP_PASS_VALUE, 0},
-      {"c", ICP_T_U64, nullptr, ICP_T_VOID, ICP_DIR_IN, ICP_PASS_VALUE, 0},
-      {"d", ICP_T_BYTES, nullptr, ICP_T_VOID, ICP_DIR_IN, ICP_PASS_SHARED_BUFFER, 0},
-      {"e", ICP_T_ARRAY, nullptr, ICP_T_F64, ICP_DIR_IN, ICP_PASS_VALUE, 0},
-      {"f", ICP_T_MAP, nullptr, ICP_T_VOID, ICP_DIR_OUT, ICP_PASS_VALUE, 0},
-      {"g", ICP_T_STRUCT, "Point", ICP_T_VOID, ICP_DIR_INOUT, ICP_PASS_VALUE, 0},
-      {"h", ICP_T_OBJECT, "Session", ICP_T_VOID, ICP_DIR_IN, ICP_PASS_REMOTE_REF, 0},
-      {"i", ICP_T_I32, nullptr, ICP_T_VOID, ICP_DIR_IN, ICP_PASS_CALLBACK, 0},
+      {"a", ICP_T_BOOL, nullptr, nullptr, ICP_DIR_IN, ICP_PASS_VALUE, 0},
+      {"b", ICP_T_I64, nullptr, nullptr, ICP_DIR_IN, ICP_PASS_VALUE, 0},
+      {"c", ICP_T_U64, nullptr, nullptr, ICP_DIR_IN, ICP_PASS_VALUE, 0},
+      {"d", ICP_T_BYTES, nullptr, nullptr, ICP_DIR_IN, ICP_PASS_SHARED_BUFFER, 0},
+      {"e", ICP_T_ARRAY, nullptr, "array<f64>", ICP_DIR_IN, ICP_PASS_VALUE, 0},
+      {"f", ICP_T_MAP, nullptr, " map < string , array<i64> > ", ICP_DIR_OUT, ICP_PASS_VALUE, 0},
+      {"g", ICP_T_STRUCT, "Point", nullptr, ICP_DIR_INOUT, ICP_PASS_VALUE, 0},
+      {"h", ICP_T_OBJECT, "Session", nullptr, ICP_DIR_IN, ICP_PASS_REMOTE_REF, 0},
+      {"i", ICP_T_I32, nullptr, nullptr, ICP_DIR_IN, ICP_PASS_CALLBACK, 0},
   };
   auto d = measure_desc();
   d.method = "All";
   d.version = 3;
   d.params = params;
   d.param_count = std::size(params);
-  d.result = {nullptr, ICP_T_VOID, nullptr, ICP_T_VOID, ICP_DIR_OUT, ICP_PASS_VALUE, 0};
+  d.result = {nullptr, ICP_T_VOID, nullptr, nullptr, ICP_DIR_OUT, ICP_PASS_VALUE, 0};
   EXPECT_EQ(canonical_signature(d),
-            "All@3(in bool,in i64,in u64,in bytes shm,in array<f64>,out map,inout struct:Point,"
+            "All@3(in bool,in i64,in u64,in bytes shm,in array<f64>,out map<string,array<i64>>,inout struct:Point,"
             "in object:Session ref,in i32 cb)->void");
+}
+
+TEST(Signature, NestedTypesGoldenHash) {
+  const icp_param_desc params[] = {
+      {"a", ICP_T_ARRAY, nullptr, "array<i32>", ICP_DIR_IN, ICP_PASS_VALUE, 0},
+      {"b", ICP_T_ARRAY, nullptr, "array<array<i32>>", ICP_DIR_IN, ICP_PASS_VALUE, 0},
+      {"c", ICP_T_ARRAY, nullptr, "array<struct:MoveResult>", ICP_DIR_IN, ICP_PASS_VALUE, 0},
+      {"d", ICP_T_MAP, nullptr, "map<string,f64>", ICP_DIR_IN, ICP_PASS_VALUE, 0},
+  };
+  auto d = measure_desc();
+  d.method = "Lists";
+  d.params = params;
+  d.param_count = std::size(params);
+  d.result = {"", ICP_T_BYTES, nullptr, nullptr, ICP_DIR_OUT, ICP_PASS_VALUE, 0};
+  EXPECT_EQ(canonical_signature(d),
+            "Lists@1(in array<i32>,in array<array<i32>>,in array<struct:MoveResult>,in map<string,f64>)->bytes");
+  // The same value is checked by the C++ wrapper, C# and Python tests.
+  EXPECT_EQ(fnv1a64(canonical_signature(d)), 0xc001b71998440f86ull);
 }
 
 TEST(Signature, ParameterNamesDoNotMatter) {
@@ -137,7 +155,7 @@ TEST(Signature, EveryOtherChangeChangesTheHash) {
 
 TEST(Signature, OptionalTrailingParametersKeepTheHash) {
   icp_param_desc p[4] = {kMeasureParams[0], kMeasureParams[1], kMeasureParams[2],
-                         {"avg", ICP_T_I32, nullptr, ICP_T_VOID, ICP_DIR_IN, ICP_PASS_VALUE, 1}};
+                         {"avg", ICP_T_I32, nullptr, nullptr, ICP_DIR_IN, ICP_PASS_VALUE, 1}};
   auto d = measure_desc();
   d.params = p;
   d.param_count = 4;
@@ -183,7 +201,18 @@ TEST(Signature, InvalidDescriptionsAreRejected) {
   p[0].type = ICP_T_STRUCT;   // without type_name
   expect_invalid(d);
   p[0] = kMeasureParams[0];
-  p[0].type = ICP_T_ARRAY;    // element type void
+  p[0].type = ICP_T_ARRAY;    // without type_text
+  expect_invalid(d);
+  for (const char* bad : {"array", "array<>", "array<void>", "array<f64", "array<f64>>", "map<f64,i32>",
+                          "map<string>", "struct:", "i32", "list<i32>", "array<array<array<array<array<array<"
+                          "array<array<array<array<array<array<array<array<array<array<array<i32>>>>>>>>>>>>>>>>>"}) {
+    p[0].type_text = bad;     // malformed, wrong top-level type, or nested too deep
+    expect_invalid(d);
+  }
+  p[0] = kMeasureParams[0];
+  p[0].type = ICP_T_STRUCT;
+  p[0].type_name = "Point";
+  p[0].type_text = "struct:Other";   // disagrees with type_name
   expect_invalid(d);
   p[0] = kMeasureParams[0];
   p[0].name = nullptr;

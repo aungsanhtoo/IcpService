@@ -121,13 +121,21 @@ class _Spec:
 
     wire: Type
     type_name: str | None = None
-    elem: Type = Type.VOID
+
+    @property
+    def text(self) -> str:
+        """Full wire type (icp_param_desc.type_text): "f64", "array<struct:Point>", ..."""
+        return _WORDS[self.wire]
 
     def encode(self, value: Any) -> Any:
         return value
 
     def decode(self, value: Any, what: str) -> Any:
         return value
+
+
+_WORDS = {Type.VOID: "void", Type.BOOL: "bool", Type.I32: "i32", Type.I64: "i64", Type.U64: "u64",
+          Type.F64: "f64", Type.STRING: "string", Type.BYTES: "bytes"}
 
 
 class _Wrong(Exception):
@@ -202,7 +210,11 @@ class _ListSpec(_Spec):
     wire = Type.ARRAY
 
     def __init__(self, item: _Spec):
-        self.item, self.elem, self.type_name = item, item.wire, item.type_name
+        self.item = item
+
+    @property
+    def text(self):
+        return f"array<{self.item.text}>"
 
     def encode(self, value):
         return None if value is None else [self.item.encode(v) for v in value]
@@ -218,21 +230,24 @@ class _ListSpec(_Spec):
 class _MapSpec(_Spec):
     wire = Type.MAP
 
-    def __init__(self, key: _Spec | None, val: _Spec | None):
+    def __init__(self, key: _Spec, val: _Spec):
+        if key.wire not in (Type.STRING, Type.I32, Type.I64, Type.U64, Type.BOOL):
+            raise TypeError(f"map keys must be str, bool or an integer type, not {key.text}")
         self.key, self.val = key, val
 
+    @property
+    def text(self):
+        return f"map<{self.key.text},{self.val.text}>"
+
     def encode(self, value):
-        if value is None or (self.key is None and self.val is None):
-            return value
-        return {(self.key.encode(k) if self.key else k): (self.val.encode(v) if self.val else v) for k, v in value.items()}
+        return None if value is None else {self.key.encode(k): self.val.encode(v) for k, v in value.items()}
 
     def decode(self, value, what):
         if value is None:
             return None
         if not isinstance(value, dict):
             raise _Wrong(what)
-        return {(self.key.decode(k, what) if self.key else k): (self.val.decode(v, what) if self.val else v)
-                for k, v in value.items()}
+        return {self.key.decode(k, what): self.val.decode(v, what) for k, v in value.items()}
 
 
 class _StructSpec(_Spec):
@@ -241,6 +256,10 @@ class _StructSpec(_Spec):
     def __init__(self, cls: type):
         self.cls, self.type_name = cls, cls.__icp_struct__
         self.fields: list[tuple[str, _Spec]] = []   # filled after creation (recursive types)
+
+    @property
+    def text(self):
+        return f"struct:{self.type_name}"
 
     def encode(self, value):
         if value is None:
@@ -289,12 +308,13 @@ def _spec(annotation: Any) -> _Spec:
             spec.fields = [(f.name, _spec(hints[f.name])) for f in dataclasses.fields(annotation)]
         return spec
     origin, args = typing.get_origin(annotation), typing.get_args(annotation)
-    if origin in (list, Sequence, typing.Sequence) or (origin is tuple and len(args) == 2 and args[1] is Ellipsis):
-        return _ListSpec(_spec(args[0]) if args else _Spec())
-    if origin in (dict, Mapping, typing.Mapping):
-        return _MapSpec(_spec(args[0]) if args else None, _spec(args[1]) if args else None)
-    if annotation in (list, dict):
-        return _ListSpec(_Spec()) if annotation is list else _MapSpec(None, None)
+    if args and (origin in (list, Sequence, typing.Sequence) or (origin is tuple and len(args) == 2 and args[1] is Ellipsis)):
+        return _ListSpec(_spec(args[0]))
+    if args and origin in (dict, Mapping, typing.Mapping):
+        return _MapSpec(_spec(args[0]), _spec(args[1]))
+    if annotation in (list, dict, Sequence, Mapping) or origin in (list, dict):
+        raise TypeError(f"{annotation!r} needs its element types in a typed method: list[T] or dict[K, V] "
+                        "(the types are part of the signature)")
     raise TypeError(f"type {annotation!r} cannot be used in a typed method: use bool, int, float, str, bytes, "
                     "icp.i64, icp.u64, list[T], dict[K, V] or an @icp.struct dataclass")
 
@@ -331,8 +351,9 @@ class Method(MethodDescription):
         self._result = _spec(result)
         super().__init__(
             name, version,
-            Param("", self._result.wire, Direction.OUT, self._result.type_name, self._result.elem),
-            [Param(pname, spec.wire, direction, spec.type_name, spec.elem) for pname, direction, spec in self._params])
+            Param("", self._result.wire, Direction.OUT, self._result.type_name,
+                  None if self._result.wire == Type.VOID else self._result.text),
+            [Param(pname, spec.wire, direction, spec.type_name, spec.text) for pname, direction, spec in self._params])
         self._sent = [(pname, spec) for pname, d, spec in self._params if d != Direction.OUT]
         self._returned = ([("result", self._result)] if self._result.wire != Type.VOID else []) + \
                          [(pname, spec) for pname, d, spec in self._params if d != Direction.IN]

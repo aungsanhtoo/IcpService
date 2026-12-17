@@ -513,10 +513,10 @@ namespace {
 
 // int Measure(int channel, ref double gain, out string unit), optional 'average' (in).
 const icp_param_desc kMeasure[] = {
-    {"channel", ICP_T_I32, nullptr, ICP_T_VOID, ICP_DIR_IN, ICP_PASS_VALUE, 0},
-    {"gain", ICP_T_F64, nullptr, ICP_T_VOID, ICP_DIR_INOUT, ICP_PASS_VALUE, 0},
-    {"unit", ICP_T_STRING, nullptr, ICP_T_VOID, ICP_DIR_OUT, ICP_PASS_VALUE, 0},
-    {"average", ICP_T_I32, nullptr, ICP_T_VOID, ICP_DIR_IN, ICP_PASS_VALUE, 1},
+    {"channel", ICP_T_I32, nullptr, nullptr, ICP_DIR_IN, ICP_PASS_VALUE, 0},
+    {"gain", ICP_T_F64, nullptr, nullptr, ICP_DIR_INOUT, ICP_PASS_VALUE, 0},
+    {"unit", ICP_T_STRING, nullptr, nullptr, ICP_DIR_OUT, ICP_PASS_VALUE, 0},
+    {"average", ICP_T_I32, nullptr, nullptr, ICP_DIR_IN, ICP_PASS_VALUE, 1},
 };
 
 icp_method_desc measure_desc() {
@@ -526,7 +526,7 @@ icp_method_desc measure_desc() {
   d.version = 1;
   d.params = kMeasure;
   d.param_count = std::size(kMeasure);
-  d.result = {"", ICP_T_I32, nullptr, ICP_T_VOID, ICP_DIR_OUT, ICP_PASS_VALUE, 0};
+  d.result = {"", ICP_T_I32, nullptr, nullptr, ICP_DIR_OUT, ICP_PASS_VALUE, 0};
   return d;
 }
 

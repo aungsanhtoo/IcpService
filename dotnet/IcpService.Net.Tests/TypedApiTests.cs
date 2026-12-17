@@ -139,12 +139,20 @@ public class TypedApiTests
             [IcpType.I32, IcpType.I32, IcpType.I32, IcpType.I32, IcpType.I64, IcpType.I64, IcpType.U64, IcpType.F64],
             method.Parameters.Select(p => p.Type));
         var lists = new IcpMethod<Func<List<int>, int[][], IReadOnlyList<MoveResult>, Dictionary<string, double>, byte[]>>("Lists");
-        Assert.Equal((IcpType.Array, IcpType.I32), (lists.Parameters[0].Type, lists.Parameters[0].ElementType));
-        Assert.Equal((IcpType.Array, IcpType.Array), (lists.Parameters[1].Type, lists.Parameters[1].ElementType));
-        Assert.Equal((IcpType.Struct, "MoveResult"), (lists.Parameters[2].ElementType, lists.Parameters[2].TypeName));
-        Assert.Equal(IcpType.Map, lists.Parameters[3].Type);
+        Assert.Equal(
+            ["array<i32>", "array<array<i32>>", "array<struct:MoveResult>", "map<string,f64>"],
+            lists.Parameters.Select(p => p.TypeText));
+        Assert.Equal([IcpType.Array, IcpType.Array, IcpType.Array, IcpType.Map], lists.Parameters.Select(p => p.Type));
         Assert.Equal(IcpType.Bytes, lists.Result.Type);
+        // The same golden value as the native (test_signature.cpp, test_wrapper.cpp) and Python tests.
+        Assert.Equal(0xc001b71998440f86UL, lists.Signature);
+        var other = new IcpMethod<Func<List<int>, long[][], IReadOnlyList<MoveResult>, Dictionary<string, double>, byte[]>>("Lists");
+        Assert.NotEqual(lists.Signature, other.Signature);
     }
+
+    [Fact]
+    public void MapKeysMustBeScalar() =>
+        Assert.Throws<ArgumentException>(() => new IcpMethod<Func<Dictionary<double, int>, int>>("BadKey"));
 
     [Fact]
     public void UnsupportedTypesAreRejected()

@@ -138,7 +138,9 @@ ICP_API int icp_reply_error(icp_reply* reply, const char* message);
 typedef struct icp_client icp_client;   /* opaque */
 
 /* Connect to a server endpoint (see icp_server_create) within timeout_ms.
-   In this function and icp_client_call, a negative timeout_ms waits without limit. */
+   Timeouts (timeout_ms here, in icp_client_call and in icp_call): a negative value waits
+   without limit; 0 does not wait, so the call fails with ICP_ERR_TIMEOUT unless it can
+   complete at once. */
 ICP_API int icp_client_connect(const char* endpoint, const char* auth_token,
                                int timeout_ms, icp_client** out);
 
@@ -225,16 +227,32 @@ typedef enum icp_type {
   ICP_T_STRUCT = 10, ICP_T_OBJECT = 11
 } icp_type;
 
+/* One parameter or the result of a typed method. The enum fields are int32_t, so the
+   layout does not depend on how a compiler sizes enums; they hold icp_type,
+   icp_param_dir and icp_pass_mode values.
+
+   type_text is the complete wire type, required for ICP_T_ARRAY and ICP_T_MAP and
+   optional otherwise (it must then agree with type and type_name):
+     bool  i32  i64  u64  f64  string  bytes      scalars
+     array<T>                                     T: any type except void
+     map<K,V>                                     K: bool, i32, i64, u64 or string
+     struct:Name  object:Name                     a named struct or remote object
+   for example "array<map<string,array<f64>>>" or "array<struct:MoveResult>". Spaces are
+   ignored. The whole type is part of the signature hash, so caller and server must
+   agree on element, key and value types, not only on "array" or "map". */
 typedef struct icp_param_desc {
-  const char*   name;        /* "gain"                                        */
-  icp_type      type;        /* ICP_T_F64                                     */
-  const char*   type_name;   /* struct or object name, e.g. "Session", or NULL */
-  icp_type      elem_type;   /* element type for ICP_T_ARRAY                  */
-  icp_param_dir dir;         /* in, out or in/out                             */
-  icp_pass_mode pass;        /* ICP_PASS_VALUE in Phase 1                     */
-  int           optional;    /* may be omitted by older callers (last only)   */
+  const char* name;        /* "gain"                                          */
+  int32_t     type;        /* icp_type: ICP_T_F64                             */
+  const char* type_name;   /* struct or object name, e.g. "Session", or NULL  */
+  const char* type_text;   /* full wire type, e.g. "array<f64>", or NULL      */
+  int32_t     dir;         /* icp_param_dir: in, out or in/out                */
+  int32_t     pass;        /* icp_pass_mode: ICP_PASS_VALUE in Phase 1        */
+  int32_t     optional;    /* may be omitted by older callers (last only)     */
 } icp_param_desc;
 
+/* struct_size identifies the layout of this struct and of the icp_param_desc entries
+   it points to: set it to sizeof(icp_method_desc). Later versions of the DLL read the
+   layouts of earlier versions by this size. */
 typedef struct icp_method_desc {
   uint32_t              struct_size;   /* sizeof(icp_method_desc), for ABI checks */
   const char*           method;        /* "Measure"                               */
@@ -245,8 +263,9 @@ typedef struct icp_method_desc {
 } icp_method_desc;
 
 /* Signature hash of a method description (report Section 22.4): computed from the
-   method name, version and the ordered parameter list. Callers put it in the
-   request as "sig"; the server rejects a call whose hash differs. */
+   method name, version and the ordered parameter list with their full types (see
+   icp_param_desc). Callers put it in the request as "sig"; the server rejects a call
+   whose hash differs. */
 ICP_API int icp_method_signature(const icp_method_desc* desc, uint64_t* out_hash);
 
 /* Register a typed method. The DLL copies 'desc'. Requests must be the MessagePack

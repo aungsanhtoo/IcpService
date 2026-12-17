@@ -117,13 +117,15 @@ class PassMode(IntEnum):
 @dataclass(frozen=True)
 class Param:
     """One parameter of a typed method (icp_param_desc). The name is not part of the
-    signature; ``type_name`` names structs and objects, the same in every language."""
+    signature; ``type_name`` names structs and objects, the same in every language;
+    ``type_text`` is the full wire type, required for arrays and maps
+    ("array<f64>", "map<string,array<i64>>", "array<struct:MoveResult>")."""
 
     name: str
     type: Type
     direction: Direction = Direction.IN
     type_name: str | None = None
-    elem_type: Type = Type.VOID
+    type_text: str | None = None
     pass_mode: PassMode = PassMode.VALUE
     optional: bool = False
 
@@ -152,7 +154,7 @@ class MethodDescription:
         """The C description; the second item keeps the memory it points to alive."""
 
         def param(p: Param) -> _native.ParamDesc:
-            return _native.ParamDesc(utf8(p.name or ""), int(p.type), utf8(p.type_name), int(p.elem_type),
+            return _native.ParamDesc(utf8(p.name or ""), int(p.type), utf8(p.type_name), utf8(p.type_text),
                                      int(p.direction), int(p.pass_mode), 1 if p.optional else 0)
 
         params = (_native.ParamDesc * max(1, len(self.params)))(*[param(p) for p in self.params])

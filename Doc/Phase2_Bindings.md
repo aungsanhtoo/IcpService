@@ -89,7 +89,8 @@ int value = measure(1, ref gain, out string unit);
    unsigned up to 16 bits (and `char`) → `i32`; `long`, `uint` → `i64`; `ulong` → `u64`;
    `float`, `double` → `f64`; `string`; `byte[]` and `(ReadOnly)Memory<byte>` → `bytes`;
    arrays and `List`/`IList`/`IReadOnlyList`/`IEnumerable` → `array` with the element type;
-   dictionaries → `map`; enums by their underlying type. Other types need
+   dictionaries → `map` with key and value types; enums by their underlying type. (Since the
+   header review, the full nested type is part of the signature: see Doc/Phase1_C_API.md.) Other types need
    `[IcpStruct("Name")]`, the counterpart of `ICP_STRUCT_NAME`; anything else (for example
    `DateTime`) is refused when the `IcpMethod` is created, not at the first call.
 4. **Structs.** MessagePack-CSharp encodes them. `[Key(0)]`, `[Key(1)]` ... give an array in

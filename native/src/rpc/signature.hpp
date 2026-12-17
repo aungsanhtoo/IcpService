@@ -7,8 +7,9 @@
 //   - method name, '@', version
 //   - the parameters in order, each "<dir> <type>[ <pass>]", separated by ','
 //       dir:  in | out | inout
-//       type: void bool i32 i64 u64 f64 string bytes map
-//             array<elem>  struct:Name  object:Name
+//       type: void bool i32 i64 u64 f64 string bytes
+//             array<T>  map<K,V>  struct:Name  object:Name   (complete, no spaces:
+//             "array<map<string,array<f64>>>", from icp_param_desc.type_text)
 //       pass: omitted for by-value, otherwise ref | shm | cb
 //   - "->" and the result type (with pass suffix, if not by value)
 //

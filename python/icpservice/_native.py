@@ -24,16 +24,16 @@ def library_path() -> str:
 
 
 class ParamDesc(ctypes.Structure):
-    """icp_param_desc (enums are 32-bit ints in C)."""
+    """icp_param_desc (the enum fields are int32_t in C)."""
 
     _fields_ = [
         ("name", c_char_p),
-        ("type", c_int),
+        ("type", ctypes.c_int32),
         ("type_name", c_char_p),
-        ("elem_type", c_int),
-        ("dir", c_int),
-        ("pass_mode", c_int),
-        ("optional", c_int),
+        ("type_text", c_char_p),
+        ("dir", ctypes.c_int32),
+        ("pass_mode", ctypes.c_int32),
+        ("optional", ctypes.c_int32),
     ]
 
 
