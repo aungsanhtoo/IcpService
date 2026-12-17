@@ -103,7 +103,7 @@ public class OneLineTests(DefaultServerFixture fixture)
     public void OneLineCallToALevel2Server()
     {
         using var server = new IcpServer("tcp://127.0.0.1:0");
-        server.Register("Len", req => BitConverter.GetBytes(req.Length));
+        server.RegisterRaw("Len", req => BitConverter.GetBytes(req.Length));
         server.Start();
         Assert.Equal(5, BitConverter.ToInt32(Icp.CallRaw(server.Endpoint!, "Len", Utf8("hello"))));
     }

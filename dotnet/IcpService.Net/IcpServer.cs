@@ -6,7 +6,7 @@ namespace IcpService;
 /// A server on one endpoint (level 2, <c>icp_server_*</c>): register methods, then start.
 /// <code>
 /// using var server = new IcpServer("tcp://127.0.0.1:0");
-/// server.Register("Echo", req => req.ToArray());
+/// server.Register("Add", (int a, int b) => a + b);
 /// server.Start();
 /// Console.WriteLine(server.Endpoint);   // tcp://127.0.0.1:50123
 /// </code>
@@ -32,8 +32,26 @@ public sealed class IcpServer : IDisposable
         }
     }
 
-    /// <summary>Registers a method before <see cref="Start"/>. A name can be registered once.</summary>
-    public unsafe void Register(string method, IcpHandler handler)
+    /// <summary>Registers a plain function before <see cref="Start"/>: the request is a
+    /// MessagePack array of the arguments, the reply the result (as <c>icp::Server::on</c>).
+    /// A name can be registered once.</summary>
+    /// <example><c>server.Register("Add", (int a, int b) => a + b);</c></example>
+    public void Register(string method, Delegate function)
+    {
+        ArgumentNullException.ThrowIfNull(method);
+        ArgumentNullException.ThrowIfNull(function);
+        RegisterRaw(method, Invoker.Dynamic(method, function));
+    }
+
+    /// <summary>Registers a typed method; the handler has the method's delegate type.</summary>
+    public void Register<TDelegate>(IcpMethod<TDelegate> method, TDelegate handler) where TDelegate : Delegate
+    {
+        ArgumentNullException.ThrowIfNull(method);
+        RegisterRaw(method, method.Handler(handler));
+    }
+
+    /// <summary>Registers a byte-level handler before <see cref="Start"/>. A name can be registered once.</summary>
+    public unsafe void RegisterRaw(string method, IcpHandler handler)
     {
         ArgumentNullException.ThrowIfNull(method);
         ArgumentNullException.ThrowIfNull(handler);
@@ -45,7 +63,7 @@ public sealed class IcpServer : IDisposable
     /// <summary>Registers a typed method: the DLL checks the signature hash and the argument
     /// count before the handler runs. Requests are <c>{ "sig": hash, "a": [...] }</c>; the
     /// handler replies <c>{ "r": result, "o": [...] }</c>.</summary>
-    public unsafe void Register(IcpMethod method, IcpHandler handler)
+    public unsafe void RegisterRaw(IcpMethod method, IcpHandler handler)
     {
         ArgumentNullException.ThrowIfNull(method);
         ArgumentNullException.ThrowIfNull(handler);

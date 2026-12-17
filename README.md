@@ -5,8 +5,9 @@ functions across processes, on one PC or a local network, built on Asio.
 
 Status: **Phase 2 (bindings), in progress**. The DLL serves and calls methods over TCP and
 Windows named pipes, with a C interface (`icpservice.h`) and a header-only C++ wrapper
-(`icp.hpp`). The C# binding covers the whole C interface at byte level (`IcpServer`,
-`IcpClient`, `Icp.CallRaw`); typed calls and the Python binding follow. It builds and is tested
+(`icp.hpp`). The C# binding is usable: plain calls (`Icp.Call<int>(peer, "Add", 2, 3)`) and
+typed methods with `ref` and `out` parameters, tested against the C++ sample server. The
+Python binding follows. It builds and is tested
 on Windows x64 and Linux x64. Design and plan: [`Doc/`](Doc/); decisions and open points:
 [`Doc/Phase1_C_API.md`](Doc/Phase1_C_API.md), [`Doc/Phase2_Bindings.md`](Doc/Phase2_Bindings.md).
 

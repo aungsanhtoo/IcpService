@@ -10,7 +10,7 @@ public class ServerClientTests
     private static IcpServer StartEcho(string endpoint = "tcp://127.0.0.1:0", string? token = null)
     {
         var server = new IcpServer(endpoint, token);
-        server.Register("Echo", req => req.ToArray());
+        server.RegisterRaw("Echo", req => req.ToArray());
         server.Start();
         return server;
     }
@@ -23,8 +23,8 @@ public class ServerClientTests
         Assert.DoesNotContain(":0", server.Endpoint!.Substring(6));
 
         using var client = IcpClient.Connect(server.Endpoint!);
-        Assert.Equal(Utf8("hello"), client.Call("Echo", Utf8("hello")));
-        Assert.Empty(client.Call("Echo", ReadOnlySpan<byte>.Empty));
+        Assert.Equal(Utf8("hello"), client.CallRaw("Echo", Utf8("hello")));
+        Assert.Empty(client.CallRaw("Echo", ReadOnlySpan<byte>.Empty));
     }
 
     [Fact]
@@ -39,7 +39,7 @@ public class ServerClientTests
         string endpoint = $"pipe://IcpService.NetTests.{Environment.ProcessId}.{Guid.NewGuid():N}";
         using var server = StartEcho(endpoint);
         using var client = IcpClient.Connect(endpoint);
-        Assert.Equal(Utf8("pipe"), client.Call("Echo", Utf8("pipe")));
+        Assert.Equal(Utf8("pipe"), client.CallRaw("Echo", Utf8("pipe")));
     }
 
     [Fact]
@@ -62,7 +62,7 @@ public class ServerClientTests
     {
         using var server = StartEcho();
         using var client = IcpClient.Connect(server.Endpoint!);
-        var error = Assert.Throws<IcpException>(() => client.Call("Missing", Utf8("x")));
+        var error = Assert.Throws<IcpException>(() => client.CallRaw("Missing", Utf8("x")));
         Assert.Equal(IcpStatus.NotFound, error.Status);
         Assert.Contains("Missing", error.Message);
     }
@@ -71,33 +71,33 @@ public class ServerClientTests
     public void HandlerExceptionBecomesRemoteError()
     {
         using var server = new IcpServer("tcp://127.0.0.1:0");
-        server.Register("Fail", _ => throw new InvalidOperationException("sensor not ready"));
+        server.RegisterRaw("Fail", _ => throw new InvalidOperationException("sensor not ready"));
         server.Start();
         using var client = IcpClient.Connect(server.Endpoint!);
-        var error = Assert.Throws<IcpRemoteException>(() => client.Call("Fail", Utf8("x")));
+        var error = Assert.Throws<IcpRemoteException>(() => client.CallRaw("Fail", Utf8("x")));
         Assert.Equal(IcpStatus.Remote, error.Status);
         Assert.Contains("sensor not ready", error.Message);
 
         // The connection stays usable after a remote error.
-        Assert.Throws<IcpRemoteException>(() => client.Call("Fail", Utf8("y")));
+        Assert.Throws<IcpRemoteException>(() => client.CallRaw("Fail", Utf8("y")));
     }
 
     [Fact]
     public void NullReplyIsEmptyResult()
     {
         using var server = new IcpServer("tcp://127.0.0.1:0");
-        server.Register("Void", _ => null);
+        server.RegisterRaw("Void", _ => null);
         server.Start();
         using var client = IcpClient.Connect(server.Endpoint!);
-        Assert.Empty(client.Call("Void", Utf8("x")));
+        Assert.Empty(client.CallRaw("Void", Utf8("x")));
     }
 
     [Fact]
     public void RegisteringTwiceThrows()
     {
         using var server = new IcpServer("tcp://127.0.0.1:0");
-        server.Register("Echo", req => req.ToArray());
-        Assert.Throws<IcpException>(() => server.Register("Echo", req => req.ToArray()));
+        server.RegisterRaw("Echo", req => req.ToArray());
+        Assert.Throws<IcpException>(() => server.RegisterRaw("Echo", req => req.ToArray()));
     }
 
     [Fact]
@@ -108,7 +108,7 @@ public class ServerClientTests
         Assert.Equal(IcpStatus.Auth, error.Status);
 
         using var client = IcpClient.Connect(server.Endpoint!, "secret");
-        Assert.Equal(Utf8("ok"), client.Call("Echo", Utf8("ok")));
+        Assert.Equal(Utf8("ok"), client.CallRaw("Echo", Utf8("ok")));
     }
 
     [Fact]
@@ -116,10 +116,10 @@ public class ServerClientTests
     {
         using var release = new ManualResetEventSlim();
         using var server = new IcpServer("tcp://127.0.0.1:0");
-        server.Register("Slow", _ => { release.Wait(5000); return null; });
+        server.RegisterRaw("Slow", _ => { release.Wait(5000); return null; });
         server.Start();
         using var client = IcpClient.Connect(server.Endpoint!);
-        var error = Assert.Throws<IcpException>(() => client.Call("Slow", Utf8("x"), timeoutMs: 100));
+        var error = Assert.Throws<IcpException>(() => client.CallRaw("Slow", Utf8("x"), timeoutMs: 100));
         Assert.Equal(IcpStatus.Timeout, error.Status);
         release.Set();
     }
@@ -130,10 +130,10 @@ public class ServerClientTests
         using var received = new ManualResetEventSlim();
         byte[]? payload = null;
         using var server = new IcpServer("tcp://127.0.0.1:0");
-        server.Register("Event", req => { payload = req.ToArray(); received.Set(); return null; });
+        server.RegisterRaw("Event", req => { payload = req.ToArray(); received.Set(); return null; });
         server.Start();
         using var client = IcpClient.Connect(server.Endpoint!);
-        client.Notify("Event", Utf8("fired"));
+        client.NotifyRaw("Event", Utf8("fired"));
         Assert.True(received.Wait(5000));
         Assert.Equal(Utf8("fired"), payload);
     }
@@ -145,7 +145,7 @@ public class ServerClientTests
         using var client = IcpClient.Connect(server.Endpoint!);
         server.Stop();
         server.Stop();   // idempotent
-        var error = Assert.Throws<IcpException>(() => client.Call("Echo", Utf8("x"), timeoutMs: 2000));
+        var error = Assert.Throws<IcpException>(() => client.CallRaw("Echo", Utf8("x"), timeoutMs: 2000));
         Assert.Equal(IcpStatus.Disconnected, error.Status);
     }
 
@@ -154,7 +154,7 @@ public class ServerClientTests
     {
         using var server = new IcpServer("tcp://127.0.0.1:0");
         IcpStatus? seen = null;
-        server.Register("StopMe", _ =>
+        server.RegisterRaw("StopMe", _ =>
         {
             try { server.Stop(); }
             catch (IcpException ex) { seen = ex.Status; }
@@ -162,7 +162,7 @@ public class ServerClientTests
         });
         server.Start();
         using var client = IcpClient.Connect(server.Endpoint!);
-        client.Call("StopMe", Utf8("x"));
+        client.CallRaw("StopMe", Utf8("x"));
         Assert.Equal(IcpStatus.State, seen);
     }
 
@@ -170,10 +170,10 @@ public class ServerClientTests
     public void DisposeInsideOwnHandlerIsSafe()
     {
         var server = new IcpServer("tcp://127.0.0.1:0");
-        server.Register("Quit", _ => { server.Dispose(); return Utf8("bye"); });
+        server.RegisterRaw("Quit", _ => { server.Dispose(); return Utf8("bye"); });
         server.Start();
         using var client = IcpClient.Connect(server.Endpoint!);
-        Assert.Equal(Utf8("bye"), client.Call("Quit", Utf8("x")));
+        Assert.Equal(Utf8("bye"), client.CallRaw("Quit", Utf8("x")));
         Assert.Throws<ObjectDisposedException>(() => server.Start());
     }
 
@@ -185,15 +185,15 @@ public class ServerClientTests
         client.Dispose();
         server.Dispose();
         server.Dispose();   // idempotent
-        Assert.Throws<ObjectDisposedException>(() => client.Call("Echo", Utf8("x")));
-        Assert.Throws<ObjectDisposedException>(() => server.Register("Other", _ => null));
+        Assert.Throws<ObjectDisposedException>(() => client.CallRaw("Echo", Utf8("x")));
+        Assert.Throws<ObjectDisposedException>(() => server.RegisterRaw("Other", _ => null));
     }
 
     [Fact]
     public void ConcurrentCallsOnOneClient()
     {
         using var busy = new IcpServer("tcp://127.0.0.1:0");
-        busy.Register("Echo", req => req.ToArray());
+        busy.RegisterRaw("Echo", req => req.ToArray());
         busy.Start(workerThreads: 4);
         using var client = IcpClient.Connect(busy.Endpoint!);
 
@@ -202,7 +202,7 @@ public class ServerClientTests
             for (int i = 0; i < 200; i++)
             {
                 var message = Utf8($"{t}:{i}");
-                Assert.Equal(message, client.Call("Echo", message));
+                Assert.Equal(message, client.CallRaw("Echo", message));
             }
         });
     }
@@ -213,14 +213,14 @@ public class ServerClientTests
         using var server = new IcpServer("tcp://127.0.0.1:0");
         int calls = 0;
         // The lambda is referenced only by the native server through its GC handle.
-        server.Register("Count", _ => BitConverter.GetBytes(Interlocked.Increment(ref calls)));
+        server.RegisterRaw("Count", _ => BitConverter.GetBytes(Interlocked.Increment(ref calls)));
         server.Start();
         using var client = IcpClient.Connect(server.Endpoint!);
         for (int i = 1; i <= 50; i++)
         {
             GC.Collect();
             GC.WaitForPendingFinalizers();
-            Assert.Equal(i, BitConverter.ToInt32(client.Call("Count", [1])));
+            Assert.Equal(i, BitConverter.ToInt32(client.CallRaw("Count", [1])));
         }
     }
 
@@ -231,6 +231,6 @@ public class ServerClientTests
         using var client = IcpClient.Connect(server.Endpoint!);
         var big = new byte[4 * 1024 * 1024];
         new Random(42).NextBytes(big);
-        Assert.Equal(big, client.Call("Echo", big, timeoutMs: 20000));
+        Assert.Equal(big, client.CallRaw("Echo", big, timeoutMs: 20000));
     }
 }

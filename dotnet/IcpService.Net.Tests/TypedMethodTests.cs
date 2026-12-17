@@ -47,20 +47,20 @@ public class TypedMethodTests
         var method = new IcpMethod("Open", 1, IcpType.Void,
             new IcpParam("session", IcpType.Object, TypeName: "Session", Pass: IcpPassMode.RemoteRef));
         using var server = new IcpServer("tcp://127.0.0.1:0");
-        Assert.Throws<IcpException>(() => server.Register(method, _ => null));
+        Assert.Throws<IcpException>(() => server.RegisterRaw(method, _ => null));
         // The failed registration leaves the name free.
-        server.Register("Open", _ => null);
+        server.RegisterRaw("Open", _ => null);
     }
 
     [Fact]
     public void TypedCallChecksSignatureAndArguments()
     {
         using var server = new IcpServer("tcp://127.0.0.1:0");
-        server.Register(Measure, MeasureHandler);
+        server.RegisterRaw(Measure, MeasureHandler);
         server.Start();
         using var client = IcpClient.Connect(server.Endpoint!);
 
-        var reply = client.Call("Measure", Request(Measure.Signature, 1, 2.0));
+        var reply = client.CallRaw("Measure", Request(Measure.Signature, 1, 2.0));
         var reader = new MessagePackReader(reply);
         Assert.Equal(2, reader.ReadMapHeader());
         Assert.Equal("r", reader.ReadString());
@@ -71,12 +71,12 @@ public class TypedMethodTests
         Assert.Equal("mV", reader.ReadString());
 
         var mismatch = Assert.Throws<IcpException>(() =>
-            client.Call("Measure", Request(0x1234, 1, 2.0)));
+            client.CallRaw("Measure", Request(0x1234, 1, 2.0)));
         Assert.Equal(IcpStatus.Protocol, mismatch.Status);
         Assert.Contains("signature mismatch", mismatch.Message);
 
         var tooFew = Assert.Throws<IcpException>(() =>
-            client.Call("Measure", Request(Measure.Signature, 1, null)));
+            client.CallRaw("Measure", Request(Measure.Signature, 1, null)));
         Assert.Equal(IcpStatus.Protocol, tooFew.Status);
     }
 

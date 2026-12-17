@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using MessagePack;
 
 namespace IcpService;
 
@@ -9,11 +10,12 @@ public enum IcpLogLevel { Debug = 0, Info = 1, Warn = 2, Error = 3 }
 /// Entry point of the C# binding: one-line calls through a process-wide connection pool,
 /// the process-wide default server, version, logging.
 /// <code>
-/// Icp.ServeRaw("Echo", req => req.ToArray());
+/// Icp.Serve("Add", (int a, int b) => a + b);
 /// Icp.Listen("tcp://127.0.0.1:5555");
-/// byte[] reply = Icp.CallRaw("tcp://127.0.0.1:5555", "Echo", request);
+/// int sum = Icp.Call&lt;int&gt;("tcp://127.0.0.1:5555", "Add", 2, 3);
 /// </code>
-/// The Raw functions take and return MessagePack payloads; typed calls build on them.
+/// Typed methods with ref and out parameters: <see cref="IcpMethod{TDelegate}"/>. The Raw
+/// functions take and return MessagePack payloads, for your own serialization.
 /// </summary>
 public static unsafe class Icp
 {
@@ -23,7 +25,30 @@ public static unsafe class Icp
     /// <summary>Last error reported by the DLL on the calling thread, or "".</summary>
     public static string LastError => Native.LastError();
 
+    /// <summary>MessagePack options for every value the binding packs or unpacks. The default
+    /// is contractless (classes without attributes travel as maps of their public members)
+    /// with the limits for untrusted data.</summary>
+    public static MessagePackSerializerOptions SerializerOptions
+    {
+        get => s_options;
+        set => s_options = value ?? throw new ArgumentNullException(nameof(value));
+    }
+
+    private static volatile MessagePackSerializerOptions s_options = Codec.DefaultOptions;
+
     // ---- One-line calls ------------------------------------------------------------
+
+    /// <summary>Calls a plain function on a peer through the connection pool:
+    /// <c>Icp.Call&lt;int&gt;("tcp://pc-b:5555", "Add", 2, 3)</c>. For another timeout use
+    /// <see cref="IcpPeer"/>.</summary>
+    /// <exception cref="IcpRemoteException">The handler reported an error.</exception>
+    /// <exception cref="IcpException">Timeout, unknown method, lost connection, unreadable reply ...</exception>
+    public static T Call<T>(string peer, string method, params object?[] args) =>
+        new IcpPeer(peer).Call<T>(method, args);
+
+    /// <summary>Calls a plain function on a peer and ignores its result.</summary>
+    public static void Call(string peer, string method, params object?[] args) =>
+        new IcpPeer(peer).Call(method, args);
 
     // icp_call delivers the result on the calling thread before it returns, so a
     // thread-static slot carries it out of the callback without any pinning.
@@ -74,6 +99,24 @@ public static unsafe class Icp
     }
 
     // ---- Default server ------------------------------------------------------------
+
+    /// <summary>Serves a plain function on the default server:
+    /// <c>Icp.Serve("Add", (int a, int b) => a + b)</c>. Arguments arrive as a MessagePack array;
+    /// an exception reaches the caller as <see cref="IcpRemoteException"/>.</summary>
+    public static void Serve(string method, Delegate function)
+    {
+        ArgumentNullException.ThrowIfNull(method);
+        ArgumentNullException.ThrowIfNull(function);
+        ServeRaw(method, Invoker.Dynamic(method, function));
+    }
+
+    /// <summary>Serves a typed method on the default server; the handler has the method's
+    /// delegate type.</summary>
+    public static void Serve<TDelegate>(IcpMethod<TDelegate> method, TDelegate handler) where TDelegate : Delegate
+    {
+        ArgumentNullException.ThrowIfNull(method);
+        ServeRaw(method, method.Handler(handler));
+    }
 
     /// <summary>Serves a method on the process-wide default server. Before
     /// <see cref="Listen"/> the method waits for it; afterwards it is served at once.

@@ -39,7 +39,7 @@ public sealed record IcpParam(
 /// result. The DLL derives the signature hash from it; the server rejects callers whose
 /// hash differs.
 /// </summary>
-public sealed class IcpMethod
+public class IcpMethod
 {
     private ulong? _signature;
 

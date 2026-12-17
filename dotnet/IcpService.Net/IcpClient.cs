@@ -2,7 +2,7 @@ namespace IcpService;
 
 /// <summary>
 /// A connection to one server (level 2, <c>icp_client_*</c>). Thread-safe: several threads
-/// may call at the same time. Most applications use <see cref="Icp.CallRaw"/> instead,
+/// may call at the same time. Most applications use <see cref="Icp.Call{T}"/> instead,
 /// which keeps connections in a pool.
 /// </summary>
 public sealed class IcpClient : IDisposable
@@ -31,10 +31,27 @@ public sealed class IcpClient : IDisposable
         return new IcpClient(handle);
     }
 
-    /// <summary>Calls a method and returns the reply payload. Blocks only the calling thread.</summary>
+    /// <summary>Timeout of <see cref="Call{T}"/> and <see cref="Call"/>, in milliseconds
+    /// (negative: no limit).</summary>
+    public int TimeoutMs { get; set; } = DefaultTimeoutMs;
+
+    /// <summary>Calls a plain function: <c>client.Call&lt;int&gt;("Add", 2, 3)</c>.</summary>
+    /// <exception cref="IcpRemoteException">The handler reported an error.</exception>
+    /// <exception cref="IcpException">Timeout, unknown method, lost connection, unreadable reply ...</exception>
+    public T Call<T>(string method, params object?[] args) =>
+        Codec.Unpack<T>(CallRaw(method, Codec.PackArgs(args), TimeoutMs), method);
+
+    /// <summary>Calls a plain function and ignores its result.</summary>
+    public void Call(string method, params object?[] args) => CallRaw(method, Codec.PackArgs(args), TimeoutMs);
+
+    /// <summary>One-way call of a plain function: no reply, no remote error.</summary>
+    public void Notify(string method, params object?[] args) => NotifyRaw(method, Codec.PackArgs(args));
+
+    /// <summary>Calls a method with a request payload and returns the reply payload.
+    /// Blocks only the calling thread.</summary>
     /// <exception cref="IcpRemoteException">The handler reported an error.</exception>
     /// <exception cref="IcpException">Timeout, unknown method, lost connection ...</exception>
-    public unsafe byte[] Call(string method, ReadOnlySpan<byte> request, int timeoutMs = DefaultTimeoutMs)
+    public unsafe byte[] CallRaw(string method, ReadOnlySpan<byte> request, int timeoutMs = DefaultTimeoutMs)
     {
         ArgumentNullException.ThrowIfNull(method);
         byte* resp = null;
@@ -54,7 +71,7 @@ public sealed class IcpClient : IDisposable
     }
 
     /// <summary>One-way call: returns once the request is queued; no reply, no remote error.</summary>
-    public unsafe void Notify(string method, ReadOnlySpan<byte> request)
+    public unsafe void NotifyRaw(string method, ReadOnlySpan<byte> request)
     {
         ArgumentNullException.ThrowIfNull(method);
         fixed (byte* req = request)
