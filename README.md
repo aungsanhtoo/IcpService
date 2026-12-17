@@ -3,7 +3,7 @@
 One native DLL (`icpservice.dll`) that lets C#, C++ and Python programs call each other's
 functions across processes, on one PC or a local network, built on Asio.
 
-Status: **Phase 2 (bindings), in progress**. The DLL serves and calls methods over TCP and
+Status: **Phase 2 (bindings) complete, M2 met locally** ([report](Doc/Phase2_M2_Report.md)). The DLL serves and calls methods over TCP and
 Windows named pipes, with a C interface (`icpservice.h`) and a header-only C++ wrapper
 (`icp.hpp`). The C# binding is usable: plain calls (`Icp.Call<int>(peer, "Add", 2, 3)`) and
 typed methods with `ref` and `out` parameters, tested against the C++ sample server. The
@@ -16,7 +16,8 @@ generated for all three languages with `tools/icpgen.py`. Sample servers and cli
 the three languages work in every combination: ctest runs all nine server/client pairs
 (`interop.<server>.<client>`), over TCP and, on Windows, named pipes. It builds and is tested
 on Windows x64 and Linux x64. Design and plan: [`Doc/`](Doc/); decisions and open points:
-[`Doc/Phase1_C_API.md`](Doc/Phase1_C_API.md), [`Doc/Phase2_Bindings.md`](Doc/Phase2_Bindings.md).
+[`Doc/Phase1_C_API.md`](Doc/Phase1_C_API.md), [`Doc/Phase2_Bindings.md`](Doc/Phase2_Bindings.md),
+[`Doc/Phase2_M2_Report.md`](Doc/Phase2_M2_Report.md).
 
 ## Repository layout
 
@@ -33,7 +34,7 @@ on Windows x64 and Linux x64. Design and plan: [`Doc/`](Doc/); decisions and ope
 | `samples/cpp/measure/` | C++ server and client of the `idl/device.toml` service |
 | `samples/dotnet/measure/` | The same in C#: `MeasureSample server` / `client` |
 | `samples/python/measure/` | The same in Python: `measure.py server` / `client` |
-| `samples/run_pair.py` | Runs one server/client pair (used by ctest) |
+| `samples/run_pair.py`, `samples/demo.py` | One server/client pair (used by ctest); all nine pairs with result and latency tables ([`samples/README.md`](samples/README.md)) |
 | `bench/` | Benchmark against the M0 frameworks; results in `bench/RESULTS.md` |
 | `eval/` | Phase 0 evaluation of Ice, eCAL and gRPC |
 | `Doc/` | Analysis report, development plan, Phase 0 evaluation, Phase 1 and 2 decisions |

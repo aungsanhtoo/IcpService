@@ -406,3 +406,20 @@ remote error with its text, and a call through a peer with a timeout.
 The in-process cross-language tests of tasks 2 to 6 (`CppInteropTests`, `test_cpp_interop`)
 stay: they check details (every error status, argument checks) that the samples do not.
 ctest: 165 tests, all passing in Release and Debug on Windows.
+
+## Samples and M2 demo: decisions from task 8
+
+1. **One guide for the three samples.** `samples/README.md` describes the service, the
+   programs in each language and how to run any server with any client by hand. A single
+   guide fits better than three, because the samples are interchangeable by design.
+2. **`samples/demo.py`** builds the C# sample, runs all nine pairs (and the nine named-pipe
+   pairs with `--transport both`) through `run_pair.run`, and prints a result table. With
+   `--bench N` it also prints a p50/p99 table of the typed `Measure` call. Languages whose
+   sample is missing are left out with a message. It is the M2 demo.
+3. **`--bench N` in every sample client** times N generated typed calls after the checks.
+   The ctest pairs pass `--bench 50`, so the timing code runs in every language on every
+   build.
+4. **M2 report** in [`Phase2_M2_Report.md`](Phase2_M2_Report.md): criteria, matrix, tests,
+   latency and open points. The latency of the day is reported with a same-day Phase 1
+   baseline, because the PC was about twice as slow as on 13 December; the speed budget
+   stays to be confirmed on a quiet machine.

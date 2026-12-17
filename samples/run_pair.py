@@ -32,16 +32,30 @@ def parse(argv: list[str]) -> tuple[str, list[str], list[str]]:
     return endpoint, server, client
 
 
-def main() -> int:
-    endpoint, server_cmd, client_cmd = parse(sys.argv[1:])
-    server = subprocess.Popen(server_cmd + [endpoint], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+def run(endpoint: str, server_cmd: list[str], client_cmd: list[str], capture: bool = False,
+        env: dict[str, str] | None = None) -> tuple[int, str]:
+    """Runs one pair; returns the exit code and, with capture, the combined output."""
+    out: list[str] = []
+
+    def say(text: str, error: bool = False) -> None:
+        if capture:
+            out.append(text + "\n")
+        else:
+            print(text, file=sys.stderr if error else sys.stdout, flush=True)
+
+    server = subprocess.Popen(server_cmd + [endpoint], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT if capture else None, text=True, env=env)
+    result = 1
     try:
         line = server.stdout.readline().strip()   # "listening on tcp://127.0.0.1:<port>"
-        print(f"server: {line}", flush=True)
+        say(f"server: {line}")
         if not line.startswith("listening on "):
-            print("server did not start", file=sys.stderr)
-            return 1
-        client = subprocess.run(client_cmd + [line.removeprefix("listening on ")], timeout=120)
+            say("server did not start", error=True)
+            return 1, "".join(out)
+        client = subprocess.run(client_cmd + [line.removeprefix("listening on ")], timeout=300, env=env,
+                                capture_output=capture, text=True)
+        if capture:
+            out.append(client.stdout + client.stderr)
         result = client.returncode
     finally:
         server.stdin.close()   # end of input stops the server
@@ -49,12 +63,19 @@ def main() -> int:
             server.wait(timeout=20)
         except subprocess.TimeoutExpired:
             server.kill()
-            print("server did not stop", file=sys.stderr)
+            server.wait()
+            say("server did not stop", error=True)
             result = 1
+        server.stdout.close()
     if server.returncode:
-        print(f"server exited with {server.returncode}", file=sys.stderr)
+        say(f"server exited with {server.returncode}", error=True)
         result = result or 1
-    return result
+    return result, "".join(out)
+
+
+def main() -> int:
+    endpoint, server_cmd, client_cmd = parse(sys.argv[1:])
+    return run(endpoint, server_cmd, client_cmd)[0]
 
 
 if __name__ == "__main__":

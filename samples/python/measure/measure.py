@@ -3,7 +3,10 @@ samples: any client works with any server.
 
     python measure.py server [endpoint]    serves until its input is closed or Enter is pressed;
                                            prints "listening on <endpoint>" once it accepts calls
-    python measure.py client [endpoint]    calls the server; exit code 0 if every check passed
+    python measure.py client [--bench N] [endpoint]
+                                           calls the server; exit code 0 if every check passed.
+                                           --bench N then times N typed Measure calls and prints
+                                           "bench: Measure p50 <us> us p99 <us> us (N calls)"
 
 The endpoint defaults to tcp://127.0.0.1:5555. Needs the icpservice package (python/) and
 msgpack. device_icp.py is generated:
@@ -11,6 +14,7 @@ msgpack. device_icp.py is generated:
 """
 
 import sys
+import time
 
 import icpservice as icp
 
@@ -50,7 +54,7 @@ def expect(ok: bool, what: str) -> None:
     failures += not ok
 
 
-def client(peer: str) -> int:
+def client(peer: str, bench_calls: int = 0) -> int:
     print(f"calling {peer}")
 
     # 1. One-line call of a plain function.
@@ -81,16 +85,37 @@ def client(peer: str) -> int:
     expect(icp.Peer(peer, timeout=1.0).call("Add", 40, 2) == 42, "peer with timeout")
 
     print("all checks passed" if not failures else f"{failures} check(s) failed")
+    if bench_calls and not failures:
+        bench(device, bench_calls)
     return 1 if failures else 0
+
+
+def bench(device: Device, calls: int) -> None:
+    """Times typed calls after a warm-up; prints the median and the 99th percentile."""
+    for _ in range(200):
+        device.Measure(1, 2.0)
+    us = []
+    for _ in range(calls):
+        start = time.perf_counter_ns()
+        device.Measure(1, 2.0)
+        us.append((time.perf_counter_ns() - start) / 1000)
+    us.sort()
+    print(f"bench: Measure p50 {us[calls // 2]:.1f} us p99 {us[calls * 99 // 100]:.1f} us ({calls} calls)")
 
 
 def main() -> int:
     if len(sys.argv) < 2 or sys.argv[1] not in ("server", "client"):
-        print("usage: measure.py server|client [endpoint]", file=sys.stderr)
+        print("usage: measure.py server|client [--bench N] [endpoint]", file=sys.stderr)
         return 2
-    endpoint = sys.argv[2] if len(sys.argv) > 2 else "tcp://127.0.0.1:5555"
+    endpoint, bench_calls, rest = "tcp://127.0.0.1:5555", 0, sys.argv[2:]
+    while rest:
+        arg = rest.pop(0)
+        if arg == "--bench" and rest:
+            bench_calls = max(1, int(rest.pop(0)))
+        else:
+            endpoint = arg
     try:
-        return serve(endpoint) if sys.argv[1] == "server" else client(endpoint)
+        return serve(endpoint) if sys.argv[1] == "server" else client(endpoint, bench_calls)
     except icp.IcpError as ex:
         print(f"measure.py: {ex}", file=sys.stderr)
         return 1

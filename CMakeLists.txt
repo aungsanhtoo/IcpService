@@ -192,7 +192,7 @@ if(ICP_BUILD_TESTS)
           endif()
           add_test(NAME ${name}
             COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/samples/run_pair.py --endpoint ${endpoint}
-                    --server ${icp_sample_${server}_server} --client ${icp_sample_${client}_client})
+                    --server ${icp_sample_${server}_server} --client ${icp_sample_${client}_client} --bench 50)
           set_tests_properties(${name} PROPERTIES TIMEOUT 180 ENVIRONMENT
             "ICPSERVICE_DLL=$<TARGET_FILE:icpservice>;PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/python")
           if(server STREQUAL "dotnet" OR client STREQUAL "dotnet")

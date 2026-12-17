@@ -3,7 +3,10 @@
 //
 //   MeasureSample server [endpoint]    serves until its input is closed or Enter is pressed;
 //                                      prints "listening on <endpoint>" once it accepts calls
-//   MeasureSample client [endpoint]    calls the server; exit code 0 if every check passed
+//   MeasureSample client [--bench N] [endpoint]
+//                                      calls the server; exit code 0 if every check passed.
+//                                      --bench N then times N typed Measure calls and prints
+//                                      "bench: Measure p50 <us> us p99 <us> us (N calls)"
 //
 // The endpoint defaults to tcp://127.0.0.1:5555. The library is found next to the program or
 // through ICPSERVICE_DLL.
@@ -16,10 +19,16 @@ if (args.Length < 1 || args[0] is not ("server" or "client"))
     Console.Error.WriteLine("usage: MeasureSample server|client [endpoint]");
     return 2;
 }
-string endpoint = args.Length > 1 ? args[1] : "tcp://127.0.0.1:5555";
+string endpoint = "tcp://127.0.0.1:5555";
+int benchCalls = 0;
+for (int i = 1; i < args.Length; i++)
+{
+    if (args[i] == "--bench" && i + 1 < args.Length) benchCalls = Math.Max(1, int.Parse(args[++i]));
+    else endpoint = args[i];
+}
 try
 {
-    return args[0] == "server" ? Sample.Serve(endpoint) : Sample.RunClient(endpoint);
+    return args[0] == "server" ? Sample.Serve(endpoint) : Sample.RunClient(endpoint, benchCalls);
 }
 catch (IcpException ex)
 {
@@ -63,7 +72,7 @@ static class Sample
         if (!ok) failures++;
     }
 
-    public static int RunClient(string peer)
+    public static int RunClient(string peer, int benchCalls)
     {
         Console.WriteLine($"calling {peer}");
 
@@ -102,6 +111,24 @@ static class Sample
         Expect(peerWithTimeout.Call<int>("Add", 40, 2) == 42, "peer with timeout");
 
         Console.WriteLine(failures == 0 ? "all checks passed" : $"{failures} check(s) failed");
+        if (benchCalls > 0 && failures == 0) Bench(device, benchCalls);
         return failures == 0 ? 0 : 1;
+    }
+
+    /// <summary>Times typed calls after a warm-up; prints the median and the 99th percentile.</summary>
+    static void Bench(IDevice device, int calls)
+    {
+        double gain = 2.0;
+        for (int i = 0; i < 200; i++) device.Measure(1, ref gain, out _);
+        var us = new double[calls];
+        for (int i = 0; i < calls; i++)
+        {
+            long start = System.Diagnostics.Stopwatch.GetTimestamp();
+            device.Measure(1, ref gain, out _);
+            us[i] = System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMicroseconds;
+        }
+        Array.Sort(us);
+        Console.WriteLine(FormattableString.Invariant(
+            $"bench: Measure p50 {us[calls / 2]:F1} us p99 {us[calls * 99 / 100]:F1} us ({calls} calls)"));
     }
 }
