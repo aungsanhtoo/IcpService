@@ -82,6 +82,18 @@ std::optional<icp::transport::Endpoint> parse(const char* text) {
   return ep;
 }
 
+// Named pipes are Windows only until the Unix domain socket transport (Phase 6). A server
+// refuses them when it is created, so the error comes where the endpoint is given.
+void require_supported(const icp::transport::Endpoint& ep) {
+#ifndef _WIN32
+  if (ep.kind == icp::transport::Endpoint::Kind::Pipe)
+    throw icp::transport::TransportError(ICP_ERR_INVALID_ARG,
+                                         "named pipes are only available on Windows: " + ep.to_string());
+#else
+  (void)ep;
+#endif
+}
+
 int check_request(const char* function, const char* method, const uint8_t* req, size_t req_len) {
   if (!method || !*method) return fail(ICP_ERR_INVALID_ARG, std::string(function) + ": method is NULL or empty");
   if (!req && req_len > 0) return fail(ICP_ERR_INVALID_ARG, std::string(function) + ": req is NULL");
@@ -158,6 +170,7 @@ ICP_API int icp_server_create(const char* endpoint, const char* auth_token, icp_
     if (!out) return fail(ICP_ERR_INVALID_ARG, "icp_server_create: out is NULL");
     *out = nullptr;
     const auto ep = parse(endpoint);
+    require_supported(*ep);
     auto server = std::make_unique<icp_server>(*ep, icp::rpc::ServerOptions{auth_token ? auth_token : ""});
     *out = server.release();
     return int{ICP_OK};

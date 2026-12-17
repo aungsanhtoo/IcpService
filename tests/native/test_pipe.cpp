@@ -272,11 +272,12 @@ TEST(Pipe, Latency) {
 #include <string>
 
 TEST(Pipe, RefusedOutsideWindows) {
-  icp_server* server = nullptr;
-  EXPECT_EQ(icp_server_create("pipe://IcpService.Test", nullptr, &server), ICP_OK);   // parsed, not opened
-  EXPECT_EQ(icp_server_start(server, 1), ICP_ERR_INVALID_ARG);
+  // Refused where the endpoint is given: at create, by icp_listen and by the client.
+  icp_server* server = reinterpret_cast<icp_server*>(1);
+  EXPECT_EQ(icp_server_create("pipe://IcpService.Test", nullptr, &server), ICP_ERR_INVALID_ARG);
+  EXPECT_EQ(server, nullptr);
   EXPECT_NE(std::string(icp_last_error()).find("only available on Windows"), std::string::npos) << icp_last_error();
-  icp_server_destroy(server);
+  EXPECT_EQ(icp_listen("pipe://IcpService.Test", 0), ICP_ERR_INVALID_ARG);
 
   icp_client* client = nullptr;
   EXPECT_EQ(icp_client_connect("pipe://IcpService.Test", nullptr, 1000, &client), ICP_ERR_INVALID_ARG);
