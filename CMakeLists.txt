@@ -43,6 +43,10 @@ function(icp_warnings target)
   endif()
 endfunction()
 
+# Python 3.11+ runs the code generator (tools/icpgen.py) and the Python tests.
+find_package(Python3 3.11 COMPONENTS Interpreter)
+include(cmake/IcpGenerate.cmake)
+
 find_package(asio CONFIG REQUIRED)
 find_package(msgpack-cxx CONFIG REQUIRED)
 find_package(Threads REQUIRED)
@@ -98,7 +102,11 @@ endif()
 
 # ---- samples ---------------------------------------------------------------
 if(ICP_BUILD_SAMPLES)
-  add_subdirectory(samples/cpp/measure)
+  if(Python3_FOUND)
+    add_subdirectory(samples/cpp/measure)
+  else()
+    message(WARNING "Python 3.11+ not found: the samples (generated from idl/) are skipped")
+  endif()
 endif()
 
 # ---- benchmark -------------------------------------------------------------
@@ -115,8 +123,12 @@ if(ICP_BUILD_TESTS)
   add_subdirectory(tests/native)
 
   # Python binding test (ctypes): loads the freshly built DLL.
-  find_package(Python3 3.11 COMPONENTS Interpreter)
   if(Python3_FOUND)
+    # Code generator: definition parsing, errors, and the generated Python code.
+    add_test(NAME tools.icpgen
+      COMMAND ${Python3_EXECUTABLE} -I -m unittest discover -s tests/tools -t tests/tools -v
+      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(tools.icpgen PROPERTIES ENVIRONMENT "ICPSERVICE_DLL=$<TARGET_FILE:icpservice>")
     add_test(NAME python.binding
       COMMAND ${Python3_EXECUTABLE} -I -m unittest discover -s tests -t . -v
       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/python)

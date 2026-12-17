@@ -16,7 +16,7 @@ from .test_typed import Measure, MoveResult, MoveTo
 
 @icp.interface
 class CppDevice:
-    """The typed methods of the C++ sample (samples/cpp/measure/device_api.hpp)."""
+    """The typed methods of the C++ sample (idl/device.toml, written by hand here)."""
 
     def Measure(self, channel: int, gain: icp.InOut[float], unit: icp.Out[str]) -> int: ...
 

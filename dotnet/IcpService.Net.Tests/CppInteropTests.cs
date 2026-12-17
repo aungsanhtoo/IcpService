@@ -46,7 +46,7 @@ public sealed class CppMeasureServer : IDisposable
     }
 }
 
-/// <summary>The typed methods of the C++ sample (samples/cpp/measure/device_api.hpp).</summary>
+/// <summary>The typed methods of the C++ sample (idl/device.toml, written by hand here).</summary>
 public interface ICppDevice
 {
     int Measure(int channel, ref double gain, out string unit);
@@ -100,6 +100,18 @@ public class CppInteropTests(CppMeasureServer cpp) : IClassFixture<CppMeasureSer
         Assert.Equal(800, device.Measure(1, ref gain, out string unit));
         Assert.Equal((8.0, "mV"), (gain, unit));
         Assert.Equal(new MoveResult(0, 1.5), device.MoveTo(1.5, 1.0));
+    }
+
+    [Fact]
+    public void GeneratedInterfaceCallsTheGeneratedCppService()
+    {
+        // Both sides generated from idl/device.toml: C# interface, C++ DeviceService.
+        if (cpp.Endpoint is null) return;
+        var device = Icp.Proxy<IcpSamples.Device.IDevice>(Endpoint);
+        double gain = 3.0;
+        Assert.Equal(600, device.Measure(2, ref gain, out string unit));
+        Assert.Equal((3.0, "mV"), (gain, unit));
+        Assert.Equal(new IcpSamples.Device.MoveResult(0, 2.5), device.MoveTo(2.5, 1.0));
     }
 
     [Fact]

@@ -1,0 +1,35 @@
+# The methods of the sample "device" service, shared by every language.
+# Generate the code with:  python tools/icpgen.py idl/device.toml --cpp ... --csharp ... --python ...
+# Format: idl/README.md
+
+service = "Device"
+description = "A measuring device: reads inputs and moves an axis."
+
+[cpp]
+namespace = "device"
+
+[csharp]
+namespace = "IcpSamples.Device"
+
+[structs.MoveResult]
+description = "Result of a move."
+fields = [
+  ["code", "i32", "0 = reached the target"],
+  ["position", "f64", "final position in mm"],
+]
+
+[methods.Measure]
+description = "Reads one input (report Section 22.5)."
+version = 1
+params = [
+  ["channel", "i32", "which input to read"],
+  ["gain", "inout f64", "requested gain; the device returns the gain it actually used"],
+  ["unit", "out string", "unit of the returned value"],
+]
+returns = "i32"
+
+[methods.MoveTo]
+description = "Moves the axis to a position (report Section 24.3)."
+version = 1
+params = [["target", "f64", "position in mm"], ["speed", "f64", "mm/s; 0 or less fails with code 1"]]
+returns = "MoveResult"

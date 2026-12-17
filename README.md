@@ -11,7 +11,8 @@ Python binding has the same two levels (`icp.call(peer, "Add", 2, 3)`, and typed
 defined by an annotated stub, with out values returned as a tuple). It needs the `msgpack`
 package (`python -m pip install msgpack`). Typed proxies call a whole service like a local
 object: `Icp.Proxy<IDevice>(peer)` in C#, `icp.proxy(Device, peer)` in Python, structs of
-`Method::bind(peer)` in C++. It builds and is tested
+`Method::bind(peer)` in C++. A service can be defined once in a TOML file (`idl/`) and
+generated for all three languages with `tools/icpgen.py`. It builds and is tested
 on Windows x64 and Linux x64. Design and plan: [`Doc/`](Doc/); decisions and open points:
 [`Doc/Phase1_C_API.md`](Doc/Phase1_C_API.md), [`Doc/Phase2_Bindings.md`](Doc/Phase2_Bindings.md).
 
@@ -24,13 +25,16 @@ on Windows x64 and Linux x64. Design and plan: [`Doc/`](Doc/); decisions and ope
 | `tests/native/` | GoogleTest tests (framing, transport, dispatch, C interface, C++ wrapper) |
 | `python/` | Python binding `icpservice` (`ctypes`) and its tests |
 | `dotnet/` | C# binding `IcpService.Net` (P/Invoke) and its xUnit tests |
-| `samples/cpp/measure/` | C++ server and client of a typed method |
+| `idl/` | Service definition files (TOML) and their format |
+| `tools/` | `icpgen.py`: C++, C# and Python code from a definition file |
+| `cmake/` | `icp_generate_cpp()`: generate a C++ header at build time |
+| `samples/cpp/measure/` | C++ server and client of the `idl/device.toml` service |
 | `bench/` | Benchmark against the M0 frameworks; results in `bench/RESULTS.md` |
 | `eval/` | Phase 0 evaluation of Ice, eCAL and gRPC |
 | `Doc/` | Analysis report, development plan, Phase 0 evaluation, Phase 1 and 2 decisions |
 
-Folders from the report's Section 13.1 that are not here yet (`idl/`, `tools/`,
-`tests/integration/`, `tests/fuzz/`) are added in the phase that first needs them.
+Folders from the report's Section 13.1 that are not here yet (`tests/integration/`,
+`tests/fuzz/`) are added in the phase that first needs them.
 
 ## Prerequisites (Windows x64)
 

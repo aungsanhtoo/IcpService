@@ -310,3 +310,55 @@ New tests: C# 9 (69 in total), Python 12 (88), C++ 1 (146 in ctest). They cover 
 ref, out and struct results, base interfaces, wire names and versions, invalid interfaces,
 interface ↔ single-method interoperation, the default server, 8 threads, and C# and Python
 proxies calling the C++ sample server.
+
+## Code generator: decisions from task 6
+
+`tools/icpgen.py` reads one TOML definition file per service (in `idl/`, format in
+`idl/README.md`) and writes the C++, C# and Python code for it. The sample service is
+`idl/device.toml`; the C++ sample, the C# tests and the Python tests now all use code
+generated from it.
+
+```
+python tools/icpgen.py idl/device.toml --cpp device.icp.hpp --csharp Device.icp.cs --python device_icp.py
+```
+
+1. **TOML, read with Python's `tomllib`** (decision confirmed before the task): comments
+   allowed, no package to install, and Python 3.11 is already the minimum. A custom syntax
+   could later be translated into the same model.
+2. **The file uses wire types** (`i32`, `f64`, `string`, `bytes`, `array<T>`, `map<K, V>`,
+   struct names), with `in`, `inout` or `out` in front of a parameter type. Each language's
+   type follows from the mapping rules of tasks 2 and 4, so the generated code in every
+   language produces the same signature hash. The generator does not compute hashes itself:
+   the libraries do, and the tests compare them across languages.
+3. **Generated per language:**
+   - C++ `<name>.icp.hpp`: structs (`MSGPACK_DEFINE`, `ICP_STRUCT_NAME`), one `icp::Method`
+     per method, `DeviceProxy` (bound methods, from a peer or a client), and an abstract
+     `DeviceService` with `serve(service)` and `register_service(server, service)`. This
+     closes the gap left by task 5: a C++ service is now served in one call.
+   - C#: records with `[IcpStruct]` and `[Key(n)]`, and the interface `IDevice` with
+     `[IcpMethod(name, Version)]` on every method. Struct properties are PascalCase.
+   - Python: `@icp.struct` dataclasses and the `@icp.interface` class with one
+     `@icp.method(name, version)` stub per method.
+4. **Strict names.** A name that is a keyword in C++, C# or Python is refused, so one name
+   works everywhere. Names that differ only in case are refused (C# PascalCase would merge
+   them), as are duplicate names, unknown keys (typos such as `retruns`), structs that
+   contain themselves, and map keys other than strings, booleans and integers. Errors name
+   the file, the method or struct and the parameter.
+5. **Deterministic output**, written only when it changes, so builds do not redo work and
+   generated files can be committed. `--check` exits 1 when a file is out of date (for CI of
+   committed output).
+6. **Build integration.** CMake: `icp_generate_cpp(<target> idl/device.toml)` (in
+   `cmake/IcpGenerate.cmake`) generates the header at build time, once per definition file
+   however many targets use it. Python 3.11 is now found at the top of the build, and the
+   samples are skipped with a warning without it. .NET: the test project runs the generator
+   in an MSBuild step before compiling (`IcpPython` selects the Python command), which is how
+   an application can do it too; a NuGet build task can come with the packages (Phase 4).
+7. **Sample moved to the definition file.** `samples/cpp/measure/device_api.hpp` is gone;
+   `measure_server` implements `device::DeviceService` and serves it with
+   `device::serve(dev)`, and `measure_client` also calls through `device::DeviceProxy`.
+
+New tests: `tools.icpgen` in ctest (13: parsing, 23 error cases, C++/C#/Python output and
+type mapping, determinism, the command line and `--check`, and the generated Python module
+against the library); one C# test calls the C++ service through the generated C# interface,
+where both sides come from `idl/device.toml`. ctest: 147 tests, all passing in Release and
+Debug.
