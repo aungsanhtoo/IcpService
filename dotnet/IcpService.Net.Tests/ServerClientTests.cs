@@ -173,7 +173,10 @@ public class ServerClientTests
         server.RegisterRaw("Quit", _ => { server.Dispose(); return Utf8("bye"); });
         server.Start();
         using var client = IcpClient.Connect(server.Endpoint!);
-        Assert.Equal(Utf8("bye"), client.CallRaw("Quit", Utf8("x")));
+        // Connections close as the server goes: the reply may or may not arrive
+        // (as in the native test Rpc.StopFromHandlerIsRefusedDestroyIsDeferred).
+        try { Assert.Equal(Utf8("bye"), client.CallRaw("Quit", Utf8("x"))); }
+        catch (IcpException ex) { Assert.Equal(IcpStatus.Disconnected, ex.Status); }
         Assert.Throws<ObjectDisposedException>(() => server.Start());
     }
 

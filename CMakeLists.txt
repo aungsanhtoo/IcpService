@@ -117,10 +117,10 @@ if(ICP_BUILD_TESTS)
   # Python binding test (ctypes): loads the freshly built DLL.
   find_package(Python3 3.11 COMPONENTS Interpreter)
   if(Python3_FOUND)
-    add_test(NAME python.version
+    add_test(NAME python.binding
       COMMAND ${Python3_EXECUTABLE} -I -m unittest discover -s tests -t . -v
       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/python)
-    set_tests_properties(python.version PROPERTIES ENVIRONMENT
+    set_tests_properties(python.binding PROPERTIES ENVIRONMENT
       "ICPSERVICE_DLL=$<TARGET_FILE:icpservice>;ICP_EXPECTED_VERSION=${PROJECT_VERSION}")
     # C++ sample run end to end: server and client in two processes.
     if(ICP_BUILD_SAMPLES)

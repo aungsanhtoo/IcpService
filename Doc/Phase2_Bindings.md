@@ -117,3 +117,57 @@ mismatch, type mapping against C++, GC and 8 threads. They also start the C++ sa
 `measure_server` and call `Measure`, `MoveTo` (struct result) and `Add` from C#. A rough
 in-process timing showed no measurable cost of the typed layer over a raw call; task 8
 measures it properly.
+
+## Python core binding: decisions from task 3
+
+`python/icpservice/` (`_native.py`: ctypes declarations of all 25 functions; `_core.py`: the
+API), tested in `python/tests/` (ctest `python.binding`). Byte level like the C# core; the
+typed API (task 4) builds on it.
+
+| Python | C interface |
+|---|---|
+| `Server(endpoint, token)`: `register_raw`, `start`, `endpoint`, `stop`, `close`, `with` | `icp_server_*`, `icp_reply_*` |
+| `Client(endpoint, token, timeout)`: `call_raw`, `notify_raw`, `timeout`, `close`, `with` | `icp_client_*`, `icp_buffer_free` |
+| `call_raw`, `serve_raw`, `listen`, `listen_endpoint`, `configure`, `shutdown` | one-line functions |
+| `MethodDescription`, `Param`, `Type`, `Direction`, `PassMode`, `.signature` | typed descriptions |
+| `version`, `last_error`, `set_logger`, `library_path` | basics |
+
+1. **ctypes stays** (decision from the status deck): no compiler or build step for users, and
+   the Phase 1 benchmark already put Python's cost within budget. `CDLL` releases the GIL
+   during every call into the library, so a blocking call never stops other Python threads.
+2. **Errors** raise `IcpError` with `status` (`Status`, an `IntEnum` with the C numbers) and the
+   library's text; handler errors raise the subclass `RemoteError`. Misuse on the Python side
+   (closed object, negative timeout) raises `ValueError`, as Python's own file objects do.
+3. **Timeouts are in seconds** (`float`, `None` waits without limit), the Python convention,
+   converted to milliseconds for the C interface. C# and C++ keep milliseconds.
+4. **Handlers** are `handler(request: bytes) -> bytes | None`; `None` is an empty reply. Any
+   exception, including a reply that is not bytes-like, is sent as the error text
+   (`str(ex)`, or the exception's type name when the text is empty).
+5. **One native entry point, a handler table.** All handlers go through one module-level
+   ctypes callback, so no ctypes function object can be collected while the library holds
+   it. `user_data` is a key into a table of handlers. A server drops its keys after
+   `icp_server_destroy`, except when closed inside one of its own handlers (kept, as in C#).
+6. **Safe handles.** A small reference count around each native pointer: `close()` while
+   another thread is still in a call destroys the object when that call returns, so the
+   library never receives a freed pointer. Objects are also closed when garbage collected.
+7. **`call_raw` uses a thread-local slot**, like C#: `icp_call` delivers the result on the
+   calling thread, so no per-call callback object or table entry is needed.
+8. **Interpreter exit.** An `atexit` handler closes every live server (which waits for running
+   handlers) and calls `icp_shutdown` if the default server was used, so no library thread
+   calls into Python while the interpreter finalizes. Tested in child processes, including an
+   exit while a handler is running.
+9. **Linux:** the package loads `libicpservice.so` there (the wheel ships it next to the
+   package, like `icpservice.dll` on Windows).
+10. **Server closed inside its own handler:** the caller may get that handler's reply or
+    `DISCONNECTED`, because the server closes its connections before the handler returns. This
+    is the library's behaviour (native test `Rpc.StopFromHandlerIsRefusedDestroyIsDeferred`);
+    the C# test now accepts both too, as it was passing only by timing.
+
+47 tests (Windows, Release and Debug DLL), no third-party packages: echo over TCP and a named
+pipe; every error status; notify; stop and close inside a handler; use after close; 8 threads
+on one client and on the pool; a handler that calls the default server it runs on; handlers
+surviving garbage collection and released after close; a 4 MB payload; the golden signature
+hash; the library's typed-request checks with hand-written MessagePack; `shutdown` and
+interpreter exit in child processes. A rough in-process timing gave about 220–290 µs per call
+with client and server in one interpreter (they share the GIL); task 8 measures across
+processes.

@@ -7,7 +7,8 @@ Status: **Phase 2 (bindings), in progress**. The DLL serves and calls methods ov
 Windows named pipes, with a C interface (`icpservice.h`) and a header-only C++ wrapper
 (`icp.hpp`). The C# binding is usable: plain calls (`Icp.Call<int>(peer, "Add", 2, 3)`) and
 typed methods with `ref` and `out` parameters, tested against the C++ sample server. The
-Python binding follows. It builds and is tested
+Python binding covers the whole C interface at byte level (`icp.Server`, `icp.Client`,
+`icp.call_raw`); its typed calls follow. It builds and is tested
 on Windows x64 and Linux x64. Design and plan: [`Doc/`](Doc/); decisions and open points:
 [`Doc/Phase1_C_API.md`](Doc/Phase1_C_API.md), [`Doc/Phase2_Bindings.md`](Doc/Phase2_Bindings.md).
 
@@ -18,7 +19,7 @@ on Windows x64 and Linux x64. Design and plan: [`Doc/`](Doc/); decisions and ope
 | `native/include/` | Public C interface `icpservice.h` and C++ wrapper `icp.hpp` |
 | `native/src/` | DLL implementation |
 | `tests/native/` | GoogleTest tests (framing, transport, dispatch, C interface, C++ wrapper) |
-| `python/` | Python binding (`ctypes`) and its tests |
+| `python/` | Python binding `icpservice` (`ctypes`) and its tests |
 | `dotnet/` | C# binding `IcpService.Net` (P/Invoke) and its xUnit tests |
 | `samples/cpp/measure/` | C++ server and client of a typed method |
 | `bench/` | Benchmark against the M0 frameworks; results in `bench/RESULTS.md` |

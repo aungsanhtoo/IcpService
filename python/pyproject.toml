@@ -12,4 +12,4 @@ requires-python = ">=3.11"
 packages = ["icpservice"]
 
 [tool.setuptools.package-data]
-icpservice = ["icpservice.dll"]
+icpservice = ["icpservice.dll", "libicpservice.so"]

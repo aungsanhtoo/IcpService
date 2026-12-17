@@ -17,6 +17,11 @@ public class VersionTests
     [Fact]
     public void LastErrorIsEmptyInitially()
     {
-        Assert.Equal("", Icp.LastError);
+        // Per thread: a new thread has no error, whatever other tests left on theirs.
+        string? seen = null;
+        var thread = new Thread(() => seen = Icp.LastError);
+        thread.Start();
+        thread.Join();
+        Assert.Equal("", seen);
     }
 }

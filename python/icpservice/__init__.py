@@ -1,55 +1,67 @@
-"""Python binding for icpservice.dll (ctypes).
+"""Python binding for icpservice (ctypes): call C#, C++ and Python functions across processes.
 
-Phase 0 skeleton: loads the DLL and reports its version. Calling and serving
-functions (icp.call, icp.serve, proxies) follow in Phase 2.
+Byte-level API (requests and replies are MessagePack payloads):
 
-The DLL is looked up in this order:
+    import icpservice as icp
+
+    icp.serve_raw("Echo", lambda request: request)
+    icp.listen("tcp://127.0.0.1:5555")
+    reply = icp.call_raw("tcp://127.0.0.1:5555", "Echo", b"hello")
+
+    with icp.Server("tcp://127.0.0.1:0", token="secret") as server:
+        server.register_raw("Echo", lambda request: request)
+        server.start()
+        with icp.Client(server.endpoint, token="secret") as client:
+            client.call_raw("Echo", b"hi")
+
+Errors raise IcpError (``status`` is a Status) or, for errors of the remote handler,
+RemoteError. Timeouts are in seconds; None waits without limit.
+
+The library is looked up in this order:
   1. the path in the ICPSERVICE_DLL environment variable (used by the tests);
-  2. icpservice.dll next to this file (how the wheel ships it).
+  2. icpservice.dll (Windows) or libicpservice.so (Linux) next to this package.
 """
 
 from __future__ import annotations
 
-import ctypes
-import os
-import sys
-from pathlib import Path
+from ._core import (
+    DEFAULT_TIMEOUT,
+    Client,
+    Direction,
+    Handler,
+    IcpError,
+    LogLevel,
+    MethodDescription,
+    Param,
+    PassMode,
+    RemoteError,
+    Server,
+    Status,
+    Type,
+    call_raw,
+    configure,
+    listen,
+    listen_endpoint,
+    serve_raw,
+    set_logger,
+    shutdown,
+)
+from ._native import library_path
+from ._native import last_error as _last_error
+from ._native import lib as _lib
 
-__all__ = ["version", "last_error", "library_path"]
-
-_lib: ctypes.CDLL | None = None
-
-
-def library_path() -> str:
-    """Path of the icpservice DLL that this package loads."""
-    override = os.environ.get("ICPSERVICE_DLL")
-    if override:
-        return override
-    return str(Path(__file__).with_name("icpservice.dll"))
-
-
-def _load() -> ctypes.CDLL:
-    global _lib
-    if _lib is None:
-        if sys.maxsize <= 2**32:
-            raise ImportError("icpservice needs 64-bit Python: icpservice.dll is an x64 library")
-        path = library_path()
-        if not Path(path).is_file():
-            raise ImportError(f"icpservice.dll not found at {path}; set ICPSERVICE_DLL or install the wheel")
-        lib = ctypes.CDLL(path)  # CDLL releases the GIL during calls
-        lib.icp_version.argtypes = []
-        lib.icp_version.restype = ctypes.c_char_p
-        lib.icp_last_error.argtypes = []
-        lib.icp_last_error.restype = ctypes.c_char_p
-        _lib = lib
-    return _lib
+__all__ = [
+    "DEFAULT_TIMEOUT", "Client", "Direction", "Handler", "IcpError", "LogLevel", "MethodDescription",
+    "Param", "PassMode", "RemoteError", "Server", "Status", "Type", "call_raw", "configure", "last_error",
+    "library_path", "listen", "listen_endpoint", "serve_raw", "set_logger", "shutdown", "version",
+]
 
 
 def version() -> str:
-    """Version of the loaded icpservice.dll, for example '0.1.0'."""
-    return _load().icp_version().decode("utf-8")
+    """Version of the loaded library, for example '0.1.0'."""
+    return _lib().icp_version().decode("utf-8")
 
 
 def last_error() -> str:
-    """Last error reported by the DLL on the calling thread, or ''."""
-    return _load().icp_last_error().decode("utf-8")
+    """Last error reported by the library on the calling thread, or ''."""
+    return _last_error()
