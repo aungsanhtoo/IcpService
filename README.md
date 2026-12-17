@@ -3,11 +3,12 @@
 One native DLL (`icpservice.dll`) that lets C#, C++ and Python programs call each other's
 functions across processes, on one PC or a local network, built on Asio.
 
-Status: **Phase 1 (native MVP)**. The DLL serves and calls methods over TCP and Windows named
-pipes, with a C interface (`icpservice.h`) and a header-only C++ wrapper (`icp.hpp`). The C# and
-Python bindings follow in Phase 2; today they load the library and report its version. It builds
-and is tested on Windows x64 and Linux x64. Design and plan: [`Doc/`](Doc/); decisions and open
-points of Phase 1: [`Doc/Phase1_C_API.md`](Doc/Phase1_C_API.md).
+Status: **Phase 2 (bindings), in progress**. The DLL serves and calls methods over TCP and
+Windows named pipes, with a C interface (`icpservice.h`) and a header-only C++ wrapper
+(`icp.hpp`). The C# binding covers the whole C interface at byte level (`IcpServer`,
+`IcpClient`, `Icp.CallRaw`); typed calls and the Python binding follow. It builds and is tested
+on Windows x64 and Linux x64. Design and plan: [`Doc/`](Doc/); decisions and open points:
+[`Doc/Phase1_C_API.md`](Doc/Phase1_C_API.md), [`Doc/Phase2_Bindings.md`](Doc/Phase2_Bindings.md).
 
 ## Repository layout
 
@@ -21,7 +22,7 @@ points of Phase 1: [`Doc/Phase1_C_API.md`](Doc/Phase1_C_API.md).
 | `samples/cpp/measure/` | C++ server and client of a typed method |
 | `bench/` | Benchmark against the M0 frameworks; results in `bench/RESULTS.md` |
 | `eval/` | Phase 0 evaluation of Ice, eCAL and gRPC |
-| `Doc/` | Analysis report, development plan, Phase 0 evaluation, Phase 1 decisions |
+| `Doc/` | Analysis report, development plan, Phase 0 evaluation, Phase 1 and 2 decisions |
 
 Folders from the report's Section 13.1 that are not here yet (`idl/`, `tools/`,
 `tests/integration/`, `tests/fuzz/`) are added in the phase that first needs them.

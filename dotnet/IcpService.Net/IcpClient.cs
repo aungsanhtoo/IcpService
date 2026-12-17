@@ -1,0 +1,66 @@
+namespace IcpService;
+
+/// <summary>
+/// A connection to one server (level 2, <c>icp_client_*</c>). Thread-safe: several threads
+/// may call at the same time. Most applications use <see cref="Icp.CallRaw"/> instead,
+/// which keeps connections in a pool.
+/// </summary>
+public sealed class IcpClient : IDisposable
+{
+    /// <summary>Default timeout of calls and connecting, in milliseconds.</summary>
+    public const int DefaultTimeoutMs = 5000;
+
+    private readonly ClientHandle _handle;
+
+    private IcpClient(ClientHandle handle) => _handle = handle;
+
+    /// <summary>Connects to a server endpoint (see <see cref="IcpServer(string, string?)"/>).</summary>
+    /// <param name="endpoint">For example <c>tcp://127.0.0.1:5555</c> or <c>pipe://Name</c>.</param>
+    /// <param name="authToken">The server's token, or null.</param>
+    /// <param name="timeoutMs">Time allowed to connect; negative waits without limit.</param>
+    public static IcpClient Connect(string endpoint, string? authToken = null, int timeoutMs = DefaultTimeoutMs)
+    {
+        ArgumentNullException.ThrowIfNull(endpoint);
+        int status = Native.icp_client_connect(endpoint, authToken, timeoutMs, out var handle);
+        if (status != 0)
+        {
+            var error = IcpException.From(status);
+            handle.Dispose();
+            throw error;
+        }
+        return new IcpClient(handle);
+    }
+
+    /// <summary>Calls a method and returns the reply payload. Blocks only the calling thread.</summary>
+    /// <exception cref="IcpRemoteException">The handler reported an error.</exception>
+    /// <exception cref="IcpException">Timeout, unknown method, lost connection ...</exception>
+    public unsafe byte[] Call(string method, ReadOnlySpan<byte> request, int timeoutMs = DefaultTimeoutMs)
+    {
+        ArgumentNullException.ThrowIfNull(method);
+        byte* resp = null;
+        nuint respLen = 0;
+        int status;
+        fixed (byte* req = request)
+            status = Native.icp_client_call(_handle, method, req, (nuint)request.Length, &resp, &respLen, timeoutMs);
+        if (status != 0) throw IcpException.From(status);
+        try
+        {
+            return respLen == 0 ? [] : new ReadOnlySpan<byte>(resp, checked((int)respLen)).ToArray();
+        }
+        finally
+        {
+            Native.icp_buffer_free(resp);
+        }
+    }
+
+    /// <summary>One-way call: returns once the request is queued; no reply, no remote error.</summary>
+    public unsafe void Notify(string method, ReadOnlySpan<byte> request)
+    {
+        ArgumentNullException.ThrowIfNull(method);
+        fixed (byte* req = request)
+            IcpException.Check(Native.icp_client_notify(_handle, method, req, (nuint)request.Length));
+    }
+
+    /// <summary>Closes the connection once no call is running on it.</summary>
+    public void Dispose() => _handle.Dispose();
+}

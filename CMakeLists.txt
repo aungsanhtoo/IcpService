@@ -142,10 +142,10 @@ if(ICP_BUILD_TESTS)
   # .NET binding test (P/Invoke): xUnit project, loads the freshly built DLL.
   find_program(DOTNET_EXECUTABLE dotnet)
   if(DOTNET_EXECUTABLE)
-    add_test(NAME dotnet.version
+    add_test(NAME dotnet.binding
       COMMAND ${DOTNET_EXECUTABLE} test ${CMAKE_CURRENT_SOURCE_DIR}/dotnet/IcpService.Net.Tests
               -c $<CONFIG> --nologo)
-    set_tests_properties(dotnet.version PROPERTIES ENVIRONMENT
+    set_tests_properties(dotnet.binding PROPERTIES ENVIRONMENT
       "ICPSERVICE_DLL=$<TARGET_FILE:icpservice>;ICP_EXPECTED_VERSION=${PROJECT_VERSION}")
   else()
     message(WARNING "dotnet not found: .NET tests are skipped")
