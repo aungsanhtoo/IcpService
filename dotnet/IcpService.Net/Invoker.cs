@@ -11,8 +11,10 @@ internal sealed class DelegateShape
     public DelegateShape(Type delegateType)
         : this(delegateType.GetMethod("Invoke") ?? throw new ArgumentException($"{delegateType.Name} is not a delegate type")) { }
 
-    /// <summary>The shape of any method: a delegate's Invoke or an interface method.</summary>
-    public DelegateShape(MethodInfo method)
+    /// <summary>The shape of any method: a delegate's Invoke or an interface method. With
+    /// <paramref name="allowAsync"/>, a method returning <see cref="Task"/> or <see cref="Task{T}"/>
+    /// has the shape of the synchronous method (Return is T or void), so its signature matches.</summary>
+    public DelegateShape(MethodInfo method, bool allowAsync = false)
     {
         Invoke = method;
         var ps = Invoke.GetParameters();
@@ -21,9 +23,26 @@ internal sealed class DelegateShape
         Directions = ps.Select(p => !p.ParameterType.IsByRef || p.IsIn ? IcpDirection.In
                                     : p.IsOut ? IcpDirection.Out : IcpDirection.InOut).ToArray();
         Return = Invoke.ReturnType;
-        if (typeof(System.Threading.Tasks.Task).IsAssignableFrom(Return) || Return.Name.StartsWith("ValueTask", StringComparison.Ordinal))
-            throw new ArgumentException("asynchronous handlers and calls come with Phase 3: use a synchronous delegate");
+        if (allowAsync && (Return == typeof(Task) ||
+                           (Return.IsGenericType && Return.GetGenericTypeDefinition() == typeof(Task<>))))
+        {
+            IsAsync = true;
+            Return = Return == typeof(Task) ? typeof(void) : Return.GetGenericArguments()[0];
+            if (Directions.Any(d => d != IcpDirection.In))
+                throw new ArgumentException($"{method.Name}: a method returning Task cannot have ref or out parameters; " +
+                                            "return a tuple or a struct instead");
+        }
+        else if (typeof(Task).IsAssignableFrom(Return) || Return.Name.StartsWith("ValueTask", StringComparison.Ordinal))
+        {
+            throw new ArgumentException(allowAsync
+                ? $"{method.Name}: use Task or Task<T> for asynchronous methods"
+                : "asynchronous handlers and typed delegates come with Phase 3, task 2: use a synchronous delegate, " +
+                  "Icp.CallAsync or a proxy interface with Task methods");
+        }
     }
+
+    /// <summary>The method returns Task or Task&lt;T&gt; (callers only, see the constructor).</summary>
+    public bool IsAsync { get; }
 
     public MethodInfo Invoke { get; }
     public string[] Names { get; }

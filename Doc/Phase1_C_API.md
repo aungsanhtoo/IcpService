@@ -14,9 +14,9 @@ Analysis Report: Section 7 (handle API), 21.5 (one-line calls), 22.3 (typed meth
 | One-line | `icp_call`, `icp_serve`, `icp_listen`, `icp_listen_endpoint`, `icp_shutdown` | 3 | Phase 1 |
 | One-line | `icp_configure` (peer names from a file) | 3 | Phase 5 |
 | Typed | `icp_method_signature`, `icp_server_register_typed`, `icp_serve_typed` | 2/3 | Phase 1 (end) to Phase 2 |
+| Async | `icp_client_call_async`, `icp_call_async` (appended, see Doc/Phase3_Robustness.md) | 2/3 | Phase 3 |
 
-Not in the header yet, added later by appending: `icp_client_call_async` and async handlers
-(Phase 3), `icp_describe` (Phase 5, with discovery; see the Phase 2 input below), remote references, cancellation and the call context
+Not in the header yet, added later by appending: async handlers (Phase 3), `icp_describe` (Phase 5, with discovery; see the Phase 2 input below), remote references, cancellation and the call context
 (Phase 3), security options (Phase 5).
 
 ## Decisions that differ from or add to the report draft

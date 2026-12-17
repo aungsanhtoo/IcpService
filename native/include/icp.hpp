@@ -20,6 +20,12 @@
 //   int code = Measure.call(peer, 1, gain, unit);   // gain and unit written after return
 //   auto measure = Measure.bind(peer);              // or a callable bound to the peer
 //
+// Asynchronous calls return a std::future; errors are thrown by future.get():
+//
+//   std::future<int> sum = icp::call_async<int>(peer, "Add", 2, 3);
+//   auto reply = Measure.call_async(peer, 1, 2.0);  // in and in/out values only:
+//   auto [code, gain, unit] = reply.get();           // result, then in/out and out values
+//
 // Level 2 objects (icp::Client, icp::Server) give control over connections, tokens
 // and threads; they release their handles in the destructor.
 //
@@ -36,7 +42,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <span>
@@ -382,6 +390,64 @@ class DynamicHandler<F, R(A...)> final : public Handler {
 
 class Client;
 
+namespace detail {
+
+// An asynchronous call in flight: the promise and how to decode the reply. Owned by
+// the DLL callback, which runs exactly once when the call was started.
+template <typename T, typename Decode>
+struct AsyncCall {
+  std::promise<T> promise;
+  Decode decode;
+
+  static void on_result(int status, const std::uint8_t* data, std::size_t len, void* user_data) noexcept {
+    std::unique_ptr<AsyncCall> self(static_cast<AsyncCall*>(user_data));
+    try {
+      if (status != ICP_OK) throw_status(status, icp_last_error());
+      const std::span<const std::uint8_t> reply(data, len);
+      if constexpr (std::is_void_v<T>) {
+        self->decode(reply);
+        self->promise.set_value();
+      } else {
+        self->promise.set_value(self->decode(reply));
+      }
+    } catch (...) {
+      self->promise.set_exception(std::current_exception());
+    }
+  }
+};
+
+// Starts an asynchronous call: start(callback, user_data) calls icp_*_async. Every error,
+// also one that stops the call from starting, comes from future.get().
+template <typename T, typename Decode, typename Start>
+std::future<T> start_async(Decode decode, Start&& start) {
+  std::unique_ptr<AsyncCall<T, Decode>> call(new AsyncCall<T, Decode>{std::promise<T>(), std::move(decode)});
+  std::future<T> future = call->promise.get_future();
+  const int status = start(&AsyncCall<T, Decode>::on_result, static_cast<void*>(call.get()));
+  if (status == ICP_OK) {
+    call.release();   // the callback owns it now
+  } else {
+    try {
+      throw_status(status, icp_last_error());
+    } catch (...) {
+      call->promise.set_exception(std::current_exception());
+    }
+  }
+  return future;
+}
+
+template <typename R>
+auto unpack_as() {
+  return []([[maybe_unused]] std::span<const std::uint8_t> reply) -> R {
+    if constexpr (!std::is_void_v<R>) return unpack<R>(reply);
+  };
+}
+
+inline auto copy_bytes() {
+  return [](std::span<const std::uint8_t> reply) { return bytes(reply.begin(), reply.end()); };
+}
+
+}  // namespace detail
+
 // ---- level 3: one-line calls ----------------------------------------------------------------
 
 // Raw call through the connection pool: request and reply bytes as they are.
@@ -405,6 +471,25 @@ R call(const std::string& peer, const std::string& method, const A&... args) {
   if constexpr (!std::is_void_v<R>) return unpack<R>(reply);
 }
 
+// Asynchronous raw call through the connection pool.
+inline std::future<bytes> call_raw_async(const std::string& peer, const std::string& method,
+                                         std::span<const std::uint8_t> request,
+                                         int timeout_ms = kDefaultCallTimeoutMs) {
+  return detail::start_async<bytes>(detail::copy_bytes(), [&](icp_result_cb cb, void* user_data) {
+    return icp_call_async(peer.c_str(), method.c_str(), request.data(), request.size(), timeout_ms, cb, user_data);
+  });
+}
+
+// Asynchronous dynamic call: std::future<int> sum = icp::call_async<int>(peer, "Add", 2, 3).
+template <typename R = void, typename... A>
+std::future<R> call_async(const std::string& peer, const std::string& method, const A&... args) {
+  const bytes request = pack_args(args...);
+  return detail::start_async<R>(detail::unpack_as<R>(), [&](icp_result_cb cb, void* user_data) {
+    return icp_call_async(peer.c_str(), method.c_str(), request.data(), request.size(), kDefaultCallTimeoutMs, cb,
+                          user_data);
+  });
+}
+
 // A peer with a fixed timeout: auto dev = icp::proxy("tcp://pc-b:5555"); dev.call<int>("Add", 2, 3).
 class Proxy {
  public:
@@ -415,6 +500,14 @@ class Proxy {
   R call(const std::string& method, const A&... args) const {
     const bytes reply = call_raw(peer_, method, pack_args(args...), timeout_ms_);
     if constexpr (!std::is_void_v<R>) return unpack<R>(reply);
+  }
+
+  template <typename R = void, typename... A>
+  std::future<R> call_async(const std::string& method, const A&... args) const {
+    const bytes request = pack_args(args...);
+    return detail::start_async<R>(detail::unpack_as<R>(), [&](icp_result_cb cb, void* user_data) {
+      return icp_call_async(peer_.c_str(), method.c_str(), request.data(), request.size(), timeout_ms_, cb, user_data);
+    });
   }
 
   const std::string& peer() const { return peer_; }
@@ -470,6 +563,22 @@ class Client {
     if constexpr (!std::is_void_v<R>) return unpack<R>(reply);
   }
 
+  // Asynchronous calls. The client must outlive them; destroying it completes them with
+  // ICP_ERR_DISCONNECTED.
+  std::future<bytes> call_raw_async(const std::string& method, std::span<const std::uint8_t> request) const {
+    return detail::start_async<bytes>(detail::copy_bytes(), [&](icp_result_cb cb, void* user_data) {
+      return icp_client_call_async(h_, method.c_str(), request.data(), request.size(), timeout_ms_, cb, user_data);
+    });
+  }
+
+  template <typename R = void, typename... A>
+  std::future<R> call_async(const std::string& method, const A&... args) const {
+    const bytes request = pack_args(args...);
+    return detail::start_async<R>(detail::unpack_as<R>(), [&](icp_result_cb cb, void* user_data) {
+      return icp_client_call_async(h_, method.c_str(), request.data(), request.size(), timeout_ms_, cb, user_data);
+    });
+  }
+
   // One-way call: no reply, no remote error.
   template <typename... A>
   void notify(const std::string& method, const A&... args) const {
@@ -503,8 +612,26 @@ class Method<R(P...)> {
   static constexpr std::size_t kSent = ((detail::param<P>::dir != ICP_DIR_OUT ? 1 : 0) + ... + 0);
   static constexpr std::size_t kReturned = ((detail::param<P>::dir != ICP_DIR_IN ? 1 : 0) + ... + 0);
 
+  template <typename Q>
+  using sent_t = std::conditional_t<detail::param<Q>::dir != ICP_DIR_OUT, std::tuple<typename detail::param<Q>::value>,
+                                    std::tuple<>>;
+  template <typename Q>
+  using returned_t = std::conditional_t<detail::param<Q>::dir != ICP_DIR_IN,
+                                        std::tuple<typename detail::param<Q>::value>, std::tuple<>>;
+  using sent_values = decltype(std::tuple_cat(std::declval<sent_t<P>>()...));
+  using returned_values = decltype(std::tuple_cat(std::declval<returned_t<P>>()...));
+
  public:
   using function_type = R(P...);   // e.g. int(int, InOut<double>, Out<std::string>)
+
+  // Result of call_async: R when the method has no out or in/out parameters, otherwise
+  // a tuple of the result (unless void) and the out and in/out values in order.
+  using async_result =
+      std::conditional_t<kReturned == 0, R,
+                         std::conditional_t<std::is_void_v<R>, returned_values,
+                                            decltype(std::tuple_cat(std::declval<std::tuple<
+                                                                        std::conditional_t<std::is_void_v<R>, int, R>>>(),
+                                                                    std::declval<returned_values>()))>>;
 
   // param_names: one per parameter, or empty for "p1", "p2", ... (names are documentation:
   // they are not part of the signature hash).
@@ -554,6 +681,29 @@ class Method<R(P...)> {
   R call(const Client& client, typename detail::param<P>::caller_arg... args) const {
     const bytes request = make_request(args...);
     return read_reply(client.call_raw(d_->name, request), args...);
+  }
+
+  // Asynchronous call through the connection pool. Pass the in and in/out values only;
+  // the future gives async_result: Measure.call_async(peer, 1, 2.0).get() is
+  // std::tuple<int, double, std::string> for int(int, InOut<double>, Out<std::string>).
+  template <typename... S>
+  std::future<async_result> call_async(const std::string& peer, S&&... sent) const {
+    const bytes request = make_async_request(std::forward<S>(sent)...);
+    return detail::start_async<async_result>(reply_decoder(), [&](icp_result_cb cb, void* user_data) {
+      return icp_call_async(peer.c_str(), d_->name.c_str(), request.data(), request.size(), timeout_ms_, cb,
+                            user_data);
+    });
+  }
+
+  // Asynchronous call through a level 2 client (its own timeout applies; it must
+  // outlive the call).
+  template <typename... S>
+  std::future<async_result> call_async(const Client& client, S&&... sent) const {
+    const bytes request = make_async_request(std::forward<S>(sent)...);
+    return detail::start_async<async_result>(reply_decoder(), [&](icp_result_cb cb, void* user_data) {
+      return icp_client_call_async(client.handle(), d_->name.c_str(), request.data(), request.size(),
+                                   client.timeout_ms(), cb, user_data);
+    });
   }
 
   // A callable bound to a peer (through the connection pool, with this method's timeout)
@@ -618,6 +768,51 @@ class Method<R(P...)> {
     pk.pack_array(static_cast<std::uint32_t>(kSent));
     (pack_if<detail::param<P>::dir != ICP_DIR_OUT>(pk, args), ...);
     return detail::take(buffer);
+  }
+
+  template <typename... S>
+  bytes make_async_request(S&&... sent) const {
+    static_assert(sizeof...(S) == kSent, "call_async takes the in and in/out values only, in order");
+    const sent_values values(std::forward<S>(sent)...);   // converted to the parameter types
+    msgpack::sbuffer buffer;
+    msgpack::packer<msgpack::sbuffer> pk(buffer);
+    pk.pack_map(2);
+    detail::pack_key(pk, "sig");
+    pk.pack(d_->signature);
+    detail::pack_key(pk, "a");
+    pk.pack_array(static_cast<std::uint32_t>(kSent));
+    std::apply([&pk](const auto&... v) { (pk.pack(v), ...); }, values);
+    return detail::take(buffer);
+  }
+
+  // Decodes a typed reply into async_result.
+  auto reply_decoder() const {
+    return [d = d_](std::span<const std::uint8_t> reply) -> async_result {
+      msgpack::object_handle handle;
+      try {
+        handle = detail::parse(reply);
+      } catch (const std::exception&) {
+        throw error(ICP_ERR_PROTOCOL, "'" + d->name + "': reply is not MessagePack");
+      }
+      const msgpack::object& map = handle.get();
+      const msgpack::object* r = detail::find_key(map, "r");
+      const msgpack::object* o = detail::find_key(map, "o");
+      if (!r || !o || o->type != msgpack::type::ARRAY || o->via.array.size != kReturned)
+        throw error(ICP_ERR_PROTOCOL, "'" + d->name + "': malformed typed reply");
+      returned_values outs{};
+      std::size_t k = 0;
+      std::apply([&](auto&... v) {
+        ((detail::convert(o->via.array.ptr[k], v, "'" + d->name + "' value " + std::to_string(k + 1)), ++k), ...);
+      }, outs);
+      if constexpr (std::is_void_v<R>) {
+        if constexpr (kReturned != 0) return outs;
+      } else {
+        R result{};
+        detail::convert(*r, result, "'" + d->name + "' result");
+        if constexpr (kReturned == 0) return result;
+        else return std::tuple_cat(std::make_tuple(std::move(result)), std::move(outs));
+      }
+    };
   }
 
   template <bool Send, typename T>
@@ -725,6 +920,13 @@ class BoundMethod<R(P...)> {
   // The same as method().call(peer or client, args...).
   R operator()(typename detail::param<P>::caller_arg... args) const {
     return client_ ? method_.call(*client_, args...) : method_.call(peer_, args...);
+  }
+
+  // The same as method().call_async(peer or client, in and in/out values...).
+  template <typename... S>
+  auto async(S&&... sent) const {
+    return client_ ? method_.call_async(*client_, std::forward<S>(sent)...)
+                   : method_.call_async(peer_, std::forward<S>(sent)...);
   }
 
   const Method<R(P...)>& method() const { return method_; }

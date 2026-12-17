@@ -70,6 +70,28 @@ public sealed class IcpClient : IDisposable
         }
     }
 
+    /// <summary>Asynchronous <see cref="Call{T}"/>: <c>await client.CallAsync&lt;int&gt;("Add", 2, 3)</c>.
+    /// Disposing the client completes calls still running with <see cref="IcpStatus.Disconnected"/>.</summary>
+    public async Task<T> CallAsync<T>(string method, params object?[] args) =>
+        Codec.Unpack<T>(await CallRawAsync(method, Codec.PackArgs(args), TimeoutMs).ConfigureAwait(false), method);
+
+    /// <summary>Asynchronous <see cref="Call"/>: the result is ignored.</summary>
+    public Task CallAsync(string method, params object?[] args) => CallRawAsync(method, Codec.PackArgs(args), TimeoutMs);
+
+    /// <summary>Asynchronous <see cref="CallRaw"/>: returns at once; the task gives the reply
+    /// payload or fails with <see cref="IcpRemoteException"/> or <see cref="IcpException"/>.</summary>
+    public unsafe Task<byte[]> CallRawAsync(string method, ReadOnlySpan<byte> request, int timeoutMs = DefaultTimeoutMs)
+    {
+        ArgumentNullException.ThrowIfNull(method);
+        fixed (byte* req = request)
+        {
+            byte* p = req;   // the DLL copies the request before it returns
+            nuint len = (nuint)request.Length;
+            return AsyncCall.Start(userData =>
+                Native.icp_client_call_async(_handle, method, p, len, timeoutMs, AsyncCall.Callback, userData));
+        }
+    }
+
     /// <summary>One-way call: returns once the request is queued; no reply, no remote error.</summary>
     public unsafe void NotifyRaw(string method, ReadOnlySpan<byte> request)
     {

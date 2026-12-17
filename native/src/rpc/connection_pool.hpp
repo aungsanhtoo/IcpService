@@ -42,6 +42,10 @@ class ConnectionPool {
   // An open connection to the peer, connecting if needed. Throws TransportError.
   std::shared_ptr<transport::Client> get(const transport::Endpoint& peer, std::chrono::milliseconds timeout);
 
+  // An open connection to the peer if there is one and nobody is connecting to it;
+  // never waits. Used by asynchronous calls, which connect on another thread otherwise.
+  std::shared_ptr<transport::Client> try_get(const transport::Endpoint& peer);
+
   // Closes every connection; calls waiting on them return ICP_ERR_DISCONNECTED. The
   // pool stays usable and reconnects on the next call.
   void close_all();

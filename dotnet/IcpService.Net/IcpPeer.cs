@@ -21,4 +21,12 @@ public sealed record IcpPeer(string Peer, int TimeoutMs = IcpClient.DefaultTimeo
     /// <summary>Calls a plain function and ignores its result.</summary>
     public void Call(string method, params object?[] args) =>
         Icp.CallRaw(Peer, method, Codec.PackArgs(args), TimeoutMs);
+
+    /// <summary>Asynchronous <see cref="Call{T}"/>; errors come from the task.</summary>
+    public async Task<T> CallAsync<T>(string method, params object?[] args) =>
+        Codec.Unpack<T>(await Icp.CallRawAsync(Peer, method, Codec.PackArgs(args), TimeoutMs).ConfigureAwait(false), method);
+
+    /// <summary>Asynchronous <see cref="Call"/>: the result is ignored.</summary>
+    public Task CallAsync(string method, params object?[] args) =>
+        Icp.CallRawAsync(Peer, method, Codec.PackArgs(args), TimeoutMs);
 }

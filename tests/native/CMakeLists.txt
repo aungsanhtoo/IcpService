@@ -12,6 +12,7 @@ add_executable(icp_native_tests
   test_pool.cpp
   test_overload.cpp
   test_oneline.cpp
+  test_async.cpp
   test_header_c.c
   crash_handler_win.cpp
 )

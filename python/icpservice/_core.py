@@ -10,6 +10,7 @@ import ctypes
 import itertools
 import threading
 import weakref
+from concurrent.futures import Future
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import Callable, Sequence, Union
@@ -411,6 +412,66 @@ class Server:
                 pass
 
 
+# ---- asynchronous calls ------------------------------------------------------------------
+
+_async_lock = threading.Lock()
+_async_ids = itertools.count(1)
+_async_calls: dict[int, Future] = {}   # calls in flight, by the user_data given to the DLL
+
+
+@_native.RESULT_CB
+def _on_async_result(status, data, length, user_data):
+    # Runs exactly once per started call, on a DLL callback thread.
+    with _async_lock:
+        future = _async_calls.pop(user_data, None)
+    if future is None:
+        return
+    try:
+        if status == 0:
+            future.set_result(ctypes.string_at(data, length) if length else b"")
+        else:
+            future.set_exception(_error(status, last_error()))
+    except BaseException as ex:  # noqa: BLE001 - nothing may escape into the DLL
+        if not future.done():
+            future.set_exception(ex)
+
+
+def _start_async(start: Callable[[int], int]) -> Future:
+    """Start an asynchronous call; ``start(user_data)`` calls icp_*_async and returns its
+    status. Every error, also one that stops the call from starting, comes from the future."""
+    future: Future = Future()
+    future.set_running_or_notify_cancel()   # a started call cannot be cancelled (Phase 3, task 5)
+    key = next(_async_ids)
+    with _async_lock:
+        _async_calls[key] = future
+    try:
+        status = start(key)
+    except BaseException:
+        with _async_lock:
+            _async_calls.pop(key, None)
+        raise
+    if status != 0:
+        with _async_lock:
+            _async_calls.pop(key, None)
+        future.set_exception(_error(status))
+    return future
+
+
+def _then(future: Future, fn: Callable) -> Future:
+    """A future with fn(result of future); exceptions pass through."""
+    out: Future = Future()
+    out.set_running_or_notify_cancel()
+
+    def done(f: Future) -> None:
+        try:
+            out.set_result(fn(f.result()))
+        except BaseException as ex:  # noqa: BLE001
+            out.set_exception(ex)
+
+    future.add_done_callback(done)
+    return out
+
+
 class Client:
     """A connection to one server (level 2, icp_client_*). Thread-safe. Most programs use
     call_raw() (or the typed calls) instead, which keep connections in a pool.
@@ -453,6 +514,26 @@ class Client:
         from ._typed import _plain_result, pack
 
         return _plain_result(self.call_raw(method, pack(list(args))), method)
+
+    def call_raw_async(self, method: str, request: bytes | bytearray | memoryview = b"",
+                       timeout: float | None = ...) -> Future:  # type: ignore[assignment]
+        """Asynchronous call_raw: returns a concurrent.futures.Future of the reply payload at
+        once (``await asyncio.wrap_future(f)`` in asyncio code). Closing the client completes
+        calls still running with IcpError (DISCONNECTED)."""
+        data = as_bytes(request)
+        ms = timeout_ms(self.timeout if timeout is ... else timeout)
+        ptr = self._handle.acquire()
+        try:
+            return _start_async(lambda key: lib().icp_client_call_async(ptr, utf8(method), data, len(data), ms,
+                                                                        _on_async_result, key))
+        finally:
+            self._handle.release()
+
+    def call_async(self, method: str, *args) -> Future:
+        """Asynchronous call: a Future of the decoded result."""
+        from ._typed import _plain_result, pack
+
+        return _then(self.call_raw_async(method, pack(list(args))), lambda reply: _plain_result(reply, method))
 
     def notify(self, method: str, *args) -> None:
         """One-way call of a plain function: no reply, no remote error."""
@@ -523,6 +604,16 @@ def call_raw(peer: str, method: str, request: bytes | bytearray | memoryview = b
     if status != 0:
         raise _error(status, error)
     return result if result is not None else b""
+
+
+def call_raw_async(peer: str, method: str, request: bytes | bytearray | memoryview = b"",
+                   timeout: float | None = DEFAULT_TIMEOUT) -> Future:
+    """Asynchronous call_raw: returns a concurrent.futures.Future of the reply payload at
+    once. A peer without an open connection is connected on a library thread."""
+    data = as_bytes(request)
+    ms = timeout_ms(timeout)
+    return _start_async(lambda key: lib().icp_call_async(utf8(peer), utf8(method), data, len(data), ms,
+                                                         _on_async_result, key))
 
 
 _default_server_used = False

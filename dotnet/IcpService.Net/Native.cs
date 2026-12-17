@@ -44,11 +44,17 @@ internal static unsafe partial class Native
                                                 byte** resp, nuint* respLen, int timeoutMs);
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial int icp_client_notify(ClientHandle client, string method, byte* req, nuint reqLen);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial int icp_client_call_async(ClientHandle client, string method, byte* req, nuint reqLen,
+        int timeoutMs, delegate* unmanaged<int, byte*, nuint, nint, void> onResult, nint userData);
     [LibraryImport(Lib)] internal static partial void icp_client_destroy(nint client);
 
     // One-line calls
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial int icp_call(string peer, string method, byte* req, nuint reqLen, int timeoutMs,
+        delegate* unmanaged<int, byte*, nuint, nint, void> onResult, nint userData);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial int icp_call_async(string peer, string method, byte* req, nuint reqLen, int timeoutMs,
         delegate* unmanaged<int, byte*, nuint, nint, void> onResult, nint userData);
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial int icp_serve(string method, delegate* unmanaged<byte*, nuint, nint, nint, int> fn,

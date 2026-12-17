@@ -58,19 +58,48 @@ public static unsafe class Icp
     public static TService Proxy<TService>(string peer, int timeoutMs = IcpClient.DefaultTimeoutMs) where TService : class
     {
         ArgumentNullException.ThrowIfNull(peer);
-        return IcpProxy.Create<TService>((method, request) => CallRaw(peer, method, request, timeoutMs));
+        return IcpProxy.Create<TService>((method, request) => CallRaw(peer, method, request, timeoutMs),
+                                         (method, request) => CallRawAsync(peer, method, request, timeoutMs));
     }
 
     /// <summary>A proxy for a service interface through a level 2 client.</summary>
     public static TService Proxy<TService>(IcpClient client, int timeoutMs = IcpClient.DefaultTimeoutMs) where TService : class
     {
         ArgumentNullException.ThrowIfNull(client);
-        return IcpProxy.Create<TService>((method, request) => client.CallRaw(method, request, timeoutMs));
+        return IcpProxy.Create<TService>((method, request) => client.CallRaw(method, request, timeoutMs),
+                                         (method, request) => client.CallRawAsync(method, request, timeoutMs));
     }
 
     /// <summary>Calls a plain function on a peer and ignores its result.</summary>
     public static void Call(string peer, string method, params object?[] args) =>
         new IcpPeer(peer).Call(method, args);
+
+    /// <summary>Asynchronous <see cref="Call{T}"/>: <c>int sum = await Icp.CallAsync&lt;int&gt;(peer, "Add", 2, 3)</c>.
+    /// Errors come from the task.</summary>
+    public static Task<T> CallAsync<T>(string peer, string method, params object?[] args) =>
+        new IcpPeer(peer).CallAsync<T>(method, args);
+
+    /// <summary>Asynchronous <see cref="Call(string, string, object?[])"/>: the result is ignored.</summary>
+    public static Task CallAsync(string peer, string method, params object?[] args) =>
+        new IcpPeer(peer).CallAsync(method, args);
+
+    /// <summary>
+    /// Asynchronous <see cref="CallRaw"/>: returns at once; the task gives the reply payload.
+    /// A peer without an open connection is connected on a DLL thread.
+    /// </summary>
+    public static Task<byte[]> CallRawAsync(string peer, string method, ReadOnlySpan<byte> request,
+                                            int timeoutMs = IcpClient.DefaultTimeoutMs)
+    {
+        ArgumentNullException.ThrowIfNull(peer);
+        ArgumentNullException.ThrowIfNull(method);
+        fixed (byte* req = request)
+        {
+            byte* p = req;   // the DLL copies the request before it returns
+            nuint len = (nuint)request.Length;
+            return AsyncCall.Start(userData =>
+                Native.icp_call_async(peer, method, p, len, timeoutMs, AsyncCall.Callback, userData));
+        }
+    }
 
     // icp_call delivers the result on the calling thread before it returns, so a
     // thread-static slot carries it out of the callback without any pinning.

@@ -347,6 +347,79 @@ TEST(Wrapper, ClientTimeout) {
   EXPECT_EQ(client.call<int>("Sleep", 1), 1);
 }
 
+// ---- asynchronous calls (Phase 3) ------------------------------------------------------------
+
+TEST(Wrapper, AsyncDynamicCalls) {
+  std::vector<std::future<int>> sums;
+  for (int i = 0; i < 50; ++i) sums.push_back(icp::call_async<int>(default_peer(), "Add", i, 1000));
+  for (int i = 0; i < 50; ++i) EXPECT_EQ(sums[i].get(), i + 1000);
+  icp::call_async(default_peer(), "Nothing").get();   // std::future<void>
+  EXPECT_EQ(icp::call_raw_async(default_peer(), "Raw", icp::bytes{1, 2}).get(), (icp::bytes{2, 1}));
+  EXPECT_EQ(icp::proxy(default_peer()).call_async<int>("Add", 40, 2).get(), 42);
+}
+
+TEST(Wrapper, AsyncErrorsComeFromGet) {
+  auto failing = icp::call_async<int>(default_peer(), "Fail", 1);
+  EXPECT_THROW(failing.get(), icp::remote_error);
+  auto missing = icp::call_async<int>(default_peer(), "Missing");
+  try {
+    missing.get();
+    FAIL() << "no exception";
+  } catch (const icp::error& ex) {
+    EXPECT_EQ(ex.status(), ICP_ERR_NOT_FOUND);
+  }
+  auto bad_peer = icp::call_async<int>("pc-b", "Add", 1, 2);   // not started: still a future
+  EXPECT_THROW(bad_peer.get(), icp::error);
+  auto wrong_type = icp::call_async<std::string>(default_peer(), "Add", 1, 2);
+  EXPECT_THROW(wrong_type.get(), icp::error);
+}
+
+TEST(Wrapper, AsyncTypedCalls) {
+  auto reply = Measure.call_async(default_peer(), 2, 4.0);   // in and in/out values
+  auto [code, gain, unit] = reply.get();
+  EXPECT_EQ(code, 20);
+  EXPECT_DOUBLE_EQ(gain, 6.0);
+  EXPECT_EQ(unit, "mV");
+  static_assert(std::is_same_v<decltype(Measure)::async_result, std::tuple<int, double, std::string>>);
+
+  const MoveResult moved = MoveTo.call_async(default_peer(), 2.5, 1.0).get();   // no out values: R itself
+  EXPECT_DOUBLE_EQ(moved.position, 2.5);
+
+  auto [values, counts] = Snapshot.call_async(default_peer()).get();   // void with out values
+  EXPECT_EQ(values, (std::vector<double>{1.5, 2.5}));
+  EXPECT_EQ(counts.at("ok"), 3);
+
+  EXPECT_THROW(Measure.call_async(default_peer(), 99, 1.0).get(), icp::remote_error);
+  auto bound = Measure.bind(default_peer());
+  EXPECT_EQ(std::get<0>(bound.async(3, 1.0).get()), 30);
+}
+
+TEST(Wrapper, AsyncOnAClient) {
+  icp::Server server("tcp://127.0.0.1:0");
+  server.on("Sleep", [](int ms) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    return ms;
+  });
+  server.on(Measure, measure);
+  server.start(4);
+  icp::Client client(server.endpoint());
+  const auto start = std::chrono::steady_clock::now();
+  auto a = client.call_async<int>("Sleep", 200);
+  auto b = client.call_async<int>("Sleep", 200);
+  EXPECT_EQ(a.get() + b.get(), 400);
+  EXPECT_LT(std::chrono::steady_clock::now() - start, 380ms);   // ran at the same time
+  EXPECT_EQ(std::get<1>(Measure.call_async(client, 1, 2.0).get()), 3.0);
+
+  client.set_timeout(50);
+  auto late = client.call_async<int>("Sleep", 300);
+  try {
+    late.get();
+    FAIL() << "no timeout";
+  } catch (const icp::error& ex) {
+    EXPECT_EQ(ex.status(), ICP_ERR_TIMEOUT);
+  }
+}
+
 // ---- latency ------------------------------------------------------------------------------------
 
 TEST(Wrapper, TypedCallLatency) {

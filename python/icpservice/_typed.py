@@ -7,10 +7,12 @@ parameters. Same wire conventions as icp.hpp and the C# binding:
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import inspect
 import typing
 from collections.abc import Mapping, Sequence
+from concurrent.futures import Future
 from typing import Any, Callable
 
 import msgpack
@@ -24,7 +26,9 @@ from ._core import (
     Param,
     Status,
     Type,
+    _then,
     call_raw,
+    call_raw_async,
     serve_raw,
 )
 
@@ -361,6 +365,7 @@ class Method(MethodDescription):
                         else f"'{name}' value {pname!r}" for i, (pname, _) in enumerate(self._returned)]
         self.timeout = DEFAULT_TIMEOUT
         """Timeout of calls, in seconds (None: no limit)."""
+        self._is_async = False   # declared with async def: proxies return coroutines
 
     @classmethod
     def from_function(cls, fn: Callable, name: str | None = None, version: int = 1) -> "Method":
@@ -372,23 +377,42 @@ class Method(MethodDescription):
             if p.name not in hints:
                 raise TypeError(f"{fn.__name__}: parameter '{p.name}' needs a type annotation")
             params.append((p.name, hints[p.name]))
-        return cls(name or fn.__name__, params, hints.get("return"), version)
+        m = cls(name or fn.__name__, params, hints.get("return"), version)
+        m._is_async = inspect.iscoroutinefunction(fn)
+        return m
 
     # ---- caller side
 
     def call(self, target: "str | Client", *args: Any, timeout: float | None = ...) -> Any:  # type: ignore[assignment]
         """Call through the connection pool (target is a peer endpoint) or a Client."""
-        if len(args) != len(self._sent):
-            raise TypeError(f"{self.name}() takes {len(self._sent)} argument(s) "
-                            f"({', '.join(n for n, _ in self._sent)}), {len(args)} given")
-        request = pack({"sig": self.signature,
-                        "a": [spec.encode(v) for (_, spec), v in zip(self._sent, args)]})
+        request = self._request(args)
         t = self.timeout if timeout is ... else timeout
         if isinstance(target, Client):
             reply = target.call_raw(self.name, request, timeout=t)
         else:
             reply = call_raw(target, self.name, request, timeout=t)
         return self._read_reply(reply)
+
+    def call_async(self, target: "str | Client", *args: Any, timeout: float | None = ...) -> Future:  # type: ignore[assignment]
+        """Asynchronous call: a concurrent.futures.Future of what call() returns. Argument
+        errors raise at once; call errors come from the future."""
+        request = self._request(args)
+        t = self.timeout if timeout is ... else timeout
+        if isinstance(target, Client):
+            reply = target.call_raw_async(self.name, request, timeout=t)
+        else:
+            reply = call_raw_async(target, self.name, request, timeout=t)
+        return _then(reply, self._read_reply)
+
+    async def acall(self, target: "str | Client", *args: Any, timeout: float | None = ...) -> Any:  # type: ignore[assignment]
+        """For asyncio: ``value, gain, unit = await Measure.acall(peer, 1, 2.0)``."""
+        return await asyncio.wrap_future(self.call_async(target, *args, timeout=timeout))
+
+    def _request(self, args: Sequence[Any]) -> bytes:
+        if len(args) != len(self._sent):
+            raise TypeError(f"{self.name}() takes {len(self._sent)} argument(s) "
+                            f"({', '.join(n for n, _ in self._sent)}), {len(args)} given")
+        return pack({"sig": self.signature, "a": [spec.encode(v) for (_, spec), v in zip(self._sent, args)]})
 
     def bind(self, target: "str | Client", timeout: float | None = ...) -> Callable[..., Any]:  # type: ignore[assignment]
         """A function that calls this method on target: ``measure = Measure.bind(peer)``."""
@@ -533,6 +557,18 @@ def call(peer: str, method: str, *args: Any, timeout: float | None = DEFAULT_TIM
     return _plain_result(call_raw(peer, method, pack(list(args)), timeout), method)
 
 
+def call_async(peer: str, method: str, *args: Any, timeout: float | None = DEFAULT_TIMEOUT) -> Future:
+    """Asynchronous call(): returns a concurrent.futures.Future of the decoded result at once.
+    ``icp.call_async(peer, "Add", 2, 3).result()`` gives 5; errors come from the future."""
+    return _then(call_raw_async(peer, method, pack(list(args)), timeout), lambda reply: _plain_result(reply, method))
+
+
+async def acall(peer: str, method: str, *args: Any, timeout: float | None = DEFAULT_TIMEOUT) -> Any:
+    """For asyncio: ``total = await icp.acall(peer, "Add", 2, 3)``. Waiting does not block the
+    event loop; the call runs on library threads."""
+    return await asyncio.wrap_future(call_async(peer, method, *args, timeout=timeout))
+
+
 def _register(name_or_method: Any, fn: Callable | None, add_raw: Callable[[Any, Callable], None]) -> Any:
     """Shared by serve() and Server.register(): direct call or decorator, plain or typed,
     or every method of an interface class."""
@@ -540,7 +576,12 @@ def _register(name_or_method: Any, fn: Callable | None, add_raw: Callable[[Any, 
         if fn is None:
             raise TypeError(f"pass an object that implements {name_or_method.__name__}: "
                             f"serve({name_or_method.__name__}, implementation)")
-        for attr, m in _contract(name_or_method).items():
+        contract = _contract(name_or_method)
+        if any(m._is_async for m in contract.values()):
+            attr = next(a for a, m in contract.items() if m._is_async)
+            raise TypeError(f"{name_or_method.__name__}.{attr}: serving async def methods comes with Phase 3, task 2; "
+                            "serve an interface with plain methods (an async interface may still call it)")
+        for attr, m in contract.items():
             add_raw(m, m._handler(_implementation_of(name_or_method, fn, attr)))
         return fn
     if callable(name_or_method) and not isinstance(name_or_method, Method) and fn is None:
@@ -584,6 +625,12 @@ class Peer:
 
     def call(self, method: str, *args: Any) -> Any:
         return call(self.peer, method, *args, timeout=self.timeout)
+
+    def call_async(self, method: str, *args: Any) -> Future:
+        return call_async(self.peer, method, *args, timeout=self.timeout)
+
+    async def acall(self, method: str, *args: Any) -> Any:
+        return await acall(self.peer, method, *args, timeout=self.timeout)
 
     def __repr__(self) -> str:
         return f"Peer({self.peer!r}, timeout={self.timeout!r})"
@@ -650,13 +697,20 @@ def proxy(cls: type, target: "str | Client", timeout: float | None = DEFAULT_TIM
 
         device = icp.proxy(Device, "tcp://pc-b:5555")
         value, gain, unit = device.Measure(1, 2.0)
+
+    Methods declared with ``async def`` in the interface are awaited:
+    ``value, gain, unit = await device.Measure(1, 2.0)``.
     """
     methods = _contract(cls)
     proxy_type = _proxy_types.get(cls)
     if proxy_type is None:
         def make(attr: str, m: Method) -> Callable:
-            def call(self, *args: Any) -> Any:
-                return m.call(self._icp_target, *args, timeout=self._icp_timeout)
+            if m._is_async:   # async def stub: the proxy method is a coroutine function
+                async def call(self, *args: Any) -> Any:
+                    return await m.acall(self._icp_target, *args, timeout=self._icp_timeout)
+            else:
+                def call(self, *args: Any) -> Any:
+                    return m.call(self._icp_target, *args, timeout=self._icp_timeout)
 
             call.__name__ = attr
             call.__doc__ = f"Remote call of {m.name}@{m.version}."

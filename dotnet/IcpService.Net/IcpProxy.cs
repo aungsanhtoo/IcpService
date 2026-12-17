@@ -29,12 +29,28 @@ internal sealed class ServiceMethod
         if (info.IsGenericMethodDefinition)
             throw new ArgumentException($"{info.DeclaringType!.Name}.{info.Name}: generic methods cannot be called remotely");
         var attribute = info.GetCustomAttribute<IcpMethodAttribute>();
-        Shape = new DelegateShape(info);
+        Shape = new DelegateShape(info, allowAsync: true);
         string name = attribute?.Name ?? info.Name;
         var (result, ps) = TypedCodec.Describe(Shape);
         Description = new IcpMethod(name, attribute?.Version ?? 1, result, ps);
         Codec = new TypedCodec(name, Shape);
+        if (Shape.IsAsync)
+        {
+            var convert = Shape.Return == typeof(void)
+                ? typeof(ServiceMethod).GetMethod(nameof(AsVoidTask), BindingFlags.NonPublic | BindingFlags.Static)!
+                : typeof(ServiceMethod).GetMethod(nameof(AsTask), BindingFlags.NonPublic | BindingFlags.Static)!
+                    .MakeGenericMethod(Shape.Return);
+            ToTask = convert.CreateDelegate<Func<Task<object?[]>, object>>();
+        }
     }
+
+    /// <summary>For methods returning Task: turns the decoded reply into the method's task type.</summary>
+    public Func<Task<object?[]>, object>? ToTask { get; }
+
+    private static object AsTask<T>(Task<object?[]> reply) => Unwrap<T>(reply);
+    private static object AsVoidTask(Task<object?[]> reply) => (Task)reply;
+
+    private static async Task<T> Unwrap<T>(Task<object?[]> reply) => (T)(await reply.ConfigureAwait(false))[0]!;
 
     public DelegateShape Shape { get; }
     public IcpMethod Description { get; }
@@ -79,6 +95,10 @@ internal sealed class ServiceContract
     public void Register(object implementation, Action<IcpMethod, IcpHandler> registerRaw)
     {
         ArgumentNullException.ThrowIfNull(implementation);
+        if (Methods.FirstOrDefault(m => m.Shape.IsAsync) is { } asyncMethod)
+            throw new ArgumentException($"{asyncMethod.Shape.Invoke.DeclaringType!.Name}.{asyncMethod.Shape.Invoke.Name}: " +
+                                        "serving methods that return Task comes with Phase 3, task 2; " +
+                                        "serve a synchronous interface (a Task method may still call it)");
         foreach (var m in Methods)
             registerRaw(m.Description, m.Codec.Handler(Invoker.ForHandler(implementation, m.Shape)));
     }
@@ -90,14 +110,17 @@ public class IcpProxy : DispatchProxy
 {
     private ServiceContract? _contract;
     private Func<string, byte[], byte[]>? _send;
+    private Func<string, byte[], Task<byte[]>>? _sendAsync;
 
-    internal static TService Create<TService>(Func<string, byte[], byte[]> send) where TService : class
+    internal static TService Create<TService>(Func<string, byte[], byte[]> send,
+                                              Func<string, byte[], Task<byte[]>> sendAsync) where TService : class
     {
         var contract = ServiceContract.For(typeof(TService));
         var proxy = DispatchProxy.Create<TService, IcpProxy>();
         var self = (IcpProxy)(object)proxy;
         self._contract = contract;
         self._send = send;
+        self._sendAsync = sendAsync;
         return proxy;
     }
 
@@ -113,10 +136,20 @@ public class IcpProxy : DispatchProxy
         for (int i = 0, k = 0; i < shape.Count; i++)
             if (shape.Directions[i] != IcpDirection.Out) sent[k++] = args[i];
 
+        if (m.ToTask is { } toTask)
+            return toTask(CallAsync(m, sent));   // only in parameters: nothing to write back
+
         object?[] reply = m.Codec.ReadReply(_send!(m.Name, m.Codec.MakeRequest(m.Description.Signature, sent)));
 
         for (int i = 0, k = 1; i < shape.Count; i++)
             if (shape.Directions[i] != IcpDirection.In) args[i] = reply[k++];
         return shape.Return == typeof(void) ? null : reply[0];
+    }
+
+    private async Task<object?[]> CallAsync(ServiceMethod m, object?[] sent)
+    {
+        // An async method: an error in packing the request comes from the task, too.
+        return m.Codec.ReadReply(await _sendAsync!(m.Name, m.Codec.MakeRequest(m.Description.Signature, sent))
+                                     .ConfigureAwait(false));
     }
 }

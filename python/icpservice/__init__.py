@@ -23,6 +23,12 @@ come back after the result, as a tuple:
 
     value, gain, unit = Measure.call("tcp://127.0.0.1:5555", 1, 2.0)
 
+Asynchronous calls return a concurrent.futures.Future; in asyncio code, await acall:
+
+    future = icp.call_async("tcp://127.0.0.1:5555", "Add", 2, 3)    # future.result() == 5
+    total = await icp.acall("tcp://127.0.0.1:5555", "Add", 2, 3)
+    value, gain, unit = await Measure.acall("tcp://127.0.0.1:5555", 1, 2.0)
+
 Interfaces: a class of method stubs, served by an object and called through a proxy:
 
     @icp.interface
@@ -71,6 +77,7 @@ from ._core import (
     Status,
     Type,
     call_raw,
+    call_raw_async,
     configure,
     listen,
     listen_endpoint,
@@ -78,14 +85,14 @@ from ._core import (
     set_logger,
     shutdown,
 )
-from ._typed import (InOut, Method, Out, Peer, call, f64, i32, i64, interface, method, pack, proxy, serve,
-                     struct, u64, unpack)
+from ._typed import (InOut, Method, Out, Peer, acall, call, call_async, f64, i32, i64, interface, method, pack,
+                     proxy, serve, struct, u64, unpack)
 from ._native import library_path
 from ._native import last_error as _last_error
 from ._native import lib as _lib
 
 __all__ = [
-    "DEFAULT_TIMEOUT", "Client", "InOut", "Method", "Out", "Peer", "call", "f64", "i32", "i64", "interface", "method", "proxy",
+    "DEFAULT_TIMEOUT", "Client", "InOut", "Method", "Out", "Peer", "acall", "call", "call_async", "call_raw_async", "f64", "i32", "i64", "interface", "method", "proxy",
     "pack", "serve", "struct", "u64", "unpack", "Direction", "Handler", "IcpError", "LogLevel", "MethodDescription",
     "Param", "PassMode", "RemoteError", "Server", "Status", "Type", "call_raw", "configure", "last_error",
     "library_path", "listen", "listen_endpoint", "serve_raw", "set_logger", "shutdown", "version",

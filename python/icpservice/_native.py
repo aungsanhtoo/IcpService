@@ -76,10 +76,12 @@ _SIGNATURES = {
     "icp_client_connect": ([c_char_p, c_char_p, c_int, POINTER(c_void_p)], c_int),
     "icp_client_call": ([c_void_p, c_char_p, c_char_p, c_size_t, POINTER(POINTER(c_uint8)),
                          POINTER(c_size_t), c_int], c_int),
+    "icp_client_call_async": ([c_void_p, c_char_p, c_char_p, c_size_t, c_int, RESULT_CB, c_void_p], c_int),
     "icp_client_notify": ([c_void_p, c_char_p, c_char_p, c_size_t], c_int),
     "icp_client_destroy": ([c_void_p], None),
     # one-line calls
     "icp_call": ([c_char_p, c_char_p, c_char_p, c_size_t, c_int, RESULT_CB, c_void_p], c_int),
+    "icp_call_async": ([c_char_p, c_char_p, c_char_p, c_size_t, c_int, RESULT_CB, c_void_p], c_int),
     "icp_serve": ([c_char_p, HANDLER, c_void_p], c_int),
     "icp_listen": ([c_char_p, c_int], c_int),
     "icp_listen_endpoint": ([], c_char_p),

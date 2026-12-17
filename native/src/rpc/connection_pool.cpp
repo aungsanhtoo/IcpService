@@ -33,6 +33,19 @@ std::shared_ptr<Client> ConnectionPool::get(const transport::Endpoint& peer, std
   return slot->client;
 }
 
+std::shared_ptr<Client> ConnectionPool::try_get(const transport::Endpoint& peer) {
+  std::shared_ptr<Slot> slot;
+  {
+    std::lock_guard lock(mutex_);
+    const auto it = slots_.find(peer.to_string());
+    if (it == slots_.end()) return nullptr;
+    slot = it->second;
+  }
+  std::unique_lock lock(slot->mutex, std::try_to_lock);
+  if (lock.owns_lock() && slot->client && slot->client->is_open()) return slot->client;
+  return nullptr;
+}
+
 CallResult ConnectionPool::call(const transport::Endpoint& peer, std::string_view method,
                                 std::span<const std::uint8_t> request, std::chrono::milliseconds timeout) {
   try {

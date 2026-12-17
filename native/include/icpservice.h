@@ -151,6 +151,24 @@ ICP_API int icp_client_call(icp_client* client, const char* method,
                             const uint8_t* req, size_t req_len,
                             uint8_t** resp, size_t* resp_len, int timeout_ms);
 
+/* Receives a result. 'data' is owned by the DLL and valid only until the callback
+   returns: copy it. On error, status is not ICP_OK, data is NULL and the error text
+   is available from icp_last_error() inside the callback. */
+typedef void (*icp_result_cb)(int status, const uint8_t* data, size_t len,
+                              void* user_data);
+
+/* Asynchronous call (Phase 3): returns at once; on_result (required) receives the
+   result later. If this function returns ICP_OK, on_result runs exactly once: with the
+   reply, with ICP_ERR_TIMEOUT after timeout_ms, or with ICP_ERR_DISCONNECTED when the
+   connection drops or the client is destroyed, possibly after icp_client_destroy
+   returned. If it returns an error, on_result never runs.
+   on_result runs on a DLL callback thread, never on the calling thread and never on an
+   I/O thread: it may call icp_* functions, blocking ones included, but a long callback
+   delays the results of other asynchronous calls. */
+ICP_API int icp_client_call_async(icp_client* client, const char* method,
+                                  const uint8_t* req, size_t req_len, int timeout_ms,
+                                  icp_result_cb on_result, void* user_data);
+
 /* One-way call: no reply, no error from the handler. Returns once the request is
    queued for sending. */
 ICP_API int icp_client_notify(icp_client* client, const char* method,
@@ -164,12 +182,6 @@ ICP_API void icp_client_destroy(icp_client* client);
 /* One-line calls (level 3, report Section 21.5)                             */
 /* ======================================================================== */
 
-/* Receives a result. 'data' is owned by the DLL and valid only until the callback
-   returns: copy it. On error, status is not ICP_OK, data is NULL and the error text
-   is available from icp_last_error() inside the callback. */
-typedef void (*icp_result_cb)(int status, const uint8_t* data, size_t len,
-                              void* user_data);
-
 /* Call a method by peer. 'peer' is an endpoint ("tcp://pc-b:5555") or, after
    icp_configure, a peer name ("pc-b"). Connections are opened on first use, kept in
    a process-wide pool (one per peer) and reopened by the next call after a failure.
@@ -182,6 +194,13 @@ typedef void (*icp_result_cb)(int status, const uint8_t* data, size_t len,
 ICP_API int icp_call(const char* peer, const char* method,
                      const uint8_t* req, size_t req_len, int timeout_ms,
                      icp_result_cb on_result, void* user_data);
+
+/* Asynchronous icp_call (Phase 3): returns at once; on_result (required) receives the
+   result as described for icp_client_call_async. timeout_ms covers connecting and the
+   call. A peer without an open connection is connected on a DLL callback thread. */
+ICP_API int icp_call_async(const char* peer, const char* method,
+                           const uint8_t* req, size_t req_len, int timeout_ms,
+                           icp_result_cb on_result, void* user_data);
 
 /* Register a handler on the process-wide default server. */
 ICP_API int icp_serve(const char* method, icp_handler fn, void* user_data);
@@ -200,8 +219,10 @@ ICP_API const char* icp_listen_endpoint(void);
    Not implemented before Phase 5 (network): returns ICP_ERR_STATE until then. */
 ICP_API int icp_configure(const char* config_path);
 
-/* Controlled stop of the default server and the connection pool. One-line calls
-   after it fail with ICP_ERR_STATE. It does not run by itself at process exit: the
+/* Controlled stop of the default server and the connection pool. One-line calls and
+   asynchronous calls after it fail with ICP_ERR_STATE. Asynchronous calls still running
+   complete first (pool calls with ICP_ERR_DISCONNECTED); call it after destroying your
+   clients, and not from a result callback. It does not run by itself at process exit: the
    system ends the threads then, which is safe. Call it before unloading the DLL
    (FreeLibrary / dlclose), whose threads would otherwise keep running. */
 ICP_API void icp_shutdown(void);

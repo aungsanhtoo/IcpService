@@ -31,10 +31,11 @@ class WorkerPool {
   // caught and dropped: a job reports its own errors.
   bool post(Job job);
 
-  // Discards queued jobs, waits for running ones and joins the workers. Idempotent.
+  // Discards queued jobs (or, with finish_queued, runs them first), waits for running
+  // ones and joins the workers. Jobs posted after stop() began are refused. Idempotent.
   // Must not be called from a worker of this pool (it would wait for itself):
   // throws std::logic_error in that case.
-  void stop();
+  void stop(bool finish_queued = false);
 
   bool in_worker_thread() const;
   std::size_t thread_count() const { return threads_.size(); }
@@ -46,6 +47,7 @@ class WorkerPool {
   std::condition_variable cv_;
   std::deque<Job> queue_;
   bool stopping_ = false;
+  bool finish_queued_ = false;
   std::vector<std::thread> threads_;
   std::vector<std::thread::id> ids_;   // fixed after construction
 };

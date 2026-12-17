@@ -14,7 +14,7 @@ int icp_test_c_status_internal(void);
 }
 
 TEST(CApi, HeaderCompilesAsC) {
-  EXPECT_EQ(icp_test_c_export_count(), 25u);
+  EXPECT_EQ(icp_test_c_export_count(), 27u);
   EXPECT_EQ(icp_test_c_status_internal(), ICP_ERR_INTERNAL);
 }
 

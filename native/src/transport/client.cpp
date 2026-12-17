@@ -6,6 +6,7 @@
 
 #include <asio/connect.hpp>
 #include <asio/ip/tcp.hpp>
+#include <asio/post.hpp>
 #include <asio/strand.hpp>
 
 namespace icp::transport {
@@ -174,14 +175,15 @@ void Client::on_frame(Frame&& frame) {
       }
       const auto it = pending_.find(frame.request_id);
       if (it == pending_.end()) return;   // late reply after a timeout
-      promise = std::move(it->second);
+      Pending pending = std::move(it->second);
       pending_.erase(it);
       lock.unlock();
+      cancel(pending.timer);
       if (frame.type == FrameType::Response) {
         result.payload = std::move(frame.payload);
-        promise->set_value(std::move(result));
+        pending.done(std::move(result));
       } else {
-        promise->set_value(from_error_frame(frame));
+        pending.done(from_error_frame(frame));
       }
       return;
     }
@@ -193,7 +195,7 @@ void Client::on_frame(Frame&& frame) {
 void Client::on_close(const std::string& reason) { fail_all("connection closed: " + reason); }
 
 void Client::fail_all(const std::string& reason) {
-  std::unordered_map<std::uint64_t, std::shared_ptr<Promise>> pending;
+  std::unordered_map<std::uint64_t, Pending> pending;
   std::shared_ptr<Promise> handshake;
   {
     std::lock_guard lock(mutex_);
@@ -204,47 +206,108 @@ void Client::fail_all(const std::string& reason) {
     pending.swap(pending_);
     handshake = std::move(handshake_);
   }
-  for (auto& [id, promise] : pending) promise->set_value(error_result(ICP_ERR_DISCONNECTED, reason));
+  for (auto& [id, p] : pending) {
+    cancel(p.timer);
+    try {
+      p.done(error_result(ICP_ERR_DISCONNECTED, reason));
+    } catch (...) {
+      // A completion reports its own errors; the others must still run.
+    }
+  }
   if (handshake) handshake->set_value(error_result(ICP_ERR_DISCONNECTED, reason));
+}
+
+bool Client::start(std::uint64_t id, std::string_view method, std::span<const std::uint8_t> request,
+                   Completion& done, const std::optional<protocol::Context>& context, std::shared_ptr<Timer> timer) {
+  Frame frame;
+  frame.type = FrameType::Request;
+  frame.request_id = id;
+  frame.method = std::string(method);
+  frame.context = context;
+  frame.payload.assign(request.begin(), request.end());
+
+  Session::Buffer bytes;
+  try {
+    bytes = std::make_shared<const std::vector<std::uint8_t>>(protocol::encode(frame, options_.max_payload));
+  } catch (const std::invalid_argument& ex) {
+    done(error_result(ICP_ERR_INVALID_ARG, ex.what()));
+    return false;
+  }
+  {
+    std::unique_lock lock(mutex_);
+    if (closed_) {
+      const std::string reason = close_reason_;
+      lock.unlock();
+      done(error_result(ICP_ERR_DISCONNECTED, reason));
+      return false;
+    }
+    pending_.emplace(frame.request_id, Pending{std::move(done), std::move(timer)});
+  }
+  session_->send_bytes(std::move(bytes));
+  return true;
 }
 
 CallResult Client::call(std::string_view method, std::span<const std::uint8_t> request,
                         std::chrono::milliseconds timeout, const std::optional<protocol::Context>& context) {
   try {
-    Frame frame;
-    frame.type = FrameType::Request;
-    frame.request_id = next_id_++;
-    frame.method = std::string(method);
-    frame.context = context;
-    frame.payload.assign(request.begin(), request.end());
-
-    Session::Buffer bytes;
-    try {
-      bytes = std::make_shared<const std::vector<std::uint8_t>>(protocol::encode(frame, options_.max_payload));
-    } catch (const std::invalid_argument& ex) {
-      return error_result(ICP_ERR_INVALID_ARG, ex.what());
-    }
-
     auto promise = std::make_shared<Promise>();
     auto future = promise->get_future();
-    {
+    Completion done = [promise](CallResult&& r) { promise->set_value(std::move(r)); };
+    const std::uint64_t id = next_id_++;
+    if (start(id, method, request, done, context) && !wait_until(future, deadline_after(timeout))) {
       std::lock_guard lock(mutex_);
-      if (closed_) return error_result(ICP_ERR_DISCONNECTED, close_reason_);
-      pending_.emplace(frame.request_id, std::move(promise));
-    }
-    session_->send_bytes(std::move(bytes));
-
-    if (!wait_until(future, deadline_after(timeout))) {
-      std::lock_guard lock(mutex_);
-      if (pending_.erase(frame.request_id))
-        return error_result(ICP_ERR_TIMEOUT, "no reply to '" + frame.method + "' from " + peer_ + " within " +
-                                                 std::to_string(timeout.count()) + " ms");
+      if (pending_.erase(id))
+        return error_result(ICP_ERR_TIMEOUT, "no reply to '" + std::string(method) + "' from " + peer_ +
+                                                 " within " + std::to_string(timeout.count()) + " ms");
       // The reply arrived while timing out: use it.
     }
     return future.get();
   } catch (const std::exception& ex) {
     return error_result(ICP_ERR_INTERNAL, ex.what());
   }
+}
+
+void Client::call_async(std::string_view method, std::span<const std::uint8_t> request,
+                        std::chrono::milliseconds timeout, Completion done,
+                        const std::optional<protocol::Context>& context) {
+  try {
+    const std::uint64_t id = next_id_++;
+    std::shared_ptr<Timer> timer;
+    if (timeout.count() >= 0) {
+      // The timer is used only on its strand. It is started before the request is sent,
+      // so a cancel posted by the reply always comes after the start.
+      timer = std::make_shared<Timer>(asio::make_strand(runtime_->context()));
+      std::weak_ptr<Client> weak = weak_from_this();
+      asio::post(timer->get_executor(), [weak, timer, id, timeout, name = std::string(method)] {
+        timer->expires_after(timeout);
+        timer->async_wait([weak, id, timeout, name](std::error_code ec) {
+          if (ec) return;   // cancelled: the call completed
+          if (auto self = weak.lock()) self->on_timeout(id, name, timeout);
+        });
+      });
+    }
+    if (!start(id, method, request, done, context, timer)) cancel(timer);
+  } catch (const std::exception& ex) {
+    if (done) done(error_result(ICP_ERR_INTERNAL, ex.what()));
+  }
+}
+
+void Client::on_timeout(std::uint64_t id, const std::string& method, std::chrono::milliseconds timeout) {
+  Completion done;
+  {
+    std::lock_guard lock(mutex_);
+    const auto it = pending_.find(id);
+    if (it == pending_.end()) return;   // completed meanwhile
+    done = std::move(it->second.done);
+    pending_.erase(it);
+  }
+  done(error_result(ICP_ERR_TIMEOUT, "no reply to '" + method + "' from " + peer_ + " within " +
+                                         std::to_string(timeout.count()) + " ms"));
+}
+
+void Client::cancel(const std::shared_ptr<Timer>& timer) {
+  if (!timer) return;
+  asio::post(timer->get_executor(), [timer] { timer->cancel(); });
 }
 
 int Client::notify(std::string_view method, std::span<const std::uint8_t> request, std::string* error) {

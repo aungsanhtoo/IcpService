@@ -1,8 +1,9 @@
 // client.hpp - one connection to a server: handshake, calls, request/response matching.
 //
 // call() is blocking and thread-safe: several threads may call at once on one client.
-// Each request gets a new request id; the reply is matched by that id (report
-// Section 5, RPC core). A call that times out is forgotten; a late reply is dropped.
+// call_async() returns at once and completes later. Each request gets a new request id;
+// the reply is matched by that id (report Section 5, RPC core). A call that times out
+// is forgotten; a late reply is dropped.
 #pragma once
 
 #include "transport/endpoint.hpp"
@@ -10,8 +11,11 @@
 #include "transport/io_runtime.hpp"
 #include "transport/session.hpp"
 
+#include <asio/steady_timer.hpp>
+
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -43,6 +47,16 @@ class Client : public std::enable_shared_from_this<Client> {
                   std::chrono::milliseconds timeout,
                   const std::optional<protocol::Context>& context = std::nullopt);
 
+  // Completion of an asynchronous call. Runs exactly once: on an I/O thread (reply,
+  // timeout), on the thread that closes the client, or on the calling thread when the
+  // call cannot be sent. It must return quickly and must not wait for other calls.
+  using Completion = std::function<void(CallResult&&)>;
+
+  // Asynchronous call; 'done' receives the result. Never throws.
+  void call_async(std::string_view method, std::span<const std::uint8_t> request,
+                  std::chrono::milliseconds timeout, Completion done,
+                  const std::optional<protocol::Context>& context = std::nullopt);
+
   // One-way call: no reply. Returns ICP_OK once queued, or an error status.
   int notify(std::string_view method, std::span<const std::uint8_t> request, std::string* error = nullptr);
 
@@ -54,6 +68,19 @@ class Client : public std::enable_shared_from_this<Client> {
 
  private:
   using Promise = std::promise<CallResult>;
+  using Timer = asio::steady_timer;
+
+  struct Pending {
+    Completion done;
+    std::shared_ptr<Timer> timer;   // asynchronous calls with a timeout only
+  };
+
+  // Registers and sends request 'id'. Returns false after completing 'done' with the
+  // error that stopped it.
+  bool start(std::uint64_t id, std::string_view method, std::span<const std::uint8_t> request, Completion& done,
+             const std::optional<protocol::Context>& context, std::shared_ptr<Timer> timer = nullptr);
+  void on_timeout(std::uint64_t id, const std::string& method, std::chrono::milliseconds timeout);
+  static void cancel(const std::shared_ptr<Timer>& timer);
 
   Client(std::shared_ptr<IoRuntime> runtime, ClientOptions options, std::string peer);
 
@@ -68,7 +95,7 @@ class Client : public std::enable_shared_from_this<Client> {
   std::atomic<std::uint64_t> next_id_{1};
 
   mutable std::mutex mutex_;
-  std::unordered_map<std::uint64_t, std::shared_ptr<Promise>> pending_;
+  std::unordered_map<std::uint64_t, Pending> pending_;
   std::shared_ptr<Promise> handshake_;   // until the handshake reply arrives
   bool closed_ = false;
   std::string close_reason_;
