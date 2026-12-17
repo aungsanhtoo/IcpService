@@ -32,7 +32,9 @@ public class ServerClientTests
     {
         if (!OperatingSystem.IsWindows())
         {
-            var error = Assert.Throws<IcpException>(() => new IcpServer("pipe://IcpService.NetTests.Linux"));
+            // Named pipes are Windows only (until Phase 6): the endpoint parses, Start() refuses it.
+            using var linuxServer = new IcpServer("pipe://IcpService.NetTests.Linux");
+            var error = Assert.Throws<IcpException>(() => linuxServer.Start());
             Assert.Equal(IcpStatus.InvalidArgument, error.Status);
             return;
         }
