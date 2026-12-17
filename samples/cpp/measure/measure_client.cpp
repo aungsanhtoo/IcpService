@@ -1,13 +1,18 @@
 // measure_client - calls the device methods of measure_server.
 //
-//   measure_client [endpoint]          default tcp://127.0.0.1:5555
+//   measure_client [--bench N] [endpoint]          default tcp://127.0.0.1:5555
 //
-// Exit code 0 if every call behaved as expected.
+// Exit code 0 if every call behaved as expected. --bench N then times N typed Measure calls
+// through the generated proxy and prints "bench: Measure p50 <us> us p99 <us> us (N calls)".
 
-#include "device_api.hpp"
+#include "device.icp.hpp"   // generated from idl/device.toml
 
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -18,10 +23,36 @@ void expect(bool ok, const char* what) {
   if (!ok) ++failures;
 }
 
+// Times 'calls' typed calls after a warm-up and prints the median and the 99th percentile.
+void bench(device::DeviceProxy& proxy, int calls) {
+  using clock = std::chrono::steady_clock;
+  double gain = 2.0;
+  std::string unit;
+  for (int i = 0; i < 200; ++i) proxy.Measure(1, gain, unit);
+  std::vector<double> us(static_cast<std::size_t>(calls));
+  for (auto& t : us) {
+    const auto start = clock::now();
+    proxy.Measure(1, gain, unit);
+    t = std::chrono::duration<double, std::micro>(clock::now() - start).count();
+  }
+  std::sort(us.begin(), us.end());
+  std::printf("bench: Measure p50 %.1f us p99 %.1f us (%d calls)\n", us[us.size() / 2], us[us.size() * 99 / 100],
+              calls);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-  const std::string peer = argc > 1 ? argv[1] : "tcp://127.0.0.1:5555";
+  int bench_calls = 0;
+  std::string peer = "tcp://127.0.0.1:5555";
+  for (int i = 1; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (arg == "--bench" && i + 1 < argc) {
+      bench_calls = std::max(1, std::atoi(argv[++i]));
+    } else {
+      peer = arg;
+    }
+  }
   try {
     std::printf("calling %s\n", peer.c_str());
 
@@ -38,7 +69,7 @@ int main(int argc, char** argv) {
     expect(value == 2400 && unit == "mV" && gain == 8.0, "in/out and out parameters");
 
     // 3. A struct as result.
-    const MoveResult move = device::MoveTo.call(peer, 12.5, 100.0);
+    const device::MoveResult move = device::MoveTo.call(peer, 12.5, 100.0);
     std::printf("MoveTo(12.5, 100) = code %d, position %.1f\n", move.code, move.position);
     expect(move.code == 0 && move.position == 12.5, "struct result");
 
@@ -55,6 +86,13 @@ int main(int argc, char** argv) {
     // 5. A proxy keeps the peer and the timeout.
     const auto dev = icp::proxy(peer, 1000);
     expect(dev.call<int>("Add", 40, 2) == 42, "proxy");
+
+    // 6. The generated typed proxy: every method of the service, bound to the peer.
+    device::DeviceProxy proxy(peer);
+    gain = 4.0;
+    expect(proxy.Measure(1, gain, unit) == 400 && proxy.MoveTo(1.0, 1.0).code == 0, "generated typed proxy");
+
+    if (bench_calls > 0 && failures == 0) bench(proxy, bench_calls);
   } catch (const icp::error& ex) {
     std::fprintf(stderr, "measure_client: %s (status %d)\n", ex.what(), ex.status());
     return 1;

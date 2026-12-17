@@ -20,6 +20,7 @@ __pycache__/
 /python/build/
 /python/dist/
 /python/icpservice/icpservice.dll
+/python/icpservice/libicpservice.so
 
 # Office lock files
 ~$*

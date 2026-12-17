@@ -4,19 +4,90 @@ using System.Runtime.InteropServices;
 
 namespace IcpService;
 
-/// <summary>Raw imports from icpservice.dll (source-generated P/Invoke).</summary>
-internal static partial class Native
+/// <summary>
+/// Raw imports from icpservice.dll (source-generated P/Invoke): all 25 functions of
+/// icpservice.h. Only the binding uses these; applications use <see cref="Icp"/>,
+/// <see cref="IcpServer"/> and <see cref="IcpClient"/>.
+/// </summary>
+internal static unsafe partial class Native
 {
     internal const string Lib = "icpservice";
 
+    // Basics
+    [LibraryImport(Lib)] internal static partial nint icp_version();
+    [LibraryImport(Lib)] internal static partial nint icp_last_error();
     [LibraryImport(Lib)]
-    internal static partial nint icp_version();
+    internal static partial void icp_set_logger(delegate* unmanaged<int, byte*, nint, void> cb,
+                                                int minLevel, nint userData);
+    [LibraryImport(Lib)] internal static partial void icp_buffer_free(byte* buf);
 
+    // Server
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial int icp_server_create(string endpoint, string? authToken, out ServerHandle server);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial int icp_server_register(ServerHandle server, string method,
+        delegate* unmanaged<byte*, nuint, nint, nint, int> fn, nint userData);
+    [LibraryImport(Lib)] internal static partial int icp_server_start(ServerHandle server, int workerThreads);
+    [LibraryImport(Lib)] internal static partial nint icp_server_endpoint(ServerHandle server);
+    [LibraryImport(Lib)] internal static partial int icp_server_stop(ServerHandle server);
+    [LibraryImport(Lib)] internal static partial void icp_server_destroy(nint server);
+    [LibraryImport(Lib)] internal static partial int icp_reply_set(nint reply, byte* data, nuint len);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial int icp_reply_error(nint reply, string message);
+
+    // Client
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial int icp_client_connect(string endpoint, string? authToken, int timeoutMs,
+                                                   out ClientHandle client);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial int icp_client_call(ClientHandle client, string method, byte* req, nuint reqLen,
+                                                byte** resp, nuint* respLen, int timeoutMs);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial int icp_client_notify(ClientHandle client, string method, byte* req, nuint reqLen);
+    [LibraryImport(Lib)] internal static partial void icp_client_destroy(nint client);
+
+    // One-line calls
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial int icp_call(string peer, string method, byte* req, nuint reqLen, int timeoutMs,
+        delegate* unmanaged<int, byte*, nuint, nint, void> onResult, nint userData);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial int icp_serve(string method, delegate* unmanaged<byte*, nuint, nint, nint, int> fn,
+                                          nint userData);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial int icp_listen(string endpoint, int workerThreads);
+    [LibraryImport(Lib)] internal static partial nint icp_listen_endpoint();
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial int icp_configure(string configPath);
+    [LibraryImport(Lib)] internal static partial void icp_shutdown();
+
+    // Typed methods
+    [LibraryImport(Lib)] internal static partial int icp_method_signature(MethodDescNative* desc, ulong* hash);
     [LibraryImport(Lib)]
-    internal static partial nint icp_last_error();
+    internal static partial int icp_server_register_typed(ServerHandle server, MethodDescNative* desc,
+        delegate* unmanaged<byte*, nuint, nint, nint, int> fn, nint userData);
+    [LibraryImport(Lib)]
+    internal static partial int icp_serve_typed(MethodDescNative* desc,
+        delegate* unmanaged<byte*, nuint, nint, nint, int> fn, nint userData);
+
+    // Layouts of icp_param_desc and icp_method_desc (enums are 32-bit ints in C).
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct ParamDescNative
+    {
+        public byte* Name; public int Type; public byte* TypeName; public int ElemType;
+        public int Dir; public int Pass; public int Optional;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct MethodDescNative
+    {
+        public uint StructSize; public byte* Method; public uint Version;
+        public ParamDescNative* Params; public nuint ParamCount; public ParamDescNative Result;
+    }
+
+    internal static string LastError() => Marshal.PtrToStringUTF8(icp_last_error()) ?? "";
 
     // Lets tests and tools point at a specific build with ICPSERVICE_DLL; otherwise the
-    // normal search applies (the NuGet package ships the DLL under runtimes/win-x64/native).
+    // normal search applies (the NuGet package ships the DLL under runtimes/<rid>/native).
 #pragma warning disable CA2255 // module initializer in a library: needed before the first P/Invoke
     [ModuleInitializer]
 #pragma warning restore CA2255

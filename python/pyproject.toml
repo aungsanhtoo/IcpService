@@ -7,9 +7,10 @@ name = "icpservice"
 version = "0.1.0"
 description = "Python binding (ctypes) for icpservice.dll: call C#, C++ and Python functions across processes"
 requires-python = ">=3.11"
+dependencies = ["msgpack>=1.0,<2"]
 
 [tool.setuptools]
 packages = ["icpservice"]
 
 [tool.setuptools.package-data]
-icpservice = ["icpservice.dll"]
+icpservice = ["icpservice.dll", "libicpservice.so"]

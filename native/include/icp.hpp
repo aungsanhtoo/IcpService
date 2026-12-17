@@ -18,6 +18,7 @@
 //
 //   icp::serve(Measure, [](int channel, double& gain, std::string& unit) { ...; return 0; });
 //   int code = Measure.call(peer, 1, gain, unit);   // gain and unit written after return
+//   auto measure = Measure.bind(peer);              // or a callable bound to the peer
 //
 // Level 2 objects (icp::Client, icp::Server) give control over connections, tokens
 // and threads; they release their handles in the destructor.
@@ -470,6 +471,8 @@ class Client {
 
 template <typename Sig>
 class Method;
+template <typename Sig>
+class BoundMethod;
 
 // A typed method: name, version and parameter list with directions. The descriptor and
 // its signature hash are built from the C++ types; caller and server share the object
@@ -484,6 +487,8 @@ class Method<R(P...)> {
   static constexpr std::size_t kReturned = ((detail::param<P>::dir != ICP_DIR_IN ? 1 : 0) + ... + 0);
 
  public:
+  using function_type = R(P...);   // e.g. int(int, InOut<double>, Out<std::string>)
+
   // param_names: one per parameter, or empty for "p1", "p2", ... (names are documentation:
   // they are not part of the signature hash).
   explicit Method(std::string name, std::uint32_t version = 1, std::vector<std::string> param_names = {},
@@ -532,6 +537,12 @@ class Method<R(P...)> {
     const bytes request = make_request(args...);
     return read_reply(client.call_raw(d_->name, request), args...);
   }
+
+  // A callable bound to a peer (through the connection pool, with this method's timeout)
+  // or to a client (which must outlive it): auto measure = Measure.bind(peer);
+  // int value = measure(1, gain, unit). The building block of typed proxy classes.
+  BoundMethod<R(P...)> bind(std::string peer) const;
+  BoundMethod<R(P...)> bind(const Client& client) const;
 
   // Server side: decodes the request, runs the handler, encodes { r, o }.
   template <typename F>
@@ -670,6 +681,55 @@ class Method<R(P...)> {
   std::shared_ptr<Data> d_;
   int timeout_ms_;
 };
+
+// ---- bound methods and typed proxies -------------------------------------------------------
+//
+// C++ has no runtime reflection, so a proxy for a service is a struct of bound methods:
+//
+//   struct DeviceProxy {
+//     explicit DeviceProxy(const std::string& peer)
+//         : Measure(device::Measure.bind(peer)), MoveTo(device::MoveTo.bind(peer)) {}
+//     icp::Bound<decltype(device::Measure)> Measure;
+//     icp::Bound<decltype(device::MoveTo)> MoveTo;
+//   };
+//   DeviceProxy dev(peer);
+//   int value = dev.Measure(1, gain, unit);
+//
+// The code generator (Phase 2, task 6) writes such structs from a definition file.
+
+template <typename R, typename... P>
+class BoundMethod<R(P...)> {
+ public:
+  BoundMethod(Method<R(P...)> method, std::string peer) : method_(std::move(method)), peer_(std::move(peer)) {}
+  BoundMethod(Method<R(P...)> method, const Client& client) : method_(std::move(method)), client_(&client) {}
+
+  // The same as method().call(peer or client, args...).
+  R operator()(typename detail::param<P>::caller_arg... args) const {
+    return client_ ? method_.call(*client_, args...) : method_.call(peer_, args...);
+  }
+
+  const Method<R(P...)>& method() const { return method_; }
+  const std::string& peer() const { return peer_; }   // "" when bound to a client
+
+ private:
+  Method<R(P...)> method_;
+  std::string peer_;
+  const Client* client_ = nullptr;
+};
+
+template <typename R, typename... P>
+BoundMethod<R(P...)> Method<R(P...)>::bind(std::string peer) const {
+  return BoundMethod<R(P...)>(*this, std::move(peer));
+}
+
+template <typename R, typename... P>
+BoundMethod<R(P...)> Method<R(P...)>::bind(const Client& client) const {
+  return BoundMethod<R(P...)>(*this, client);
+}
+
+// The bound type of a method object: icp::Bound<decltype(device::Measure)>.
+template <typename M>
+using Bound = BoundMethod<typename std::remove_cvref_t<M>::function_type>;
 
 namespace detail {
 

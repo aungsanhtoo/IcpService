@@ -1,0 +1,107 @@
+using System.Runtime.InteropServices;
+
+namespace IcpService;
+
+/// <summary>
+/// A server on one endpoint (level 2, <c>icp_server_*</c>): register methods, then start.
+/// <code>
+/// using var server = new IcpServer("tcp://127.0.0.1:0");
+/// server.Register("Add", (int a, int b) => a + b);
+/// server.Start();
+/// Console.WriteLine(server.Endpoint);   // tcp://127.0.0.1:50123
+/// </code>
+/// Keep a reference while it serves: Dispose, or the garbage collector, stops it.
+/// </summary>
+public sealed class IcpServer : IDisposable
+{
+    private readonly ServerHandle _handle;
+
+    /// <summary>Creates a server for <c>tcp://host:port</c> (port 0 picks a free port) or
+    /// <c>pipe://Name</c> (Windows: this PC and the same user only).</summary>
+    /// <param name="endpoint">Where to listen.</param>
+    /// <param name="authToken">Secret every client must present; null for none.</param>
+    public IcpServer(string endpoint, string? authToken = null)
+    {
+        ArgumentNullException.ThrowIfNull(endpoint);
+        int status = Native.icp_server_create(endpoint, authToken, out _handle);
+        if (status != 0)
+        {
+            var error = IcpException.From(status);
+            _handle.Dispose();
+            throw error;
+        }
+    }
+
+    /// <summary>Registers a plain function before <see cref="Start"/>: the request is a
+    /// MessagePack array of the arguments, the reply the result (as <c>icp::Server::on</c>).
+    /// A name can be registered once.</summary>
+    /// <example><c>server.Register("Add", (int a, int b) => a + b);</c></example>
+    public void Register(string method, Delegate function)
+    {
+        ArgumentNullException.ThrowIfNull(method);
+        ArgumentNullException.ThrowIfNull(function);
+        RegisterRaw(method, Invoker.Dynamic(method, function));
+    }
+
+    /// <summary>Registers a typed method; the handler has the method's delegate type.</summary>
+    public void Register<TDelegate>(IcpMethod<TDelegate> method, TDelegate handler) where TDelegate : Delegate
+    {
+        ArgumentNullException.ThrowIfNull(method);
+        RegisterRaw(method, method.Handler(handler));
+    }
+
+    /// <summary>Registers every method of a service interface, implemented by
+    /// <paramref name="implementation"/>; each becomes a typed method (name and version from
+    /// <see cref="IcpMethodAttribute"/>, else the method name and 1).
+    /// <c>server.Register&lt;IDevice&gt;(new Device());</c></summary>
+    public void Register<TService>(TService implementation) where TService : class =>
+        ServiceContract.For(typeof(TService)).Register(implementation, RegisterRaw);
+
+    /// <summary>Registers a byte-level handler before <see cref="Start"/>. A name can be registered once.</summary>
+    public unsafe void RegisterRaw(string method, IcpHandler handler)
+    {
+        ArgumentNullException.ThrowIfNull(method);
+        ArgumentNullException.ThrowIfNull(handler);
+        nint user = _handle.Pin(handler);
+        int status = Native.icp_server_register(_handle, method, Dispatch.Entry, user);
+        if (status != 0) Fail(status, user);
+    }
+
+    /// <summary>Registers a typed method: the DLL checks the signature hash and the argument
+    /// count before the handler runs. Requests are <c>{ "sig": hash, "a": [...] }</c>; the
+    /// handler replies <c>{ "r": result, "o": [...] }</c>.</summary>
+    public unsafe void RegisterRaw(IcpMethod method, IcpHandler handler)
+    {
+        ArgumentNullException.ThrowIfNull(method);
+        ArgumentNullException.ThrowIfNull(handler);
+        nint user = _handle.Pin(handler);
+        int status;
+        using (var native = new NativeMethod(method))
+            status = Native.icp_server_register_typed(_handle, native.Pointer, Dispatch.Entry, user);
+        if (status != 0) Fail(status, user);
+    }
+
+    /// <summary>Starts listening, with <paramref name="workerThreads"/> handler threads
+    /// (0: the default, 2). A failed start, for example a port in use, may be retried.</summary>
+    public void Start(int workerThreads = 0) =>
+        IcpException.Check(Native.icp_server_start(_handle, workerThreads));
+
+    /// <summary>Actual endpoint after <see cref="Start"/>, with the chosen port; null before.</summary>
+    public string? Endpoint => Marshal.PtrToStringUTF8(Native.icp_server_endpoint(_handle));
+
+    /// <summary>Stops accepting, closes connections, drops queued requests and waits for
+    /// running handlers. A stopped server cannot be started again. Fails with
+    /// <see cref="IcpStatus.State"/> inside one of its own handlers.</summary>
+    public void Stop() => IcpException.Check(Native.icp_server_stop(_handle));
+
+    /// <summary>Stops the server if needed and releases it. Allowed inside one of its own
+    /// handlers: the release then completes after that handler returns.</summary>
+    public void Dispose() => _handle.Dispose();
+
+    private void Fail(int status, nint user)
+    {
+        var error = IcpException.From(status);   // read the text before anything else runs
+        _handle.Unpin(user);
+        throw error;
+    }
+}

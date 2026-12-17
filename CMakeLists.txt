@@ -43,6 +43,10 @@ function(icp_warnings target)
   endif()
 endfunction()
 
+# Python 3.11+ runs the code generator (tools/icpgen.py) and the Python tests.
+find_package(Python3 3.11 COMPONENTS Interpreter)
+include(cmake/IcpGenerate.cmake)
+
 find_package(asio CONFIG REQUIRED)
 find_package(msgpack-cxx CONFIG REQUIRED)
 find_package(Threads REQUIRED)
@@ -98,7 +102,11 @@ endif()
 
 # ---- samples ---------------------------------------------------------------
 if(ICP_BUILD_SAMPLES)
-  add_subdirectory(samples/cpp/measure)
+  if(Python3_FOUND)
+    add_subdirectory(samples/cpp/measure)
+  else()
+    message(WARNING "Python 3.11+ not found: the samples (generated from idl/) are skipped")
+  endif()
 endif()
 
 # ---- benchmark -------------------------------------------------------------
@@ -115,26 +123,22 @@ if(ICP_BUILD_TESTS)
   add_subdirectory(tests/native)
 
   # Python binding test (ctypes): loads the freshly built DLL.
-  find_package(Python3 3.11 COMPONENTS Interpreter)
   if(Python3_FOUND)
-    add_test(NAME python.version
+    # Code generator: definition parsing, errors, and the generated Python code.
+    add_test(NAME tools.icpgen
+      COMMAND ${Python3_EXECUTABLE} -I -m unittest discover -s tests/tools -t tests/tools -v
+      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(tools.icpgen PROPERTIES ENVIRONMENT "ICPSERVICE_DLL=$<TARGET_FILE:icpservice>")
+    add_test(NAME python.binding
       COMMAND ${Python3_EXECUTABLE} -I -m unittest discover -s tests -t . -v
       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/python)
-    set_tests_properties(python.version PROPERTIES ENVIRONMENT
+    set_tests_properties(python.binding PROPERTIES ENVIRONMENT
       "ICPSERVICE_DLL=$<TARGET_FILE:icpservice>;ICP_EXPECTED_VERSION=${PROJECT_VERSION}")
-    # C++ sample run end to end: server and client in two processes.
-    if(ICP_BUILD_SAMPLES)
-      add_test(NAME sample.cpp.measure
-        COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/samples/cpp/measure/run_demo.py
-                $<TARGET_FILE:measure_server> $<TARGET_FILE:measure_client>)
-      set_tests_properties(sample.cpp.measure PROPERTIES TIMEOUT 120)
-      if(WIN32)
-        add_test(NAME sample.cpp.measure.pipe
-          COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/samples/cpp/measure/run_demo.py
-                  $<TARGET_FILE:measure_server> $<TARGET_FILE:measure_client> pipe://IcpService.Sample.Measure)
-        set_tests_properties(sample.cpp.measure.pipe PROPERTIES TIMEOUT 120)
-      endif()
-    endif()
+    # The committed Python sample code must match its definition file.
+    add_test(NAME tools.icpgen.samples
+      COMMAND ${Python3_EXECUTABLE} -I tools/icpgen.py idl/device.toml
+              --python samples/python/measure/device_icp.py --check
+      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   else()
     message(WARNING "Python 3.11+ not found: Python tests are skipped")
   endif()
@@ -142,12 +146,60 @@ if(ICP_BUILD_TESTS)
   # .NET binding test (P/Invoke): xUnit project, loads the freshly built DLL.
   find_program(DOTNET_EXECUTABLE dotnet)
   if(DOTNET_EXECUTABLE)
-    add_test(NAME dotnet.version
+    add_test(NAME dotnet.binding
       COMMAND ${DOTNET_EXECUTABLE} test ${CMAKE_CURRENT_SOURCE_DIR}/dotnet/IcpService.Net.Tests
               -c $<CONFIG> --nologo)
-    set_tests_properties(dotnet.version PROPERTIES ENVIRONMENT
+    set_tests_properties(dotnet.binding PROPERTIES ENVIRONMENT
       "ICPSERVICE_DLL=$<TARGET_FILE:icpservice>;ICP_EXPECTED_VERSION=${PROJECT_VERSION}")
   else()
     message(WARNING "dotnet not found: .NET tests are skipped")
+  endif()
+
+  # Language matrix (Phase 2 exit criterion): every sample server called by every sample
+  # client, each pair in two processes: interop.<server>.<client>, and over named pipes
+  # on Windows as interop.<server>.<client>.pipe.
+  if(Python3_FOUND AND ICP_BUILD_SAMPLES)
+    set(icp_sample_cpp_server $<TARGET_FILE:measure_server>)
+    set(icp_sample_cpp_client $<TARGET_FILE:measure_client>)
+    set(icp_sample_languages cpp)
+    if(DOTNET_EXECUTABLE)
+      # The C# sample is built by a fixture test, as the .NET tests are.
+      set(dotnet_sample ${CMAKE_CURRENT_SOURCE_DIR}/samples/dotnet/measure)
+      add_test(NAME dotnet.sample.build
+        COMMAND ${DOTNET_EXECUTABLE} build ${dotnet_sample} -c $<CONFIG> --nologo -v q)
+      set_tests_properties(dotnet.sample.build PROPERTIES FIXTURES_SETUP dotnet_sample)
+      set(icp_sample_dotnet_server ${DOTNET_EXECUTABLE} ${dotnet_sample}/bin/$<CONFIG>/net10.0/MeasureSample.dll server)
+      set(icp_sample_dotnet_client ${DOTNET_EXECUTABLE} ${dotnet_sample}/bin/$<CONFIG>/net10.0/MeasureSample.dll client)
+      list(APPEND icp_sample_languages dotnet)
+    endif()
+    set(py_sample ${CMAKE_CURRENT_SOURCE_DIR}/samples/python/measure/measure.py)
+    set(icp_sample_python_server ${Python3_EXECUTABLE} ${py_sample} server)
+    set(icp_sample_python_client ${Python3_EXECUTABLE} ${py_sample} client)
+    list(APPEND icp_sample_languages python)
+
+    set(transports tcp)
+    if(WIN32)
+      list(APPEND transports pipe)
+    endif()
+    foreach(server IN LISTS icp_sample_languages)
+      foreach(client IN LISTS icp_sample_languages)
+        foreach(transport IN LISTS transports)
+          set(name interop.${server}.${client})
+          set(endpoint tcp://127.0.0.1:0)
+          if(transport STREQUAL "pipe")
+            set(name ${name}.pipe)
+            set(endpoint pipe://IcpService.Interop.${server}.${client})
+          endif()
+          add_test(NAME ${name}
+            COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/samples/run_pair.py --endpoint ${endpoint}
+                    --server ${icp_sample_${server}_server} --client ${icp_sample_${client}_client} --bench 50)
+          set_tests_properties(${name} PROPERTIES TIMEOUT 180 ENVIRONMENT
+            "ICPSERVICE_DLL=$<TARGET_FILE:icpservice>;PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/python")
+          if(server STREQUAL "dotnet" OR client STREQUAL "dotnet")
+            set_tests_properties(${name} PROPERTIES FIXTURES_REQUIRED dotnet_sample)
+          endif()
+        endforeach()
+      endforeach()
+    endforeach()
   endif()
 endif()
