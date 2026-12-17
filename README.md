@@ -3,7 +3,7 @@
 One native DLL (`icpservice.dll`) that lets C#, C++ and Python programs call each other's
 functions across processes, on one PC or a local network, built on Asio.
 
-Status: **Phase 2 (bindings) complete, M2 met locally** ([report](Doc/Phase2_M2_Report.md)). The DLL serves and calls methods over TCP and
+Status: **Phase 2 (bindings) complete, M2 met** ([report](Doc/Phase2_M2_Report.md)); Phase 3 (robustness) next. The DLL serves and calls methods over TCP and
 Windows named pipes, with a C interface (`icpservice.h`) and a header-only C++ wrapper
 (`icp.hpp`). The C# binding is usable: plain calls (`Icp.Call<int>(peer, "Add", 2, 3)`) and
 typed methods with `ref` and `out` parameters, tested against the C++ sample server. The

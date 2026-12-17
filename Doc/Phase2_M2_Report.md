@@ -9,12 +9,14 @@ From the development plan (slide 18): *9 server × client combinations pass in C
 
 | Criterion | Status | Evidence |
 |---|---|---|
-| 9 server × client combinations pass | **Met locally**; CI run on `phase2/bindings` still to be checked | ctest `interop.<server>.<client>`: 9 pairs over TCP on Windows and Linux, plus 9 over named pipes on Windows. All 18 pass locally in Release and Debug |
+| 9 server × client combinations pass | **Met** (CI on `main` at 281b587: windows-x64, linux-release and linux-asan pass) | ctest `interop.<server>.<client>`: 9 pairs over TCP on Windows and Linux, plus 9 over named pipes on Windows. All pass in CI and locally in Release and Debug |
 | Typed proxies work in C#, C++ and Python | **Met** | `Icp.Proxy<IDevice>(peer)`, `icp.proxy(Device, peer)` and the generated `device::DeviceProxy` are used by the sample clients in every pair, and covered by unit tests in each language |
 
-The CI workflow runs the same ctest presets on `windows-latest` and `ubuntu-24.04` for every
-push to `phase*/**`. The GitHub CLI is not installed on the development PC, so the CI result
-has to be checked on GitHub before the merge.
+The CI workflow runs the same ctest presets on `windows-latest` and `ubuntu-24.04`. The first
+CI runs of the branch failed in `linux-release` only: two binding tests (since task 1) expected
+`pipe://` to be refused when a server is created on Linux, but the library refuses it in
+`start()`. Fixed on `main` in 281b587 and checked first on Linux (WSL, Ubuntu 24.04: 144 of 144
+tests, including the .NET tests and all 9 pairs); CI is green since then.
 
 ## Result matrix
 
@@ -57,7 +59,8 @@ as they are.
 | Code generator | 13 + up-to-date check | `tools.icpgen`, `tools.icpgen.samples` |
 | Language matrix | 18 pairs | `interop.*` (+ `dotnet.sample.build` fixture) |
 
-ctest: 165 entries, all passing in Release and Debug on Windows. On Linux the named-pipe
+ctest: 165 entries on Windows and 144 on Linux, all passing in Release and Debug on Windows
+and in Release on Linux. On Linux the named-pipe
 pairs do not exist (pipes are Windows only until Phase 6). The sanitizer preset runs the native
 tests and `interop.cpp.cpp`, because Python and .NET cannot load an ASan-instrumented library.
 
@@ -97,10 +100,15 @@ criterion. Throughput was not measured in Phase 2.
 
 | Open point | Planned for |
 |---|---|
-| Check the CI run of `phase2/bindings` on GitHub (Windows and Linux) before merging | Before the merge |
-| Measure the binding overhead again on a quiet machine | Before the merge or early Phase 3 |
+| Measure the binding overhead again on a quiet machine | Early Phase 3 |
 | Formal review and sign-off of `icpservice.h` (M1 criterion, still open) | Before the bindings are frozen (M3) |
 | Async calls in C# (`Task`) and Python (`asyncio`); handlers returning `Task` are refused today | Phase 3 |
 | NuGet and PyPI packages; a NuGet build task for the generator | Phase 4 |
 | `pipe://` on Linux (Unix domain sockets) | Phase 6 |
-| Housekeeping: delete merged `phase0/*` branches; update `Doc/` to v2.3 | Any time |
+
+## After the merge (17 December 2026)
+
+- `main` at 281b587: CI green on Windows and Linux (see above).
+- Merged branches `phase0/*`, `phase1/native-mvp` and `phase2/bindings` deleted.
+- Analysis report and development plan updated to v2.3: build-or-adopt result, definition-file
+  format as implemented, milestone status and next steps.
