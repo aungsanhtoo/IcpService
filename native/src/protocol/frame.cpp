@@ -248,10 +248,13 @@ Error decode(std::span<const std::uint8_t> bytes, Frame& out, std::uint32_t max_
 std::vector<std::uint8_t> encode_hello(const Hello& hello) {
   msgpack::sbuffer buf;
   msgpack::packer<msgpack::sbuffer> pk(buf);
-  pk.pack_map(3);
+  pk.pack_map(hello.heartbeat_ms ? 4 : 3);
   pk.pack(std::string_view("v")); pk.pack(hello.version);
   pk.pack(std::string_view("token")); pk.pack(hello.token);
   pk.pack(std::string_view("name")); pk.pack(hello.name);
+  if (hello.heartbeat_ms) {
+    pk.pack(std::string_view("hb")); pk.pack(hello.heartbeat_ms);
+  }
   return {buf.data(), buf.data() + buf.size()};
 }
 
@@ -266,6 +269,7 @@ Error decode_hello(std::span<const std::uint8_t> payload, Hello& out) noexcept {
     h.version = v->as<std::uint32_t>();
     if (const auto* t = find(obj, "token")) h.token = t->as<std::string>();
     if (const auto* n = find(obj, "name")) h.name = n->as<std::string>();
+    if (const auto* hb = find(obj, "hb")) h.heartbeat_ms = hb->as<std::uint32_t>();
     out = std::move(h);
     return Error::None;
   } catch (...) {

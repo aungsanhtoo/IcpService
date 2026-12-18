@@ -150,7 +150,11 @@ ICP_API int icp_reply_defer(icp_reply* reply, icp_reply** deferred);
 
 typedef struct icp_client icp_client;   /* opaque */
 
-/* Connect to a server endpoint (see icp_server_create) within timeout_ms.
+/* Connect to a server endpoint (see icp_server_create) within timeout_ms. If the
+   connection closes later (server restart, network, missing heartbeats), the next call
+   on the client connects again: icp_client_call within its timeout_ms, icp_client_notify
+   within this timeout_ms. Calls that were waiting when it closed return
+   ICP_ERR_DISCONNECTED and are not sent again.
    Timeouts (timeout_ms here, in icp_client_call and in icp_call): a negative value waits
    without limit; 0 does not wait, so the call fails with ICP_ERR_TIMEOUT unless it can
    complete at once. */
@@ -190,6 +194,19 @@ ICP_API int icp_client_notify(icp_client* client, const char* method,
 /* Close the connection; calls still waiting return ICP_ERR_DISCONNECTED. NULL is
    allowed. */
 ICP_API void icp_client_destroy(icp_client* client);
+
+/* Heartbeats (Phase 3). Every connection opened after this call (icp_client_connect,
+   and the connections of icp_call) checks that its server is alive: when it has received
+   nothing, or sent nothing, for interval_ms, it sends a heartbeat, which the server
+   answers. When it has received nothing at all for timeout_ms, it closes the connection,
+   and calls still waiting on it return ICP_ERR_DISCONNECTED at once, without waiting for
+   their own timeout. The server closes a connection after the same silence from its
+   client. The next call on a closed connection opens a new one; a call is never sent
+   again by itself, since the request may already have run.
+   Defaults: interval_ms 1000, timeout_ms 3000. 0 for both turns heartbeats off;
+   otherwise 0 < interval_ms < timeout_ms, or ICP_ERR_INVALID_ARG. Connections that are
+   already open keep their settings. */
+ICP_API int icp_set_heartbeat(int interval_ms, int timeout_ms);
 
 /* ======================================================================== */
 /* One-line calls (level 3, report Section 21.5)                             */

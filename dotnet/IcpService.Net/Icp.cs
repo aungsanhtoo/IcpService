@@ -245,6 +245,17 @@ public static unsafe class Icp
     /// fail afterwards. Not needed at process exit.</summary>
     public static void Shutdown() => Native.icp_shutdown();
 
+    /// <summary>Heartbeats of connections opened after this call, one-line calls and
+    /// <see cref="IcpClient"/> alike. An idle connection sends a heartbeat every
+    /// <paramref name="intervalMs"/>; a connection that has received nothing for
+    /// <paramref name="timeoutMs"/> is closed, and calls waiting on it fail at once with
+    /// <see cref="IcpStatus.Disconnected"/>. The next call opens a new connection; a call is
+    /// never sent again by itself. Defaults: 1000 and 3000 ms. <c>SetHeartbeat(0, 0)</c>
+    /// turns heartbeats off.</summary>
+    /// <exception cref="IcpException">Unless both are 0 or 0 &lt; intervalMs &lt; timeoutMs.</exception>
+    public static void SetHeartbeat(int intervalMs, int timeoutMs) =>
+        IcpException.Check(Native.icp_set_heartbeat(intervalMs, timeoutMs));
+
     // ---- Logging -------------------------------------------------------------------
 
     private static volatile Action<IcpLogLevel, string>? s_logger;

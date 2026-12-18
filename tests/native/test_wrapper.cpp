@@ -347,6 +347,56 @@ TEST(Wrapper, ClientTimeout) {
   EXPECT_EQ(client.call<int>("Sleep", 1), 1);
 }
 
+// ---- heartbeats and reconnect (Phase 3, task 3) ---------------------------------------------
+
+TEST(Wrapper, HeartbeatSettings) {
+  try {
+    icp::set_heartbeat(3000, 1000);
+    FAIL() << "interval above timeout accepted";
+  } catch (const icp::error& ex) {
+    EXPECT_EQ(ex.status(), ICP_ERR_INVALID_ARG);
+  }
+  icp::set_heartbeat(0, 0);
+  icp::set_heartbeat(1000, 3000);
+}
+
+TEST(Wrapper, ClientConnectsAgainAfterTheServerRestarted) {
+  icp::set_heartbeat(50, 200);
+  auto server = std::make_unique<icp::Server>("tcp://127.0.0.1:0");
+  server->on("Add", [](int a, int b) { return a + b; });
+  server->start();
+  const std::string endpoint = server->endpoint();
+  icp::Client client(endpoint);
+  EXPECT_EQ(client.call<int>("Add", 1, 2), 3);
+
+  server.reset();   // the connection closes
+  client.set_timeout(500);
+  try {
+    client.call<int>("Add", 1, 2);
+    FAIL() << "call without a server";
+  } catch (const icp::error& ex) {
+    // The call connects again and nothing listens: refused at once on Linux, retried for
+    // about 2 s on Windows, so the call may time out first.
+    EXPECT_TRUE(ex.status() == ICP_ERR_DISCONNECTED || ex.status() == ICP_ERR_TIMEOUT) << ex.what();
+  }
+  client.set_timeout(2000);
+
+  // A new server on the same endpoint: the same client connects again.
+  for (int attempt = 0; attempt < 50 && !server; ++attempt) {
+    try {
+      server = std::make_unique<icp::Server>(endpoint);
+      server->on("Add", [](int a, int b) { return a + b; });
+      server->start();
+    } catch (const icp::error&) {
+      server.reset();   // port not free yet
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+  }
+  ASSERT_TRUE(server) << "could not listen on " << endpoint << " again";
+  EXPECT_EQ(client.call<int>("Add", 20, 22), 42);
+  icp::set_heartbeat(1000, 3000);
+}
+
 // ---- asynchronous calls (Phase 3) ------------------------------------------------------------
 
 TEST(Wrapper, AsyncDynamicCalls) {

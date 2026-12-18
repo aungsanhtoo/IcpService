@@ -733,6 +733,16 @@ def configure(config_path: str) -> None:
     _check(lib().icp_configure(utf8(config_path)))
 
 
+def set_heartbeat(interval: float, timeout: float) -> None:
+    """Heartbeats of connections opened after this call, one-line calls and Client alike,
+    in seconds. An idle connection sends a heartbeat every `interval`; a connection that
+    has received nothing for `timeout` is closed, and calls waiting on it fail at once with
+    Status.DISCONNECTED. The next call opens a new connection; a call is never sent again
+    by itself. Defaults: 1 and 3 s. set_heartbeat(0, 0) turns heartbeats off; otherwise
+    0 < interval < timeout, or IcpError (INVALID_ARG)."""
+    _check(lib().icp_set_heartbeat(round(interval * 1000), round(timeout * 1000)))
+
+
 def shutdown() -> None:
     """Stop the default server and close pooled connections; one-line calls fail
     afterwards. Runs by itself at interpreter exit."""

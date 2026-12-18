@@ -52,6 +52,23 @@ CallResult from_error_frame(const Frame& frame) {
 
 namespace {
 
+std::mutex g_heartbeat_mutex;
+Heartbeat g_heartbeat;
+
+}  // namespace
+
+void set_default_heartbeat(Heartbeat heartbeat) {
+  std::lock_guard lock(g_heartbeat_mutex);
+  g_heartbeat = heartbeat;
+}
+
+Heartbeat default_heartbeat() {
+  std::lock_guard lock(g_heartbeat_mutex);
+  return g_heartbeat;
+}
+
+namespace {
+
 // Opens a TCP connection within the deadline. Throws TransportError.
 std::shared_ptr<Session> connect_tcp(const Endpoint& endpoint, const std::string& target,
                                      std::optional<Clock::time_point> deadline, IoRuntime& runtime,
@@ -108,6 +125,7 @@ std::shared_ptr<Client> Client::connect(const Endpoint& endpoint, ClientOptions 
 
   auto client = std::shared_ptr<Client>(new Client(runtime, std::move(options), target));
   client->session_ = std::move(session);
+  client->heartbeat_ = client->options_.heartbeat.value_or(default_heartbeat());
   // 2. Start the session and perform the handshake.
   client->handshake_ = std::make_shared<Promise>();
   auto handshake_future = client->handshake_->get_future();
@@ -123,7 +141,10 @@ std::shared_ptr<Client> Client::connect(const Endpoint& endpoint, ClientOptions 
 
   Frame hello;
   hello.type = FrameType::Handshake;
-  hello.payload = protocol::encode_hello({protocol::kVersion, client->options_.auth_token, client->options_.name});
+  protocol::Hello hello_payload{protocol::kVersion, client->options_.auth_token, client->options_.name};
+  if (client->heartbeat_.enabled())
+    hello_payload.heartbeat_ms = static_cast<std::uint32_t>(client->heartbeat_.timeout.count());
+  hello.payload = protocol::encode_hello(hello_payload);
   client->session_->send(hello);
 
   if (!wait_until(handshake_future, deadline)) {
@@ -135,7 +156,55 @@ std::shared_ptr<Client> Client::connect(const Endpoint& endpoint, ClientOptions 
     client->close();
     throw TransportError(result.status, "handshake with " + target + " failed: " + result.error);
   }
+  client->start_heartbeat();
   return client;
+}
+
+void Client::start_heartbeat() {
+  if (!heartbeat_.enabled()) return;
+  {
+    std::lock_guard lock(mutex_);
+    if (closed_) return;
+    heartbeat_timer_ = std::make_shared<Timer>(session_->executor());
+  }
+  asio::post(heartbeat_timer_->get_executor(), [weak = weak_from_this()] {
+    if (auto self = weak.lock()) self->schedule_heartbeat();
+  });
+}
+
+void Client::schedule_heartbeat() {
+  // Check often enough to find a silent peer soon after 'timeout', and to send a
+  // heartbeat soon after 'interval'.
+  const auto period = std::max(std::chrono::milliseconds(1), std::min(heartbeat_.interval, heartbeat_.timeout / 4));
+  auto timer = heartbeat_timer_;
+  timer->expires_after(period);
+  timer->async_wait([weak = weak_from_this(), timer](std::error_code ec) {
+    if (ec) return;   // cancelled: the client closed
+    if (auto self = weak.lock()) self->on_heartbeat_tick();
+  });
+}
+
+void Client::on_heartbeat_tick() {
+  if (!session_->is_open()) return;
+  const auto now = Timer::clock_type::now();
+  const auto silence = now - session_->last_receive();
+  if (silence >= heartbeat_.timeout) {
+    // The peer, or the network to it, is gone: fail the waiting calls now instead of
+    // letting each wait for its own timeout.
+    session_->close("no reply or heartbeat from " + peer_ + " within " +
+                    std::to_string(heartbeat_.timeout.count()) + " ms");
+    return;
+  }
+  // Send when either direction has been quiet: received silence asks the server for a
+  // sign of life, sent silence keeps the server from closing this connection.
+  const bool quiet = silence >= heartbeat_.interval || now - session_->last_send() >= heartbeat_.interval;
+  if (quiet && now - last_ping_ >= heartbeat_.interval) {
+    Frame ping;
+    ping.type = FrameType::Heartbeat;
+    session_->send(ping);
+    last_ping_ = now;
+  }
+  schedule_heartbeat();
 }
 
 Client::Client(std::shared_ptr<IoRuntime> runtime, ClientOptions options, std::string peer)
@@ -192,7 +261,15 @@ void Client::on_frame(Frame&& frame) {
   }
 }
 
-void Client::on_close(const std::string& reason) { fail_all("connection closed: " + reason); }
+void Client::on_close(const std::string& reason) {
+  fail_all("connection closed: " + reason);
+  std::shared_ptr<Timer> timer;
+  {
+    std::lock_guard lock(mutex_);
+    timer = heartbeat_timer_;
+  }
+  cancel(timer);
+}
 
 void Client::fail_all(const std::string& reason) {
   std::unordered_map<std::uint64_t, Pending> pending;

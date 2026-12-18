@@ -16,6 +16,39 @@ public class ServerClientTests
     }
 
     [Fact]
+    public void SetHeartbeatChecksItsArguments()
+    {
+        var error = Assert.Throws<IcpException>(() => Icp.SetHeartbeat(3000, 1000));
+        Assert.Equal(IcpStatus.InvalidArgument, error.Status);
+        Assert.Throws<IcpException>(() => Icp.SetHeartbeat(0, 3000));
+        Icp.SetHeartbeat(1000, 3000);   // the default
+    }
+
+    [Fact]
+    public void ClientConnectsAgainAfterTheServerRestarted()
+    {
+        var server = StartEcho();
+        string endpoint = server.Endpoint!;
+        using var client = IcpClient.Connect(endpoint);
+        Assert.Equal(Utf8("a"), client.CallRaw("Echo", Utf8("a")));
+
+        server.Dispose();   // the connection closes
+        var error = Assert.Throws<IcpException>(() => client.CallRaw("Echo", Utf8("b"), timeoutMs: 500));
+        Assert.Contains(error.Status, new[] { IcpStatus.Disconnected, IcpStatus.Timeout });   // refused, or retried past the timeout on Windows
+
+        // A new server on the same endpoint: the same client connects again.
+        IcpServer? again = null;
+        for (int attempt = 0; attempt < 50 && again is null; attempt++)
+        {
+            try { again = StartEcho(endpoint); }
+            catch (IcpException) { Thread.Sleep(50); }   // port not free yet
+        }
+        Assert.NotNull(again);
+        using (again)
+            Assert.Equal(Utf8("c"), client.CallRaw("Echo", Utf8("c")));
+    }
+
+    [Fact]
     public void EchoOverTcp()
     {
         using var server = StartEcho();
@@ -146,8 +179,10 @@ public class ServerClientTests
         using var client = IcpClient.Connect(server.Endpoint!);
         server.Stop();
         server.Stop();   // idempotent
+        // The call tries to connect again. Nothing listens: refused at once on Linux; on
+        // Windows a refused connect is retried for about 2 s, so the call may time out first.
         var error = Assert.Throws<IcpException>(() => client.CallRaw("Echo", Utf8("x"), timeoutMs: 2000));
-        Assert.Equal(IcpStatus.Disconnected, error.Status);
+        Assert.Contains(error.Status, new[] { IcpStatus.Disconnected, IcpStatus.Timeout });
     }
 
     [Fact]

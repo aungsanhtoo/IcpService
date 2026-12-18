@@ -1428,6 +1428,13 @@ inline std::string listen_endpoint() {
   return ep ? ep : "";
 }
 
+// Heartbeats of connections opened after this call (icp_set_heartbeat): an idle
+// connection sends one every interval_ms, and a connection that has received nothing for
+// timeout_ms is closed, so its waiting calls fail at once with ICP_ERR_DISCONNECTED.
+// Defaults 1000 and 3000; set_heartbeat(0, 0) turns heartbeats off. Throws icp::error
+// for other values unless 0 < interval_ms < timeout_ms.
+inline void set_heartbeat(int interval_ms, int timeout_ms) { detail::check(icp_set_heartbeat(interval_ms, timeout_ms)); }
+
 inline void shutdown() { icp_shutdown(); }
 
 }  // namespace icp

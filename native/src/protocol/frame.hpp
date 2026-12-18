@@ -122,12 +122,18 @@ Error decode(std::span<const std::uint8_t> bytes, Frame& out,
 
 // ---- payloads defined by the protocol itself -----------------------------------
 
-// Handshake request from client: { "v": 1, "token": "...", "name": "..." }.
+// Handshake request from client: { "v": 1, "token": "...", "name": "...", "hb": 3000 }
+// ("hb" optional).
 // The server replies with a Handshake frame { "v": 1 } or an Error frame.
 struct Hello {
   std::uint32_t version = kVersion;
   std::string token;
   std::string name;
+  // Client only: the silence in ms after which the client gives up on the connection
+  // (heartbeat timeout); 0 = no heartbeats. The server then closes the connection after
+  // the same silence from the client. Sent as "hb" only when not 0; peers that do not
+  // know the key ignore it.
+  std::uint32_t heartbeat_ms = 0;
 
   bool operator==(const Hello&) const = default;
 };

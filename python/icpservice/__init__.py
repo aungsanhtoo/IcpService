@@ -92,6 +92,7 @@ from ._core import (
     listen_endpoint,
     serve_raw,
     set_event_loop,
+    set_heartbeat,
     set_logger,
     shutdown,
 )
@@ -105,7 +106,8 @@ __all__ = [
     "DEFAULT_TIMEOUT", "Client", "InOut", "Method", "Out", "Peer", "acall", "call", "call_async", "call_raw_async", "f64", "i32", "i64", "interface", "method", "proxy",
     "pack", "serve", "struct", "u64", "unpack", "Direction", "Handler", "IcpError", "LogLevel", "MethodDescription",
     "Param", "PassMode", "RemoteError", "Server", "Status", "Type", "call_raw", "configure", "last_error",
-    "library_path", "listen", "listen_endpoint", "serve_raw", "set_event_loop", "set_logger", "shutdown", "version",
+    "library_path", "listen", "listen_endpoint", "serve_raw", "set_event_loop", "set_heartbeat", "set_logger", "shutdown",
+    "version",
 ]
 
 

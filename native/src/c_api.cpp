@@ -3,7 +3,7 @@
 //
 // Implemented: basics, server, reply, client and typed methods (Phase 1, task 4), and
 // the one-line calls with the connection pool and the default server (task 5), and
-// asynchronous calls (Phase 3, task 1).
+// asynchronous calls (Phase 3, task 1), deferred replies (task 2) and heartbeats (task 3).
 // icp_set_logger is accepted but does nothing yet; icp_configure comes in Phase 5.
 
 #include "icpservice.h"
@@ -18,6 +18,7 @@
 #include "transport/errors.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -40,8 +41,20 @@ struct icp_server {
   icp::rpc::Server impl;
 };
 
+// A client handle keeps its one connection in a private pool, so a connection that was
+// closed (by the server, the network or a missing heartbeat) is opened again by the next
+// call, as for icp_call. The state is shared with asynchronous calls that are still
+// connecting, so destroying the handle never waits for them.
 struct icp_client {
-  std::shared_ptr<icp::transport::Client> impl;
+  struct State {
+    State(icp::transport::Endpoint e, icp::transport::ClientOptions options)
+        : endpoint(std::move(e)), pool(std::move(options)) {}
+    icp::transport::Endpoint endpoint;
+    icp::rpc::ConnectionPool pool;
+    std::atomic<bool> destroyed{false};
+  };
+  std::shared_ptr<State> state;
+  std::chrono::milliseconds connect_timeout{0};   // for reconnecting in icp_client_notify
 };
 
 namespace {
@@ -159,6 +172,41 @@ icp::transport::Endpoint resolve_peer(const char* peer) {
         ICP_ERR_NOT_FOUND, std::string("unknown peer '") + peer +
                                "': peer names need icp_configure (Phase 5); use an endpoint such as tcp://host:port");
   return *parse(peer);
+}
+
+// Asynchronous call through a pool: at once on an open connection, otherwise connects on
+// a callback thread and then calls with the time left. 'owner' keeps the pool alive
+// until the job has run; 'destroyed' (optional) stops a job whose client handle is gone.
+int pool_call_async(const char* function, icp::rpc::ConnectionPool& pool, std::shared_ptr<void> owner,
+                    const std::atomic<bool>* destroyed, const icp::transport::Endpoint& endpoint,
+                    const char* method, const uint8_t* req, size_t req_len, std::chrono::milliseconds timeout,
+                    icp::transport::Client::Completion done, icp::rpc::WorkerPool* callbacks) {
+  using icp::transport::CallResult;
+  if (auto client = pool.try_get(endpoint)) {
+    client->call_async(method, {req, req_len}, timeout, std::move(done));
+    return ICP_OK;
+  }
+  auto job = [&pool, owner, destroyed, endpoint, timeout, done, name = std::string(method),
+              request = std::vector<uint8_t>(req, req + req_len)]() mutable {
+    if (destroyed && *destroyed) return done(CallResult{ICP_ERR_DISCONNECTED, {}, "the client was destroyed"});
+    const auto start = std::chrono::steady_clock::now();
+    std::shared_ptr<icp::transport::Client> client;
+    try {
+      client = pool.get(endpoint, timeout);
+    } catch (const icp::transport::TransportError& ex) {
+      return done(CallResult{ex.status(), {}, ex.what()});
+    } catch (const std::exception& ex) {
+      return done(CallResult{ICP_ERR_INTERNAL, {}, ex.what()});
+    }
+    auto left = timeout;
+    if (timeout.count() >= 0)
+      left = std::max(timeout - std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - start),
+                      std::chrono::milliseconds(0));
+    client->call_async(name, request, left, std::move(done));
+  };
+  if (!callbacks->post(std::move(job))) return fail(ICP_ERR_STATE, std::string(function) + ": icp_shutdown was called");
+  return ICP_OK;
 }
 
 // Registers a method on the default server, or keeps it until icp_listen.
@@ -309,7 +357,9 @@ ICP_API int icp_client_connect(const char* endpoint, const char* auth_token, int
     icp::transport::ClientOptions options;
     options.auth_token = auth_token ? auth_token : "";
     auto client = std::make_unique<icp_client>();
-    client->impl = icp::transport::Client::connect(*ep, std::move(options), std::chrono::milliseconds(timeout_ms));
+    client->state = std::make_shared<icp_client::State>(*ep, std::move(options));
+    client->connect_timeout = std::chrono::milliseconds(timeout_ms);
+    client->state->pool.get(client->state->endpoint, client->connect_timeout);   // fails like a connect
     *out = client.release();
     return int{ICP_OK};
   });
@@ -324,7 +374,8 @@ ICP_API int icp_client_call(icp_client* client, const char* method, const uint8_
     if (!resp || !resp_len) return fail(ICP_ERR_INVALID_ARG, "icp_client_call: resp and resp_len are required");
     if (const int rc = check_request("icp_client_call", method, req, req_len); rc != ICP_OK) return rc;
 
-    auto result = client->impl->call(method, {req, req_len}, std::chrono::milliseconds(timeout_ms));
+    auto& state = *client->state;
+    auto result = state.pool.call(state.endpoint, method, {req, req_len}, std::chrono::milliseconds(timeout_ms));
     if (result.status != ICP_OK) return fail(result.status, std::move(result.error));
     if (!result.payload.empty()) {
       auto* buf = static_cast<uint8_t*>(std::malloc(result.payload.size()));
@@ -343,11 +394,12 @@ ICP_API int icp_client_call_async(icp_client* client, const char* method, const 
     if (!client) return fail(ICP_ERR_INVALID_ARG, "icp_client_call_async: client is NULL");
     if (!on_result) return fail(ICP_ERR_INVALID_ARG, "icp_client_call_async: on_result is NULL");
     if (const int rc = check_request("icp_client_call_async", method, req, req_len); rc != ICP_OK) return rc;
-    auto* pool = callback_pool();
-    if (!pool) return fail(ICP_ERR_STATE, "icp_client_call_async: icp_shutdown was called");
-    client->impl->call_async(method, {req, req_len}, std::chrono::milliseconds(timeout_ms),
-                             deliver_to(pool, on_result, user_data));
-    return int{ICP_OK};
+    auto* callbacks = callback_pool();
+    if (!callbacks) return fail(ICP_ERR_STATE, "icp_client_call_async: icp_shutdown was called");
+    const auto& state = client->state;
+    return pool_call_async("icp_client_call_async", state->pool, state, &state->destroyed, state->endpoint, method,
+                           req, req_len, std::chrono::milliseconds(timeout_ms),
+                           deliver_to(callbacks, on_result, user_data), callbacks);
   });
 }
 
@@ -356,7 +408,8 @@ ICP_API int icp_client_notify(icp_client* client, const char* method, const uint
     if (!client) return fail(ICP_ERR_INVALID_ARG, "icp_client_notify: client is NULL");
     if (const int rc = check_request("icp_client_notify", method, req, req_len); rc != ICP_OK) return rc;
     std::string error;
-    const int rc = client->impl->notify(method, {req, req_len}, &error);
+    auto& state = *client->state;
+    const int rc = state.pool.get(state.endpoint, client->connect_timeout)->notify(method, {req, req_len}, &error);
     return rc == ICP_OK ? rc : fail(rc, std::move(error));
   });
 }
@@ -364,10 +417,24 @@ ICP_API int icp_client_notify(icp_client* client, const char* method, const uint
 ICP_API void icp_client_destroy(icp_client* client) {
   if (!client) return;
   try {
-    client->impl->close();
+    client->state->destroyed = true;
+    client->state->pool.close_all();
   } catch (...) {
   }
   delete client;
+}
+
+ICP_API int icp_set_heartbeat(int interval_ms, int timeout_ms) {
+  return guarded([&] {
+    if (interval_ms < 0 || timeout_ms < 0)
+      return fail(ICP_ERR_INVALID_ARG, "icp_set_heartbeat: interval_ms and timeout_ms must not be negative");
+    if ((interval_ms == 0) != (timeout_ms == 0))
+      return fail(ICP_ERR_INVALID_ARG, "icp_set_heartbeat: use 0 for both interval_ms and timeout_ms to turn heartbeats off");
+    if (interval_ms >= timeout_ms && timeout_ms > 0)
+      return fail(ICP_ERR_INVALID_ARG, "icp_set_heartbeat: interval_ms must be less than timeout_ms");
+    icp::transport::set_default_heartbeat({std::chrono::milliseconds(interval_ms), std::chrono::milliseconds(timeout_ms)});
+    return int{ICP_OK};
+  });
 }
 
 // ---- one-line calls -----------------------------------------------------------
@@ -402,7 +469,6 @@ ICP_API int icp_call(const char* peer, const char* method, const uint8_t* req, s
 ICP_API int icp_call_async(const char* peer, const char* method, const uint8_t* req, size_t req_len,
                            int timeout_ms, icp_result_cb on_result, void* user_data) {
   return guarded([&] {
-    using icp::transport::CallResult;
     if (!on_result) return fail(ICP_ERR_INVALID_ARG, "icp_call_async: on_result is NULL");
     if (const int rc = check_request("icp_call_async", method, req, req_len); rc != ICP_OK) return rc;
     const auto endpoint = resolve_peer(peer);
@@ -415,33 +481,9 @@ ICP_API int icp_call_async(const char* peer, const char* method, const uint8_t* 
       if (!g.pool) g.pool = std::make_unique<icp::rpc::ConnectionPool>();
       pool = g.pool.get();   // never destroyed
     }
-    auto done = deliver_to(callbacks, on_result, user_data);
-    const auto timeout = std::chrono::milliseconds(timeout_ms);
-    if (auto client = pool->try_get(endpoint)) {
-      client->call_async(method, {req, req_len}, timeout, std::move(done));
-      return int{ICP_OK};
-    }
-    // No open connection: connect on a callback thread, then call with the time left.
-    auto job = [pool, endpoint, timeout, done, name = std::string(method),
-                request = std::vector<uint8_t>(req, req + req_len)]() mutable {
-      const auto start = std::chrono::steady_clock::now();
-      std::shared_ptr<icp::transport::Client> client;
-      try {
-        client = pool->get(endpoint, timeout);
-      } catch (const icp::transport::TransportError& ex) {
-        return done(CallResult{ex.status(), {}, ex.what()});
-      } catch (const std::exception& ex) {
-        return done(CallResult{ICP_ERR_INTERNAL, {}, ex.what()});
-      }
-      auto left = timeout;
-      if (timeout.count() >= 0)
-        left = std::max(timeout - std::chrono::duration_cast<std::chrono::milliseconds>(
-                                      std::chrono::steady_clock::now() - start),
-                        std::chrono::milliseconds(0));
-      client->call_async(name, request, left, std::move(done));
-    };
-    if (!callbacks->post(std::move(job))) return fail(ICP_ERR_STATE, "icp_call_async: icp_shutdown was called");
-    return int{ICP_OK};
+    return pool_call_async("icp_call_async", *pool, nullptr, nullptr, endpoint, method, req, req_len,
+                           std::chrono::milliseconds(timeout_ms), deliver_to(callbacks, on_result, user_data),
+                           callbacks);
   });
 }
 

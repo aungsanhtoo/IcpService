@@ -174,3 +174,71 @@ int icp_reply_defer(icp_reply* reply, icp_reply** deferred);
   worker is free while handlers wait, errors, asynchronous interfaces served and called by
   synchronous and asynchronous callers, the chain with one worker, and (Python) handlers on the
   application's event loop.
+
+## Heartbeat and reconnect: decisions from task 3
+
+One function is appended to `icpservice.h` (29 in all):
+
+```c
+int icp_set_heartbeat(int interval_ms, int timeout_ms);
+```
+
+1. **The client checks, the server answers.** Every client connection (level 2 handles and
+   the pool of `icp_call`) runs a timer on its session's strand. When the connection has
+   received nothing, or sent nothing, for `interval_ms`, it sends a Heartbeat frame; the
+   server answers it on its I/O thread, so busy or slow handlers do not delay the answer.
+   Any received frame counts as a sign of life, so a busy connection sends no heartbeats.
+2. **A silent peer fails the waiting calls at once.** When a connection has received nothing
+   for `timeout_ms`, the client closes it: every waiting call, blocking or asynchronous,
+   returns `ICP_ERR_DISCONNECTED` with the text "no reply or heartbeat from `<peer>` within
+   `<timeout>` ms", instead of each waiting for its own timeout. This finds a hung server
+   process and a lost network (no FIN or RST ever arrives), which TCP alone notices only
+   after minutes.
+3. **The server closes silent clients, but only those that promised heartbeats.** The client
+   puts its `timeout_ms` in the handshake as the optional key `"hb"`; the server then closes
+   the connection after the same silence from the client, so the connections of dead clients
+   do not stay open (task 6, leases, builds on this). A client that sends no `"hb"` (heartbeats
+   off, or an older client) is never closed for silence. Peers that do not know the key
+   ignore it: the wire protocol stays at version 1.
+4. **Process-wide settings, defaults on.** Defaults are 1000 ms and 3000 ms. `icp_set_heartbeat`
+   applies to connections opened after the call; open connections keep their settings.
+   `(0, 0)` turns heartbeats off; otherwise `0 < interval_ms < timeout_ms`, or
+   `ICP_ERR_INVALID_ARG`. A per-connection setting can come with the configuration file
+   (`icp_configure`, Phase 5).
+5. **Reconnect on the next call, never a repeated call.** A level 2 handle now keeps its
+   connection like the pool of `icp_call` does: a closed connection (server restart, network,
+   missing heartbeats) is opened again by the next call, within that call's `timeout_ms`
+   (`icp_client_notify`: within the connect timeout of `icp_client_connect`). Calls that were
+   waiting when it closed return `ICP_ERR_DISCONNECTED` and are not sent again, since the
+   request may already have run. An asynchronous call that must connect first does so on a
+   callback thread, as `icp_call_async` does; destroying the handle meanwhile completes it
+   with `ICP_ERR_DISCONNECTED`.
+6. **Changed behaviour: a call after the server stopped tries to connect.** Before, every call
+   on a handle whose connection had closed returned `ICP_ERR_DISCONNECTED` at once. Now the
+   call connects again: with nothing listening, Linux refuses at once (`ICP_ERR_DISCONNECTED`),
+   but Windows retries a refused connect for about 2 s, so a shorter call ends with
+   `ICP_ERR_TIMEOUT`. This is how `icp_call` already behaved.
+
+### Bindings
+
+| | C++ (`icp.hpp`) | C# | Python |
+|---|---|---|---|
+| Settings | `icp::set_heartbeat(interval_ms, timeout_ms)` | `Icp.SetHeartbeat(intervalMs, timeoutMs)` | `icp.set_heartbeat(interval, timeout)` in seconds |
+| Reconnect | `icp::Client`, `icp::Proxy` | `IcpClient`, proxies | `Client`, `Peer`, proxies |
+
+Reconnecting needs no binding code: the bindings call the handle functions of the C interface.
+
+### Tests
+
+- Native (`test_heartbeat.cpp`, 14 tests), against a fake server that completes the handshake
+  and then stays silent: the handshake carries `"hb"` only when set; a blocking and an
+  asynchronous call on a silent server fail with `ICP_ERR_DISCONNECTED` within the heartbeat
+  timeout, not their 10 s timeout; with heartbeats off they time out instead; an idle
+  connection and a handler slower than three timeouts keep their connection; the server
+  closes a raw client that announced `"hb"` and went quiet, and keeps one that announced none;
+  argument checks; a handle, an asynchronous call and `icp_call` connect again after a
+  connection died; destroying a handle during a reconnect completes the call once.
+- C++ wrapper (`test_wrapper.cpp`, 2 tests): settings, and one `icp::Client` used across a
+  server restart on the same endpoint.
+- C# (`ServerClientTests.cs`, 2 tests) and Python (`test_core.py`, 2 tests): the same; the
+  existing "stopped server" tests accept `Disconnected` or `Timeout` (point 6).

@@ -34,6 +34,22 @@ Frame error_frame(std::uint64_t request_id, int code, std::string message) {
   return f;
 }
 
+// Closes the session once the client has sent nothing for 'limit': the client promised
+// heartbeats within that time in its handshake. Runs on the session's strand.
+void watch_silence(const std::shared_ptr<asio::steady_timer>& timer, std::weak_ptr<Session> weak,
+                   std::chrono::milliseconds limit) {
+  const auto period = std::max(std::chrono::milliseconds(1), limit / 4);
+  timer->expires_after(period);
+  timer->async_wait([timer, weak, limit](std::error_code ec) {
+    if (ec) return;
+    const auto session = weak.lock();
+    if (!session || !session->is_open()) return;
+    if (Session::Clock::now() - session->last_receive() >= limit)
+      return session->close("no request or heartbeat from the client within " + std::to_string(limit.count()) + " ms");
+    watch_silence(timer, weak, limit);
+  });
+}
+
 }  // namespace
 
 struct Server::Impl {
@@ -209,6 +225,9 @@ void Server::on_frame(const std::shared_ptr<Session>& session, Frame&& frame) {
       return session->send(error_frame(0, ICP_ERR_AUTH, "invalid auth token"), true);
 
     session->authenticated = true;
+    if (hello.heartbeat_ms > 0)
+      watch_silence(std::make_shared<asio::steady_timer>(session->executor()), session,
+                    std::chrono::milliseconds(hello.heartbeat_ms));
     Frame reply;
     reply.type = FrameType::Handshake;
     reply.payload = protocol::encode_hello({protocol::kVersion, "", ""});

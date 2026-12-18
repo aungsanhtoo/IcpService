@@ -88,6 +88,7 @@ _SIGNATURES = {
     "icp_listen_endpoint": ([], c_char_p),
     "icp_configure": ([c_char_p], c_int),
     "icp_shutdown": ([], None),
+    "icp_set_heartbeat": ([c_int, c_int], c_int),
     # typed methods
     "icp_method_signature": ([POINTER(MethodDesc), POINTER(c_uint64)], c_int),
     "icp_server_register_typed": ([c_void_p, POINTER(MethodDesc), HANDLER, c_void_p], c_int),

@@ -27,10 +27,29 @@
 
 namespace icp::transport {
 
+// Heartbeats of a client connection. When the connection has received nothing, or sent
+// nothing, for 'interval', the client sends a Heartbeat frame, which the server answers.
+// When it has received nothing at all for 'timeout', the client closes the connection:
+// waiting calls fail with ICP_ERR_DISCONNECTED. The client announces 'timeout' in the
+// handshake, and the server closes the connection after the same silence from the
+// client. An interval or timeout of 0 turns heartbeats off.
+struct Heartbeat {
+  std::chrono::milliseconds interval{1000};
+  std::chrono::milliseconds timeout{3000};
+
+  bool enabled() const { return interval.count() > 0 && timeout.count() > 0; }
+};
+
+// Process-wide heartbeat settings, used by connections opened later whose options
+// leave 'heartbeat' unset. Thread-safe.
+void set_default_heartbeat(Heartbeat heartbeat);
+Heartbeat default_heartbeat();
+
 struct ClientOptions {
   std::string auth_token;
   std::string name;                                          // shown to the server, e.g. "pc-a/ui"
   std::uint32_t max_payload = protocol::kDefaultMaxPayload;
+  std::optional<Heartbeat> heartbeat;                        // unset: default_heartbeat()
 };
 
 class Client : public std::enable_shared_from_this<Client> {
@@ -88,6 +107,11 @@ class Client : public std::enable_shared_from_this<Client> {
   void on_close(const std::string& reason);
   void fail_all(const std::string& reason);
 
+  // Heartbeats: a timer on the session's strand checks the connection every 'period'.
+  void start_heartbeat();
+  void schedule_heartbeat();
+  void on_heartbeat_tick();
+
   std::shared_ptr<IoRuntime> runtime_;   // first member: destroyed last
   ClientOptions options_;
   std::string peer_;
@@ -99,6 +123,10 @@ class Client : public std::enable_shared_from_this<Client> {
   std::shared_ptr<Promise> handshake_;   // until the handshake reply arrives
   bool closed_ = false;
   std::string close_reason_;
+
+  Heartbeat heartbeat_;                   // fixed at connect
+  std::shared_ptr<Timer> heartbeat_timer_;   // set once, before connect returns
+  Timer::clock_type::time_point last_ping_{};   // strand only
 };
 
 }  // namespace icp::transport
