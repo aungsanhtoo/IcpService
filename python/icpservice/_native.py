@@ -56,6 +56,8 @@ HANDLER = ctypes.CFUNCTYPE(c_int, POINTER(c_uint8), c_size_t, c_void_p, c_void_p
 RESULT_CB = ctypes.CFUNCTYPE(None, c_int, POINTER(c_uint8), c_size_t, c_void_p)
 # void log(int level, const char* msg, void* user_data)
 LOG_CB = ctypes.CFUNCTYPE(None, c_int, c_char_p, c_void_p)
+# void (*icp_cancel_cb)(int cancelled, void* user_data)
+CANCEL_CB = ctypes.CFUNCTYPE(None, c_int, c_void_p)
 
 _SIGNATURES = {
     # basics
@@ -94,6 +96,10 @@ _SIGNATURES = {
     "icp_context_set": ([c_void_p], None),
     "icp_context_free": ([c_void_p], None),
     "icp_context_info": ([c_void_p, c_char_p, c_size_t, POINTER(c_int), POINTER(c_int)], c_int),
+    "icp_context_create": ([c_int], c_void_p),
+    "icp_context_cancel": ([c_void_p], c_int),
+    "icp_context_cancelled": ([c_void_p], c_int),
+    "icp_context_on_cancel": ([c_void_p, CANCEL_CB, c_void_p], c_int),
     # typed methods
     "icp_method_signature": ([POINTER(MethodDesc), POINTER(c_uint64)], c_int),
     "icp_server_register_typed": ([c_void_p, POINTER(MethodDesc), HANDLER, c_void_p], c_int),

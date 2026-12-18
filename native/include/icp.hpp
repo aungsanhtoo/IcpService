@@ -1445,6 +1445,18 @@ inline void set_heartbeat(int interval_ms, int timeout_ms) { detail::check(icp_s
 //
 //   auto chain = icp::CallChain::current();
 //   std::thread([chain] { icp::ChainScope in(chain); icp::call<int>(...); }).detach();
+//
+// Cancelling (task 5): calls made in a chain from CallChain::start() end with
+// ICP_ERR_CANCELLED when it is cancelled, and their servers are told:
+//
+//   auto chain = icp::CallChain::start();
+//   std::future<int> f;
+//   { icp::ChainScope in(chain); f = icp::call_async<int>(peer, "Inspect", path); }
+//   chain.cancel();   // f.get() throws icp::error with ICP_ERR_CANCELLED
+//
+// A handler stops when CallChain::current().cancelled() is true, or registers
+// on_cancel; its chain is cancelled when its caller cancels, its deadline passes, its
+// caller's connection closes or its server stops.
 
 // The call chain a thread is in; empty when the thread is not handling a call.
 class CallChain {
@@ -1454,6 +1466,45 @@ class CallChain {
     CallChain c;
     if (icp_context* h = icp_context_get()) c.h_.reset(h, icp_context_free);
     return c;
+  }
+
+  // A new chain to cancel calls with (icp_context_create): inside a handler it continues
+  // the handler's chain and is cancelled with it. 'timeout' sets a deadline for its calls.
+  static CallChain start(std::optional<std::chrono::milliseconds> timeout = std::nullopt) {
+    icp_context* h = icp_context_create(timeout ? static_cast<int>(timeout->count()) : -1);
+    if (!h) throw error(ICP_ERR_INTERNAL, "icp_context_create: out of memory");
+    CallChain c;
+    c.h_.reset(h, icp_context_free);
+    return c;
+  }
+
+  // Cancels the chain: its waiting calls end with ICP_ERR_CANCELLED and their servers are
+  // told. Throws icp::error (ICP_ERR_STATE) when empty.
+  void cancel() const {
+    if (!h_) throw error(ICP_ERR_STATE, "cancel: the call chain is empty");
+    detail::check(icp_context_cancel(h_.get()));
+  }
+  // Cancelled, or its deadline has passed; false when empty.
+  bool cancelled() const { return h_ && icp_context_cancelled(h_.get()) == 1; }
+  // 'fn(true)' once when the chain is cancelled (at once if it is), or 'fn(false)' once when
+  // it ends first; on a DLL callback thread. Throws icp::error (ICP_ERR_STATE) when empty.
+  void on_cancel(std::function<void(bool cancelled)> fn) const {
+    if (!h_) throw error(ICP_ERR_STATE, "on_cancel: the call chain is empty");
+    auto* heap = new std::function<void(bool)>(std::move(fn));
+    const int status = icp_context_on_cancel(
+        h_.get(),
+        [](int cancelled, void* user_data) {
+          std::unique_ptr<std::function<void(bool)>> f(static_cast<std::function<void(bool)>*>(user_data));
+          try {
+            (*f)(cancelled != 0);
+          } catch (...) {   // must not cross into the DLL
+          }
+        },
+        heap);
+    if (status != ICP_OK) {
+      delete heap;
+      detail::throw_status(status, icp_last_error());
+    }
   }
 
   bool empty() const noexcept { return !h_; }

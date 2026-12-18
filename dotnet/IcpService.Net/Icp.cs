@@ -83,22 +83,32 @@ public static unsafe class Icp
     public static Task CallAsync(string peer, string method, params object?[] args) =>
         new IcpPeer(peer).CallAsync(method, args);
 
+    /// <summary>Cancellable <see cref="CallAsync{T}(string, string, object?[])"/>: cancelling
+    /// <paramref name="cancellationToken"/> ends the call with <see cref="OperationCanceledException"/>
+    /// and tells the server, which cancels the handler's chain.</summary>
+    public static Task<T> CallAsync<T>(string peer, string method, CancellationToken cancellationToken,
+                                       params object?[] args) =>
+        new IcpPeer(peer).CallAsync<T>(method, cancellationToken, args);
+
     /// <summary>
     /// Asynchronous <see cref="CallRaw"/>: returns at once; the task gives the reply payload.
     /// A peer without an open connection is connected on a DLL thread.
     /// </summary>
     public static Task<byte[]> CallRawAsync(string peer, string method, ReadOnlySpan<byte> request,
-                                            int timeoutMs = IcpClient.DefaultTimeoutMs)
+                                            int timeoutMs = IcpClient.DefaultTimeoutMs,
+                                            CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(peer);
         ArgumentNullException.ThrowIfNull(method);
+        if (cancellationToken.IsCancellationRequested) return Task.FromCanceled<byte[]>(cancellationToken);
         using var chain = IcpChain.EnterCall();
+        using var cancel = IcpChain.EnterCancellable(cancellationToken);
         fixed (byte* req = request)
         {
             byte* p = req;   // the DLL copies the request before it returns
             nuint len = (nuint)request.Length;
-            return AsyncCall.Start(userData =>
-                Native.icp_call_async(peer, method, p, len, timeoutMs, AsyncCall.Callback, userData));
+            return cancel.Watch(AsyncCall.Start(userData =>
+                Native.icp_call_async(peer, method, p, len, timeoutMs, AsyncCall.Callback, userData)), cancellationToken);
         }
     }
 

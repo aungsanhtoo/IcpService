@@ -11,18 +11,27 @@
 // Errors: a call that fails inside a handler is recorded in the handler's scope. When
 // the handler then fails with the same text, the server reports the whole chain of
 // methods the error came through ("Inspect <- Detect: model not loaded").
+//
+// Cancellation (task 5): a scope can be cancelled: by its caller (a Cancel frame), when
+// its caller's connection closes, when the server stops, by the application
+// (icp_context_cancel), or by the scope it was made in. Cancelling ends every call
+// still waiting in it with ICP_ERR_CANCELLED and runs the on_cancel callbacks. A scope
+// also counts as cancelled once its deadline has passed.
 #pragma once
 
 #include "protocol/frame.hpp"
 #include "transport/errors.hpp"
 
+#include <atomic>
 #include <chrono>
+#include <functional>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace icp::rpc {
@@ -30,14 +39,44 @@ namespace icp::rpc {
 // Deepest hop a call may have; a deeper call is refused (loop protection).
 inline constexpr std::uint32_t kMaxHops = 8;
 
-struct CallScope {
+struct CallScope : transport::CancelTarget, std::enable_shared_from_this<CallScope> {
   using Clock = std::chrono::steady_clock;
+
+  CallScope() = default;
+  CallScope(const CallScope&) = delete;
+  CallScope& operator=(const CallScope&) = delete;
+  ~CallScope() override;   // finish(), and leaves the parent
 
   std::string trace;
   std::optional<Clock::time_point> deadline;   // unset: no deadline
-  std::uint32_t hop = 0;                       // 0 for a call made outside any handler
+  std::uint32_t hop = 0;                       // the request's hop (see 'root')
   std::string origin;                          // original caller identity (Phase 5)
   std::string method;                          // the method being handled
+  // Made by the application outside any chain (icp_context_create): its calls start a
+  // chain at hop 0 instead of hop + 1.
+  bool root = false;
+  // The scope this one was made in (icp_context_create inside a chain): cancelling it
+  // cancels this one, and failures are recorded there too.
+  std::shared_ptr<CallScope> parent;
+
+  // ---- cancellation ----
+  // Cancelled, or the deadline has passed.
+  bool cancelled() const;
+  // Cancelled explicitly (not only the deadline).
+  bool cancel_requested() const { return cancelled_.load(); }
+  // Idempotent. Runs the cancellers and the on_cancel callbacks on this thread.
+  void cancel();
+  // Runs exactly once: cancel(true) when the scope is cancelled (at once if it is), or
+  // cancel(false) when it finishes first. With a deadline, a timer cancels the scope
+  // when the deadline passes, so a waiting handler hears of it.
+  using CancelCallback = std::function<void(bool cancelled)>;
+  void on_cancel(CancelCallback callback);
+  // The request is answered: callbacks still waiting run with false, then on_finish.
+  void finish();
+  std::function<void()> on_finish;   // set before the scope is shared (the server)
+
+  std::uint64_t add_canceller(std::function<void()> cancel) override;
+  void remove_canceller(std::uint64_t token) override;
 
   // A call made inside this scope that failed.
   struct Failure {
@@ -50,9 +89,25 @@ struct CallScope {
   std::optional<Failure> find(std::string_view text) const;
 
  private:
+  void arm_deadline_timer();
+
   mutable std::mutex mutex_;
   std::vector<Failure> failures_;   // the last few
+  std::atomic<bool> cancelled_{false};
+  bool finished_ = false;
+  std::uint64_t next_token_ = 1;
+  std::vector<std::pair<std::uint64_t, std::function<void()>>> cancellers_;
+  std::vector<CancelCallback> callbacks_;
+  std::function<void()> stop_timer_;   // set when the deadline timer is armed
+  std::uint64_t parent_token_ = 0;     // our canceller in 'parent'
+
+  friend std::shared_ptr<CallScope> new_context(std::chrono::milliseconds timeout);
 };
+
+// icp_context_create: a new cancellable scope. Inside a chain (this thread's current
+// scope) it continues that chain and is cancelled with it; otherwise it starts a chain.
+// 'timeout' (negative: none) can shorten the deadline.
+std::shared_ptr<CallScope> new_context(std::chrono::milliseconds timeout);
 
 // The current scope of this thread (nullptr outside handlers).
 std::shared_ptr<CallScope> current_scope();

@@ -17,6 +17,7 @@ Analysis Report: Section 7 (handle API), 21.5 (one-line calls), 22.3 (typed meth
 | Async | `icp_client_call_async`, `icp_call_async`, `icp_reply_defer` (appended, see Doc/Phase3_Robustness.md) | 2/3 | Phase 3 |
 | Connections | `icp_set_heartbeat` (appended, see Doc/Phase3_Robustness.md) | 2/3 | Phase 3 |
 | Call chaining | `icp_context_get`, `icp_context_set`, `icp_context_free`, `icp_context_info` (appended, see Doc/Phase3_Robustness.md) | 2/3 | Phase 3 |
+| Cancellation | `icp_context_create`, `icp_context_cancel`, `icp_context_cancelled`, `icp_context_on_cancel`; status `ICP_ERR_CANCELLED` (appended, see Doc/Phase3_Robustness.md) | 2/3 | Phase 3 |
 
 Not in the header yet, added later by appending: `icp_describe` (Phase 5, with discovery; see the Phase 2 input below), remote references and cancellation
 (Phase 3), security options (Phase 5).

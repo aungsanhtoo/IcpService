@@ -15,6 +15,7 @@ add_executable(icp_native_tests
   test_async.cpp
   test_heartbeat.cpp
   test_chain.cpp
+  test_cancel.cpp
   test_header_c.c
   crash_handler_win.cpp
 )

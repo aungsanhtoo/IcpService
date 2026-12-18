@@ -156,20 +156,30 @@ internal static class Invoker
         return Expression.Lambda<Func<Task, object?>>(body, task).Compile();
     }
 
+    /// <summary>A CancellationToken parameter of a plain function is not sent: it gets the
+    /// token of the handler's chain (<see cref="IcpChain.CancellationToken"/>).</summary>
     private static object?[] ReadArgs(string method, DelegateShape shape, ReadOnlySpan<byte> request)
     {
         var args = new object?[shape.Count];
-        if (shape.Count == 0) return args;
+        int sent = shape.Types.Count(t => t != typeof(CancellationToken));
+        if (sent != shape.Count)
+        {
+            var token = IcpChain.Current?.CancellationToken ?? CancellationToken.None;
+            for (int i = 0; i < shape.Count; i++)
+                if (shape.Types[i] == typeof(CancellationToken)) args[i] = token;
+        }
+        if (sent == 0) return args;
         var reader = new MessagePackReader(request.ToArray());
         int count;
         try { count = reader.ReadArrayHeader(); }
         catch (MessagePackSerializationException) { count = -1; }
         catch (EndOfStreamException) { count = -1; }
-        if (count != shape.Count)
+        if (count != sent)
             throw new IcpException(IcpStatus.InvalidArgument,
-                $"'{method}' expects {shape.Count} argument(s) in a MessagePack array");
-        for (int i = 0; i < count; i++)
-            args[i] = Codec.Read(ref reader, shape.Types[i], $"'{method}' argument {i + 1}", IcpStatus.InvalidArgument);
+                $"'{method}' expects {sent} argument(s) in a MessagePack array");
+        for (int i = 0, n = 0; i < shape.Count; i++)
+            if (shape.Types[i] != typeof(CancellationToken))
+                args[i] = Codec.Read(ref reader, shape.Types[i], $"'{method}' argument {++n}", IcpStatus.InvalidArgument);
         return args;
     }
 

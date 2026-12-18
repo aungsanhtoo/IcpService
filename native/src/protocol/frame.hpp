@@ -41,6 +41,8 @@ enum class FrameType : std::uint8_t {
   Event = 4,       // one-way, request_id 0
   Heartbeat = 5,
   Handshake = 6,
+  Cancel = 7,      // client to server: stop request 'request_id' (Phase 3); only to servers
+                   // that announced "cancel" in their handshake reply
 };
 
 namespace FrameFlags {
@@ -135,6 +137,10 @@ struct Hello {
   // the same silence from the client. Sent as "hb" only when not 0; peers that do not
   // know the key ignore it.
   std::uint32_t heartbeat_ms = 0;
+  // Server only: the server understands Cancel frames. Sent as "cancel": true only when
+  // set; a client sends Cancel frames only to a server that announced it, because older
+  // peers close the connection on an unknown frame type.
+  bool cancel = false;
 
   bool operator==(const Hello&) const = default;
 };

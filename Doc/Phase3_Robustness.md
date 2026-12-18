@@ -329,3 +329,77 @@ inside `ExecutionContext.SuppressFlow()` (C#) or in a new `contextvars.Context()
   handler; a synchronous handler; an async handler after an `await` that resumed on another
   thread (Python: also in a task it created); the deadline; the loop limit; the error chain.
 - Across languages: the A → B → C → D Inspect demo of task 7.
+
+## Cancellation: decisions from task 5
+
+Four functions are appended to `icpservice.h` (37 in all), with one new status,
+`ICP_ERR_CANCELLED = 10`, and one callback type.
+
+```c
+icp_context* icp_context_create(int timeout_ms);
+int icp_context_cancel(const icp_context* context);        /* NULL: this thread's chain */
+int icp_context_cancelled(const icp_context* context);     /* 1 or 0 */
+typedef void (*icp_cancel_cb)(int cancelled, void* user_data);
+int icp_context_on_cancel(const icp_context* context, icp_cancel_cb on_cancel, void* user_data);
+```
+
+1. **A caller cancels a context, not a call.** `icp_context_create` makes a context; calls
+   made while it is set (`icp_context_set`) belong to it, and `icp_context_cancel` ends them
+   all. Waiting calls return `ICP_ERR_CANCELLED` at once (an asynchronous call: its callback
+   gets it); later calls in the context fail with it before anything is sent. One context
+   per call gives per-call cancelling, which is what the bindings do. Inside a handler the
+   new context continues the handler's chain (same trace, same hop, the chain's deadline or
+   a shorter one) and is cancelled with it; cancelling it alone leaves the chain running.
+2. **On the wire: a Cancel frame (type 7) naming the request.** Sent only to servers that
+   announced `"cancel": true` in their handshake reply. With an older server the cancel is
+   local: the call ends here, the server finishes its handler and its reply is dropped. The
+   protocol stays at version 1; the Context's `cancel` group field stays unused, since a
+   request id already names what to cancel.
+3. **Servers cancel; handlers stop themselves.** Nothing is stopped by force. A Cancel frame
+   cancels the request's context on the server, and with it every call its handler made
+   (forwarded along the chain hop by hop). The handler sees it through
+   `icp_context_cancelled(NULL)` or a callback from `icp_context_on_cancel(NULL, ...)`. A
+   reply sent after the cancel is dropped by the caller, which already has its result.
+4. **Other causes, same signal.** A request's context is also cancelled when its deadline
+   passes (a timer, armed only once a callback is registered: `icp_context_cancelled` just
+   compares the clock), when its caller's connection closes, and when its server stops:
+   `icp_server_stop` cancels every running request before it waits for the handlers, so a
+   handler that watches for cancellation lets the server stop at once. A request cancelled
+   while it waits for a worker never runs.
+5. **`on_cancel` runs exactly once, on a DLL callback thread:** with 1 when the context is
+   cancelled (at once if it already is), or with 0 when the context ends first (a handler's
+   reply is sent; a created context's last reference is freed). So the callback can always
+   free what it was given, like `icp_result_cb`. Cancelling can happen on an I/O thread;
+   the callback never runs there.
+
+### Bindings
+
+| | C++ (`icp.hpp`) | C# | Python |
+|---|---|---|---|
+| Caller | `auto chain = icp::CallChain::start(); { icp::ChainScope in(chain); f = call_async(...); } chain.cancel();` | `CallAsync<T>(..., CancellationToken, args)` on `Icp`, `IcpPeer`, `IcpClient`; `CallRawAsync(..., cancellationToken)`. Throws `OperationCanceledException` | `future.cancel()` on any call future; cancelling an asyncio task awaiting `acall` |
+| Handler | `CallChain::current().cancelled()`, `.on_cancel(fn)` | `IcpChain.Current.CancellationToken`, `.IsCancelled`; a plain function (`Register(name, fn)`) may take a `CancellationToken` parameter, which is not sent | `icp.current_chain().cancelled`; an `async def` handler's task is cancelled |
+
+C# service interfaces (`Register<TService>`) share their method signatures with the calling
+proxy, so a `CancellationToken` parameter there would have to mean the caller's token too;
+they use `IcpChain.Current.CancellationToken` for now. A C# call cancelled by its token
+ends with `OperationCanceledException`; a call cancelled with its chain (the handler's
+caller went away) ends with `IcpException` (`Cancelled`).
+
+### Tests
+
+- Native (`test_cancel.cpp`, 18 tests). Without a server: the Cancel frame and the
+  handshake key; callbacks and cancellers run exactly once, also when registered late;
+  contexts made in a chain are cancelled with it and refuse calls; a context outside a
+  chain starts one; the deadline timer. Real calls: an asynchronous call ends at once and
+  the handler hears of it; a blocking call on a client handle; calls in a cancelled
+  context fail before sending; a cancel travels down a three-hop chain; a deferred handler
+  is told through its callback; the callback runs with 0 when the reply is sent; a deadline,
+  a closed connection and a server stop each cancel a handler; a request cancelled while
+  queued never runs; a handler's own context cancelled alone and with its chain; an old
+  server that did not announce `"cancel"` gets no Cancel frame; argument checks.
+- C++ wrapper (`test_wrapper.cpp`, 1 test): `CallChain::start`, `cancel`, `cancelled` and
+  `on_cancel` with a polling handler and an asynchronous one.
+- C# (`CancelTests.cs`, 8 tests) and Python (`test_cancel.py`, 9 tests): the binding's own
+  way to cancel; a synchronous handler polling and an async handler's token or task; a
+  cancel down a chain; the deadline; C#: an already cancelled token, a `CancellationToken`
+  parameter; Python: asyncio task cancellation, a closed connection, a finished future.

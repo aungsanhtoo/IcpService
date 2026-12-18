@@ -167,7 +167,7 @@ TEST(FrameErrors, BadMagicVersionAndType) {
   EXPECT_EQ(decode(b, out), Error::BadVersion);
   b = good; b[5] = 0;
   EXPECT_EQ(decode(b, out), Error::BadType);
-  b = good; b[5] = 7;
+  b = good; b[5] = 8;   // 7 is Cancel (Phase 3)
   EXPECT_EQ(decode(b, out), Error::BadType);
 }
 

@@ -104,16 +104,30 @@ void run_handler(const std::shared_ptr<Session>& session, const Method& method, 
 
   // The request's place in a call chain: refused when it is too deep or too late, and
   // current on this thread while the handler runs, so the calls it makes carry it on.
+  // The request is answered when this returns, unless the handler deferred its reply
+  // (then finish_deferred finishes the scope).
+  struct FinishScope {
+    CallScope& scope;
+    const icp_reply* reply = nullptr;
+    ~FinishScope() {
+      if (!reply || reply->state != icp_reply::State::Deferred) scope.finish();
+    }
+  } finish{*scope};
   {
     std::string error;
     if (const int status = check_request(*scope, error); status != ICP_OK) {
       if (reply_wanted) send_error(session, id, status, std::move(error));
       return;
     }
+    if (scope->cancel_requested()) {   // cancelled while it waited for a worker
+      if (reply_wanted) send_error(session, id, ICP_ERR_CANCELLED, "'" + method.name + "' was cancelled before it started");
+      return;
+    }
   }
   ScopeGuard current(scope);
 
   icp_reply reply;
+  finish.reply = &reply;
   reply.scope = scope;
   reply.max_payload = session->max_payload();
   reply.session = &session;
@@ -159,6 +173,12 @@ icp_reply* defer_reply(icp_reply& reply) {
 
 void finish_deferred(icp_reply* reply) noexcept {
   std::unique_ptr<icp_reply> owned(reply);
+  struct FinishScope {
+    icp_reply& reply;
+    ~FinishScope() {
+      if (reply.scope) reply.scope->finish();
+    }
+  } finish{*reply};
   if (!reply->reply_wanted) return;
   try {
     send_reply(reply->owned_session, reply->request_id, reply->owned_method, *reply, ICP_OK);
@@ -170,7 +190,7 @@ void finish_deferred(icp_reply* reply) noexcept {
   }
 }
 
-struct Server::Core {
+struct Server::Core : std::enable_shared_from_this<Server::Core> {
   Core(std::size_t max_count, std::size_t max_bytes, std::shared_ptr<transport::IoRuntime> rt)
       : max_queued(max_count), max_queued_bytes(max_bytes), runtime(std::move(rt)) {}
 
@@ -189,6 +209,67 @@ struct Server::Core {
   std::atomic<std::uint64_t> dropped{0};
   const std::shared_ptr<transport::IoRuntime> runtime;   // kept alive by deferred replies
 
+  // Requests that may still be cancelled: per connection, by request id. An entry is
+  // removed when its request is answered (CallScope::finish).
+  std::mutex running_mutex;
+  std::unordered_map<const Session*, std::unordered_map<std::uint64_t, std::weak_ptr<CallScope>>> running;
+
+  void track(const std::shared_ptr<Session>& session, std::uint64_t id, const std::shared_ptr<CallScope>& scope) {
+    const Session* key = session.get();
+    std::weak_ptr<Core> weak_core = weak_from_this();
+    const CallScope* raw = scope.get();
+    scope->on_finish = [weak_core, key, id, raw] {
+      if (auto core = weak_core.lock()) core->untrack(key, id, raw);
+    };
+    std::lock_guard lock(running_mutex);
+    running[key][id] = scope;
+  }
+  void untrack(const Session* key, std::uint64_t id, const CallScope* scope) {
+    std::lock_guard lock(running_mutex);
+    const auto s = running.find(key);
+    if (s == running.end()) return;
+    const auto r = s->second.find(id);
+    // Only our own entry: a later connection may reuse the address and the id.
+    if (r == s->second.end()) return;
+    if (auto held = r->second.lock(); held && held.get() != scope) return;
+    s->second.erase(r);
+    if (s->second.empty()) running.erase(s);
+  }
+  // A Cancel frame from the caller.
+  void cancel_request(const Session* key, std::uint64_t id) {
+    std::shared_ptr<CallScope> scope;
+    {
+      std::lock_guard lock(running_mutex);
+      if (const auto s = running.find(key); s != running.end())
+        if (const auto r = s->second.find(id); r != s->second.end()) scope = r->second.lock();
+    }
+    if (scope) scope->cancel();
+  }
+  // The caller's connection closed: nobody waits for its requests any more.
+  void session_closed(const Session* key) {
+    std::unordered_map<std::uint64_t, std::weak_ptr<CallScope>> requests;
+    {
+      std::lock_guard lock(running_mutex);
+      const auto s = running.find(key);
+      if (s == running.end()) return;
+      requests.swap(s->second);
+      running.erase(s);
+    }
+    for (auto& [id, weak] : requests)
+      if (auto scope = weak.lock()) scope->cancel();
+  }
+  // The server stops: every request still running is cancelled.
+  void cancel_all() {
+    decltype(running) all;
+    {
+      std::lock_guard lock(running_mutex);
+      all.swap(running);
+    }
+    for (auto& [key, requests] : all)
+      for (auto& [id, weak] : requests)
+        if (auto scope = weak.lock()) scope->cancel();
+  }
+
   // Reserves room for one request; false if a limit would be exceeded.
   bool admit(std::size_t bytes) {
     const std::size_t n = queued.fetch_add(1) + 1;
@@ -204,6 +285,7 @@ struct Server::Core {
 
   // Runs on the connection's I/O strand.
   void dispatch(const std::shared_ptr<Session>& session, Frame&& frame) {
+    if (frame.type == FrameType::Cancel) return cancel_request(session.get(), frame.request_id);
     const bool reply_wanted =
         frame.type == FrameType::Request && !(frame.flags & protocol::FrameFlags::NoReply);
     std::shared_ptr<const Method> method;
@@ -226,6 +308,7 @@ struct Server::Core {
       return;
     }
     auto scope = scope_for_request(frame.context, method->name);
+    if (reply_wanted) track(session, id, scope);
     auto request = std::make_shared<const Frame>(std::move(frame));
     // 'this' is safe in the job: jobs run only while the pool exists, and the pool is
     // owned by this Core.
@@ -289,9 +372,14 @@ void Server::start(int worker_threads) {
   core_->pool = std::make_unique<WorkerPool>(worker_threads, "icp-worker");
   core_->transport = transport::Server::create(endpoint_, transport::ServerOptions{options_.auth_token}, runtime_);
   try {
-    core_->transport->start([weak = std::weak_ptr<Core>(core_)](const std::shared_ptr<Session>& session, Frame&& frame) {
-      if (auto core = weak.lock()) core->dispatch(session, std::move(frame));
-    });
+    std::weak_ptr<Core> weak = core_;
+    core_->transport->start(
+        [weak](const std::shared_ptr<Session>& session, Frame&& frame) {
+          if (auto core = weak.lock()) core->dispatch(session, std::move(frame));
+        },
+        [weak](const std::shared_ptr<Session>& session) {
+          if (auto core = weak.lock()) core->session_closed(session.get());
+        });
   } catch (...) {
     core_->transport.reset();
     core_->pool.reset();   // joins the idle workers
@@ -312,6 +400,7 @@ void Server::stop() {
     if (!was_running) return;
   }
   // Outside the lock: running handlers may still call add() (default server).
+  core_->cancel_all();        // running handlers hear that they should stop
   core_->transport->stop();   // no new requests; connections close
   core_->pool->stop();        // queued requests dropped, running handlers finish
 }

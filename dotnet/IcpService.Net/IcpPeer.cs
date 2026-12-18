@@ -29,4 +29,9 @@ public sealed record IcpPeer(string Peer, int TimeoutMs = IcpClient.DefaultTimeo
     /// <summary>Asynchronous <see cref="Call"/>: the result is ignored.</summary>
     public Task CallAsync(string method, params object?[] args) =>
         Icp.CallRawAsync(Peer, method, Codec.PackArgs(args), TimeoutMs);
+
+    /// <summary>Cancellable <see cref="CallAsync{T}(string, object?[])"/>.</summary>
+    public async Task<T> CallAsync<T>(string method, CancellationToken cancellationToken, params object?[] args) =>
+        Codec.Unpack<T>(await Icp.CallRawAsync(Peer, method, Codec.PackArgs(args), TimeoutMs, cancellationToken)
+                            .ConfigureAwait(false), method);
 }

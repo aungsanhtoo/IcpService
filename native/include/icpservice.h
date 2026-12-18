@@ -55,6 +55,7 @@ typedef enum icp_status {
   ICP_ERR_AUTH         = 7,   /* wrong auth token                                      */
   ICP_ERR_STATE        = 8,   /* wrong state, e.g. register after start               */
   ICP_ERR_BUSY         = 9,   /* server overloaded: too many requests waiting; retry  */
+  ICP_ERR_CANCELLED    = 10,  /* the call was cancelled (icp_context_cancel, Phase 3)  */
   ICP_ERR_INTERNAL     = 99   /* unexpected failure inside the DLL                     */
 } icp_status;
 
@@ -369,6 +370,47 @@ ICP_API void icp_context_free(icp_context* context);
    thread is not handling a call. */
 ICP_API int icp_context_info(const icp_context* context, char* trace, size_t trace_size,
                              int* remaining_ms, int* hop);
+
+/* ---- cancellation (Phase 3) -----------------------------------------------------
+
+   A context can be cancelled. Every call still waiting in it then returns
+   ICP_ERR_CANCELLED at once (an asynchronous call: its callback gets it), later calls in
+   it fail with ICP_ERR_CANCELLED, and each server that runs one of its requests hears
+   of it: the request's own context is cancelled there, and so on down the chain.
+   Nothing is stopped by force: a handler sees the cancel with icp_context_cancelled or
+   icp_context_on_cancel and stops itself; whatever it replies afterwards is dropped.
+   A handler's context is also cancelled when its deadline passes, when its caller's
+   connection closes, and when its server stops. A request cancelled while it waits for
+   a worker never runs.
+   To cancel calls, make a context with icp_context_create, set it with icp_context_set
+   around the calls, and cancel it with icp_context_cancel. */
+
+/* A new context to cancel calls with; release it with icp_context_free. On a thread that
+   is handling a call it continues that call chain and is cancelled with it; otherwise it
+   starts a chain. timeout_ms (negative: none) sets a deadline for every call made in it,
+   no later than the chain's own. NULL only when out of memory. */
+ICP_API icp_context* icp_context_create(int timeout_ms);
+
+/* Cancels 'context', or the chain of this thread when it is NULL (a handler cancelling
+   the calls it made). Idempotent. ICP_ERR_STATE when context is NULL and the thread is
+   not handling a call. */
+ICP_API int icp_context_cancel(const icp_context* context);
+
+/* 1 when 'context' (NULL: this thread's chain) was cancelled or its deadline has passed,
+   else 0; 0 when context is NULL and the thread is not handling a call. */
+ICP_API int icp_context_cancelled(const icp_context* context);
+
+/* Called exactly once on a DLL callback thread: with cancelled = 1 when the context is
+   cancelled (at once if it already is), or with cancelled = 0 when it ends first: a
+   handler's context when its reply has been sent, a context from icp_context_create
+   when its last reference is freed. With a deadline, the context is cancelled when the
+   deadline passes. */
+typedef void (*icp_cancel_cb)(int cancelled, void* user_data);
+
+/* Registers on_cancel (required) for 'context', or for the chain of this thread when it
+   is NULL. ICP_ERR_STATE when context is NULL and the thread is not handling a call. */
+ICP_API int icp_context_on_cancel(const icp_context* context, icp_cancel_cb on_cancel,
+                                  void* user_data);
 
 #ifdef __cplusplus
 } /* extern "C" */

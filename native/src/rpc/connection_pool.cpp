@@ -48,7 +48,8 @@ std::shared_ptr<Client> ConnectionPool::try_get(const transport::Endpoint& peer)
 
 CallResult ConnectionPool::call(const transport::Endpoint& peer, std::string_view method,
                                 std::span<const std::uint8_t> request, std::chrono::milliseconds timeout,
-                                std::optional<protocol::Context> context) {
+                                std::optional<protocol::Context> context,
+                                std::shared_ptr<transport::CancelTarget> cancel) {
   try {
     const auto start = Clock::now();
     std::shared_ptr<Client> client = get(peer, timeout);
@@ -58,7 +59,7 @@ CallResult ConnectionPool::call(const transport::Endpoint& peer, std::string_vie
       timeout = std::max(timeout - used, std::chrono::milliseconds(0));
       if (context) context->dl_ms = timeout.count();
     }
-    return client->call(method, request, timeout, context);
+    return client->call(method, request, timeout, context, std::move(cancel));
   } catch (const TransportError& ex) {
     return CallResult{ex.status(), {}, ex.what(), {}, {}};
   } catch (const std::exception& ex) {

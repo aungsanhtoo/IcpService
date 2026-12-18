@@ -74,6 +74,12 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)] internal static partial void icp_context_free(nint context);
     [LibraryImport(Lib)]
     internal static partial int icp_context_info(nint context, byte* trace, nuint traceSize, int* remainingMs, int* hop);
+    [LibraryImport(Lib)] internal static partial nint icp_context_create(int timeoutMs);
+    [LibraryImport(Lib)] internal static partial int icp_context_cancel(nint context);
+    [LibraryImport(Lib)] internal static partial int icp_context_cancelled(nint context);
+    [LibraryImport(Lib)]
+    internal static partial int icp_context_on_cancel(nint context, delegate* unmanaged<int, nint, void> onCancel,
+                                                      nint userData);
 
     // Typed methods
     [LibraryImport(Lib)] internal static partial int icp_method_signature(MethodDescNative* desc, ulong* hash);

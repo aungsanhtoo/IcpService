@@ -57,6 +57,9 @@ class ChainTest(unittest.TestCase):
             except IcpError as ex:
                 cls.nested = (ex.status, time.perf_counter() - start)
                 raise
+            except asyncio.CancelledError:   # task 5: the deadline also cancels the handler
+                cls.nested = (Status.CANCELLED, time.perf_counter() - start)
+                raise
             finally:
                 cls.nested_done.set()
 
@@ -113,7 +116,7 @@ class ChainTest(unittest.TestCase):
         self.assertIn(ctx.exception.status, (Status.TIMEOUT, Status.REMOTE))   # whichever reply came first
         self.assertTrue(self.nested_done.wait(10))
         status, took = self.nested
-        self.assertEqual(status, Status.TIMEOUT)   # not the 2 s of Sleep
+        self.assertIn(status, (Status.TIMEOUT, Status.CANCELLED))   # not the 2 s of Sleep
         self.assertLess(took, 1.5)
 
     def test_loop_stops_after_eight_hops(self):

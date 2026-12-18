@@ -677,3 +677,62 @@ TEST(Wrapper, CallChain) {
     EXPECT_EQ(std::string(ex.what()), "Inspect \xE2\x86\x90 Detect: model not loaded");
   }
 }
+
+// ---- cancellation (Phase 3, task 5) -----------------------------------------------------
+
+TEST(Wrapper, Cancellation) {
+  EXPECT_FALSE(icp::CallChain::current().cancelled());
+  EXPECT_THROW(icp::CallChain().cancel(), icp::error);
+
+  icp::Server server("tcp://127.0.0.1:0");
+  std::atomic<bool> poll_saw{false}, callback_saw{false};
+  server.on("Poll", [&] {
+    const auto until = std::chrono::steady_clock::now() + 5s;
+    while (std::chrono::steady_clock::now() < until && !icp::CallChain::current().cancelled())
+      std::this_thread::sleep_for(5ms);
+    poll_saw = icp::CallChain::current().cancelled();
+    return 0;
+  });
+  server.on_async("Hold", [&](icp::Respond<int> respond) {
+    icp::CallChain::current().on_cancel([&, respond](bool cancelled) {
+      callback_saw = cancelled;
+      if (cancelled) respond.fail("cancelled");
+    });
+  });
+  server.start(4);
+  const std::string peer = server.endpoint();
+
+  auto chain = icp::CallChain::start();
+  EXPECT_FALSE(chain.cancelled());
+  EXPECT_EQ(chain.hop(), 0);
+  std::future<int> poll, hold;
+  {
+    icp::ChainScope in(chain);
+    poll = icp::call_async<int>(peer, "Poll");
+    hold = icp::call_async<int>(peer, "Hold");
+  }
+  std::this_thread::sleep_for(100ms);
+  const auto start = std::chrono::steady_clock::now();
+  chain.cancel();
+  for (auto* f : {&poll, &hold}) {
+    try {
+      f->get();
+      FAIL() << "no exception";
+    } catch (const icp::error& ex) {
+      EXPECT_EQ(ex.status(), ICP_ERR_CANCELLED) << ex.what();
+    }
+  }
+  EXPECT_LT(std::chrono::steady_clock::now() - start, 1s);
+  EXPECT_TRUE(chain.cancelled());
+  for (int i = 0; i < 200 && !(poll_saw && callback_saw); ++i) std::this_thread::sleep_for(10ms);
+  EXPECT_TRUE(poll_saw.load());
+  EXPECT_TRUE(callback_saw.load());
+
+  try {   // later calls in the chain fail at once
+    icp::ChainScope in(chain);
+    icp::call<int>(peer, "Poll");
+    FAIL() << "no exception";
+  } catch (const icp::error& ex) {
+    EXPECT_EQ(ex.status(), ICP_ERR_CANCELLED);
+  }
+}

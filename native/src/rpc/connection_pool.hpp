@@ -41,7 +41,8 @@ class ConnectionPool {
   // left after connecting.
   transport::CallResult call(const transport::Endpoint& peer, std::string_view method,
                              std::span<const std::uint8_t> request, std::chrono::milliseconds timeout,
-                             std::optional<protocol::Context> context = std::nullopt);
+                             std::optional<protocol::Context> context = std::nullopt,
+                             std::shared_ptr<transport::CancelTarget> cancel = nullptr);
 
   // An open connection to the peer, connecting if needed. Throws TransportError.
   std::shared_ptr<transport::Client> get(const transport::Endpoint& peer, std::chrono::milliseconds timeout);

@@ -39,7 +39,7 @@ msgpack::object_handle limited_unpack(std::span<const std::uint8_t> bytes) {
   return limited_unpack(bytes.data(), bytes.size(), offset);
 }
 
-bool known_type(std::uint8_t t) { return t >= 1 && t <= 6; }
+bool known_type(std::uint8_t t) { return t >= 1 && t <= 7; }
 
 bool has_method(FrameType t) { return t == FrameType::Request || t == FrameType::Event; }
 
@@ -70,6 +70,9 @@ Error check_rules(FrameType type, std::uint16_t flags, std::uint64_t request_id,
     case FrameType::Event:
     case FrameType::Heartbeat:
       if (request_id != 0) return Error::BadRequestId;
+      break;
+    case FrameType::Cancel:
+      if (request_id == 0) return Error::BadRequestId;
       break;
     case FrameType::Handshake:
       break;
@@ -248,12 +251,15 @@ Error decode(std::span<const std::uint8_t> bytes, Frame& out, std::uint32_t max_
 std::vector<std::uint8_t> encode_hello(const Hello& hello) {
   msgpack::sbuffer buf;
   msgpack::packer<msgpack::sbuffer> pk(buf);
-  pk.pack_map(hello.heartbeat_ms ? 4 : 3);
+  pk.pack_map(3 + (hello.heartbeat_ms ? 1 : 0) + (hello.cancel ? 1 : 0));
   pk.pack(std::string_view("v")); pk.pack(hello.version);
   pk.pack(std::string_view("token")); pk.pack(hello.token);
   pk.pack(std::string_view("name")); pk.pack(hello.name);
   if (hello.heartbeat_ms) {
     pk.pack(std::string_view("hb")); pk.pack(hello.heartbeat_ms);
+  }
+  if (hello.cancel) {
+    pk.pack(std::string_view("cancel")); pk.pack(true);
   }
   return {buf.data(), buf.data() + buf.size()};
 }
@@ -270,6 +276,7 @@ Error decode_hello(std::span<const std::uint8_t> payload, Hello& out) noexcept {
     if (const auto* t = find(obj, "token")) h.token = t->as<std::string>();
     if (const auto* n = find(obj, "name")) h.name = n->as<std::string>();
     if (const auto* hb = find(obj, "hb")) h.heartbeat_ms = hb->as<std::uint32_t>();
+    if (const auto* c = find(obj, "cancel")) h.cancel = c->type == msgpack::type::BOOLEAN && c->via.boolean;
     out = std::move(h);
     return Error::None;
   } catch (...) {

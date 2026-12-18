@@ -79,18 +79,28 @@ public sealed class IcpClient : IDisposable
     /// <summary>Asynchronous <see cref="Call"/>: the result is ignored.</summary>
     public Task CallAsync(string method, params object?[] args) => CallRawAsync(method, Codec.PackArgs(args), TimeoutMs);
 
+    /// <summary>Cancellable <see cref="CallAsync{T}(string, object?[])"/>: cancelling the token ends
+    /// the call with <see cref="OperationCanceledException"/> and tells the server.</summary>
+    public async Task<T> CallAsync<T>(string method, CancellationToken cancellationToken, params object?[] args) =>
+        Codec.Unpack<T>(await CallRawAsync(method, Codec.PackArgs(args), TimeoutMs, cancellationToken).ConfigureAwait(false),
+                        method);
+
     /// <summary>Asynchronous <see cref="CallRaw"/>: returns at once; the task gives the reply
     /// payload or fails with <see cref="IcpRemoteException"/> or <see cref="IcpException"/>.</summary>
-    public unsafe Task<byte[]> CallRawAsync(string method, ReadOnlySpan<byte> request, int timeoutMs = DefaultTimeoutMs)
+    public unsafe Task<byte[]> CallRawAsync(string method, ReadOnlySpan<byte> request, int timeoutMs = DefaultTimeoutMs,
+                                            CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(method);
+        if (cancellationToken.IsCancellationRequested) return Task.FromCanceled<byte[]>(cancellationToken);
         using var chain = IcpChain.EnterCall();
+        using var cancel = IcpChain.EnterCancellable(cancellationToken);
         fixed (byte* req = request)
         {
             byte* p = req;   // the DLL copies the request before it returns
             nuint len = (nuint)request.Length;
-            return AsyncCall.Start(userData =>
-                Native.icp_client_call_async(_handle, method, p, len, timeoutMs, AsyncCall.Callback, userData));
+            return cancel.Watch(AsyncCall.Start(userData =>
+                Native.icp_client_call_async(_handle, method, p, len, timeoutMs, AsyncCall.Callback, userData)),
+                cancellationToken);
         }
     }
 

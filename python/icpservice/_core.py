@@ -13,10 +13,10 @@ import inspect
 import itertools
 import threading
 import weakref
-from concurrent.futures import Future
-from dataclasses import dataclass
+from concurrent.futures import Future, InvalidStateError
+from dataclasses import dataclass, field
 from enum import IntEnum
-from typing import Callable, Sequence, Union
+from typing import Any, Callable, Sequence, Union
 
 from . import _native
 from ._native import as_bytes, last_error, lib, timeout_ms, utf8
@@ -40,6 +40,7 @@ class Status(IntEnum):
     AUTH = 7
     STATE = 8
     BUSY = 9
+    CANCELLED = 10
     INTERNAL = 99
 
 
@@ -284,7 +285,31 @@ def _defer_to_loop(awaitable, reply, chain: "_ChainRef | None") -> None:
             awaitable.close()
         lib().icp_reply_error(handle, utf8(_exception_text(ex)))
         return
+    if chain is not None:   # the task is cancelled with the request's chain
+        key = next(_cancel_keys)
+        with _cancel_lock:
+            _cancel_tasks[key] = future
+        if lib().icp_context_on_cancel(chain.ptr, _on_cancel, key) != 0:
+            with _cancel_lock:
+                _cancel_tasks.pop(key, None)
     future.add_done_callback(lambda f: _finish(handle, f))
+
+
+_cancel_lock = threading.Lock()
+_cancel_keys = itertools.count(1)
+_cancel_tasks: dict[int, Future] = {}   # running async handlers, by on_cancel user_data
+
+
+@_native.CANCEL_CB
+def _on_cancel(cancelled, user_data):
+    # Exactly once per registration, on a DLL callback thread.
+    with _cancel_lock:
+        future = _cancel_tasks.pop(user_data, None)
+    if future is not None and cancelled:
+        try:
+            future.cancel()   # cancels the handler's task on its event loop
+        except BaseException:  # noqa: BLE001 - nothing may escape into the DLL
+            pass
 
 
 @_native.HANDLER
@@ -373,6 +398,14 @@ class Chain:
     """Depth: 0 in the handler of a call from outside any handler, 1 one call deeper ..."""
     remaining: float | None
     """Seconds left before the chain's deadline when this was read; None: no deadline."""
+    _ref: "_ChainRef" = field(repr=False, compare=False, default=None)  # type: ignore[assignment]
+
+    @property
+    def cancelled(self) -> bool:
+        """True once the chain is cancelled: by its caller, because its deadline passed,
+        its caller's connection closed or its server is stopping. A synchronous handler
+        checks it and stops; an async handler's task is cancelled for it."""
+        return self._ref is not None and lib().icp_context_cancelled(self._ref.ptr) == 1
 
 
 def current_chain() -> Chain | None:
@@ -392,7 +425,7 @@ def current_chain() -> Chain | None:
     remaining, hop = ctypes.c_int(), ctypes.c_int()
     _check(lib().icp_context_info(ref.ptr, trace, len(trace), ctypes.byref(remaining), ctypes.byref(hop)))
     return Chain(trace.value.decode("utf-8", "replace"), hop.value,
-                 None if remaining.value < 0 else remaining.value / 1000)
+                 None if remaining.value < 0 else remaining.value / 1000, ref)
 
 
 # ---- handle lifetime ---------------------------------------------------------------------
@@ -597,38 +630,74 @@ def _on_async_result(status, data, length, user_data):
 
 def _start_async(start: Callable[[int], int]) -> Future:
     """Start an asynchronous call; ``start(user_data)`` calls icp_*_async and returns its
-    status. Every error, also one that stops the call from starting, comes from the future."""
-    future: Future = Future()
-    future.set_running_or_notify_cancel()   # a started call cannot be cancelled (Phase 3, task 5)
+    status. Every error, also one that stops the call from starting, comes from the future.
+
+    The call runs in a context of its own (icp_context_create, in the caller's chain):
+    ``future.cancel()`` (also cancelling an asyncio task that awaits it) cancels that
+    context, so the call ends and its server is told."""
+    future: Future = Future()   # left pending: cancel() works until the result is in
+    context = _ChainRef(lib().icp_context_create(-1) or 0)
+    if not context.ptr:
+        raise MemoryError("icp_context_create failed")
     key = next(_async_ids)
     with _async_lock:
         _async_calls[key] = future
+    previous = lib().icp_context_get()
+    lib().icp_context_set(context.ptr)
     try:
         status = start(key)
     except BaseException:
         with _async_lock:
             _async_calls.pop(key, None)
         raise
+    finally:
+        lib().icp_context_set(previous)
+        lib().icp_context_free(previous)
     if status != 0:
         with _async_lock:
             _async_calls.pop(key, None)
         future.set_exception(_error(status))
+        return future
+
+    def on_done(f: Future) -> None:
+        if f.cancelled():
+            with _async_lock:
+                _async_calls.pop(key, None)
+            lib().icp_context_cancel(context.ptr)
+
+    future.add_done_callback(on_done)   # keeps 'context' until the call ends
     return future
 
 
 def _then(future: Future, fn: Callable) -> Future:
     """A future with fn(result of future); exceptions pass through."""
-    out: Future = Future()
-    out.set_running_or_notify_cancel()
+    out: Future = Future()   # cancelling it cancels 'future'
 
     def done(f: Future) -> None:
+        if f.cancelled():
+            out.cancel()
+            return
         try:
-            out.set_result(fn(f.result()))
+            result = fn(f.result())
         except BaseException as ex:  # noqa: BLE001
-            out.set_exception(ex)
+            _settle(out, ex)
+            return
+        _settle(out, None, result)
 
     future.add_done_callback(done)
+    out.add_done_callback(lambda o: future.cancel() if o.cancelled() else None)
     return out
+
+
+def _settle(future: Future, ex: BaseException | None, result: Any = None) -> None:
+    """Complete 'future' unless it was cancelled meanwhile."""
+    try:
+        if ex is None:
+            future.set_result(result)
+        else:
+            future.set_exception(ex)
+    except InvalidStateError:   # cancelled
+        pass
 
 
 class Client:

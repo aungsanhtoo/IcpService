@@ -52,6 +52,15 @@ struct icp_context {
   std::shared_ptr<icp::rpc::CallScope> scope;
 };
 
+namespace {
+
+// 'context', or this thread's chain when it is NULL; nullptr when there is none.
+std::shared_ptr<icp::rpc::CallScope> scope_of(const icp_context* context) {
+  return context ? context->scope : icp::rpc::current_scope();
+}
+
+}  // namespace
+
 struct icp_client {
   struct State {
     State(icp::transport::Endpoint e, icp::transport::ClientOptions options)
@@ -197,7 +206,7 @@ int pool_call_async(const char* function, icp::rpc::ConnectionPool& pool, std::s
   const auto timeout = call->timeout;
   auto done = deliver_to(callbacks, on_result, user_data, call);
   if (auto client = pool.try_get(endpoint)) {
-    client->call_async(method, {req, req_len}, timeout, std::move(done), call->context);
+    client->call_async(method, {req, req_len}, timeout, std::move(done), call->context, call->parent);
     return ICP_OK;
   }
   auto job = [&pool, owner, destroyed, endpoint, timeout, done, call, name = std::string(method),
@@ -220,7 +229,7 @@ int pool_call_async(const char* function, icp::rpc::ConnectionPool& pool, std::s
                       std::chrono::milliseconds(0));
       context.dl_ms = left.count();
     }
-    client->call_async(name, request, left, std::move(done), context);
+    client->call_async(name, request, left, std::move(done), context, call->parent);
   };
   if (!callbacks->post(std::move(job))) return fail(ICP_ERR_STATE, std::string(function) + ": icp_shutdown was called");
   return ICP_OK;
@@ -393,7 +402,7 @@ ICP_API int icp_client_call(icp_client* client, const char* method, const uint8_
 
     auto& state = *client->state;
     const auto call = icp::rpc::prepare_call(method, std::chrono::milliseconds(timeout_ms));
-    auto result = state.pool.call(state.endpoint, method, {req, req_len}, call.timeout, call.context);
+    auto result = state.pool.call(state.endpoint, method, {req, req_len}, call.timeout, call.context, call.parent);
     icp::rpc::record_result(call, result.status, result.error, result.message, result.chain);
     if (result.status != ICP_OK) return fail(result.status, std::move(result.error));
     if (!result.payload.empty()) {
@@ -474,7 +483,7 @@ ICP_API int icp_call(const char* peer, const char* method, const uint8_t* req, s
       pool = g.pool.get();   // never destroyed: safe to use outside the lock
     }
     const auto call = icp::rpc::prepare_call(method, std::chrono::milliseconds(timeout_ms));
-    auto result = pool->call(endpoint, method, {req, req_len}, call.timeout, call.context);
+    auto result = pool->call(endpoint, method, {req, req_len}, call.timeout, call.context, call.parent);
     icp::rpc::record_result(call, result.status, result.error, result.message, result.chain);
     if (result.status != ICP_OK) return fail(result.status, std::move(result.error));
     payload = std::move(result.payload);
@@ -652,6 +661,48 @@ ICP_API int icp_context_info(const icp_context* context, char* trace, size_t tra
       *remaining_ms = static_cast<int>(std::clamp<long long>(left, 0, INT_MAX));
     }
     if (hop) *hop = static_cast<int>(scope->hop);
+    return int{ICP_OK};
+  });
+}
+
+ICP_API icp_context* icp_context_create(int timeout_ms) {
+  try {
+    return new icp_context{icp::rpc::new_context(std::chrono::milliseconds(timeout_ms))};
+  } catch (...) {   // out of memory
+    return nullptr;
+  }
+}
+
+ICP_API int icp_context_cancel(const icp_context* context) {
+  return guarded([&] {
+    const auto scope = scope_of(context);
+    if (!scope) return fail(ICP_ERR_STATE, "icp_context_cancel: this thread is not handling a call");
+    scope->cancel();
+    return int{ICP_OK};
+  });
+}
+
+ICP_API int icp_context_cancelled(const icp_context* context) {
+  try {
+    const auto scope = scope_of(context);
+    return scope && scope->cancelled() ? 1 : 0;
+  } catch (...) {
+    return 0;
+  }
+}
+
+ICP_API int icp_context_on_cancel(const icp_context* context, icp_cancel_cb on_cancel, void* user_data) {
+  return guarded([&] {
+    if (!on_cancel) return fail(ICP_ERR_INVALID_ARG, "icp_context_on_cancel: on_cancel is NULL");
+    const auto scope = scope_of(context);
+    if (!scope) return fail(ICP_ERR_STATE, "icp_context_on_cancel: this thread is not handling a call");
+    // Cancelling runs on any thread, I/O threads included: the callback runs on a DLL
+    // callback thread instead.
+    scope->on_cancel([on_cancel, user_data](bool cancelled) {
+      auto job = [on_cancel, user_data, cancelled] { on_cancel(cancelled ? 1 : 0, user_data); };
+      auto* callbacks = callback_pool();
+      if (!callbacks || !callbacks->post(job)) job();
+    });
     return int{ICP_OK};
   });
 }

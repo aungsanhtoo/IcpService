@@ -62,9 +62,12 @@ class Client : public std::enable_shared_from_this<Client> {
   ~Client();
 
   // Blocking call. Never throws; errors are reported in the result.
+  // 'cancel' (optional): cancelling it ends the call with ICP_ERR_CANCELLED and, if the
+  // server announced it, tells the server to stop the request.
   CallResult call(std::string_view method, std::span<const std::uint8_t> request,
                   std::chrono::milliseconds timeout,
-                  const std::optional<protocol::Context>& context = std::nullopt);
+                  const std::optional<protocol::Context>& context = std::nullopt,
+                  std::shared_ptr<CancelTarget> cancel = nullptr);
 
   // Completion of an asynchronous call. Runs exactly once: on an I/O thread (reply,
   // timeout), on the thread that closes the client, or on the calling thread when the
@@ -74,7 +77,11 @@ class Client : public std::enable_shared_from_this<Client> {
   // Asynchronous call; 'done' receives the result. Never throws.
   void call_async(std::string_view method, std::span<const std::uint8_t> request,
                   std::chrono::milliseconds timeout, Completion done,
-                  const std::optional<protocol::Context>& context = std::nullopt);
+                  const std::optional<protocol::Context>& context = std::nullopt,
+                  std::shared_ptr<CancelTarget> cancel = nullptr);
+
+  // True when the server announced that it understands Cancel frames.
+  bool server_cancels() const;
 
   // One-way call: no reply. Returns ICP_OK once queued, or an error status.
   int notify(std::string_view method, std::span<const std::uint8_t> request, std::string* error = nullptr,
@@ -93,12 +100,20 @@ class Client : public std::enable_shared_from_this<Client> {
   struct Pending {
     Completion done;
     std::shared_ptr<Timer> timer;   // asynchronous calls with a timeout only
+    std::string method;
+    std::shared_ptr<CancelTarget> target;   // calls made in a cancellable chain
+    std::uint64_t token = 0;                // the canceller registered with 'target'
   };
+  // Stops the timer and unregisters the canceller of a call taken out of pending_.
+  static void release(Pending& pending);
+  // The call was cancelled: completes it with ICP_ERR_CANCELLED and tells the server.
+  void cancel_call(std::uint64_t id);
 
   // Registers and sends request 'id'. Returns false after completing 'done' with the
   // error that stopped it.
   bool start(std::uint64_t id, std::string_view method, std::span<const std::uint8_t> request, Completion& done,
-             const std::optional<protocol::Context>& context, std::shared_ptr<Timer> timer = nullptr);
+             const std::optional<protocol::Context>& context, std::shared_ptr<Timer> timer,
+             const std::shared_ptr<CancelTarget>& cancel);
   void on_timeout(std::uint64_t id, const std::string& method, std::chrono::milliseconds timeout);
   static void cancel(const std::shared_ptr<Timer>& timer);
 
@@ -124,6 +139,7 @@ class Client : public std::enable_shared_from_this<Client> {
   std::shared_ptr<Promise> handshake_;   // until the handshake reply arrives
   bool closed_ = false;
   std::string close_reason_;
+  bool server_cancels_ = false;          // from the handshake reply
 
   Heartbeat heartbeat_;                   // fixed at connect
   std::shared_ptr<Timer> heartbeat_timer_;   // set once, before connect returns
