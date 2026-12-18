@@ -23,7 +23,11 @@ class TransportError : public std::runtime_error {
 struct CallResult {
   int status = ICP_OK;
   std::vector<std::uint8_t> payload;
-  std::string error;
+  std::string error;                  // the text shown to the caller
+  // Errors from a handler (call chaining): the text without the chain, and the methods
+  // the error came through, outermost first. Empty for other errors.
+  std::string message;
+  std::vector<std::string> chain;
 };
 
 // True for the codes a peer may legitimately send in an Error frame.

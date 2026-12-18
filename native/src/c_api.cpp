@@ -9,6 +9,7 @@
 #include "icpservice.h"
 
 #include "protocol/frame.hpp"
+#include "rpc/call_context.hpp"
 #include "rpc/connection_pool.hpp"
 #include "rpc/server.hpp"
 #include "rpc/signature.hpp"
@@ -18,6 +19,7 @@
 #include "transport/errors.hpp"
 
 #include <algorithm>
+#include <climits>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -45,6 +47,11 @@ struct icp_server {
 // closed (by the server, the network or a missing heartbeat) is opened again by the next
 // call, as for icp_call. The state is shared with asynchronous calls that are still
 // connecting, so destroying the handle never waits for them.
+// The call chain a thread is in (icp_context_get); shares the scope of the request.
+struct icp_context {
+  std::shared_ptr<icp::rpc::CallScope> scope;
+};
+
 struct icp_client {
   struct State {
     State(icp::transport::Endpoint e, icp::transport::ClientOptions options)
@@ -147,12 +154,15 @@ icp::rpc::WorkerPool* callback_pool() {
 
 // Completion of an asynchronous call: runs on_result on a callback thread, with the
 // error text in icp_last_error(). Once the pool has stopped (icp_shutdown), on the
-// thread that completes the call.
+// thread that completes the call. The callback runs in the call chain of the code that
+// started the call, so the calls it makes continue that chain.
 icp::transport::Client::Completion deliver_to(icp::rpc::WorkerPool* pool, icp_result_cb on_result,
-                                              void* user_data) {
-  return [pool, on_result, user_data](icp::transport::CallResult&& result) {
-    auto job = [on_result, user_data, r = std::make_shared<icp::transport::CallResult>(std::move(result))] {
+                                              void* user_data, std::shared_ptr<const icp::rpc::OutgoingCall> call) {
+  return [pool, on_result, user_data, call](icp::transport::CallResult&& result) {
+    auto job = [on_result, user_data, call, r = std::make_shared<icp::transport::CallResult>(std::move(result))] {
+      icp::rpc::ScopeGuard scope(call->parent);
       try {
+        icp::rpc::record_result(*call, r->status, r->error, r->message, r->chain);
         g_last_error = r->status == ICP_OK ? std::string() : r->error;
       } catch (...) {
       }
@@ -179,31 +189,38 @@ icp::transport::Endpoint resolve_peer(const char* peer) {
 // until the job has run; 'destroyed' (optional) stops a job whose client handle is gone.
 int pool_call_async(const char* function, icp::rpc::ConnectionPool& pool, std::shared_ptr<void> owner,
                     const std::atomic<bool>* destroyed, const icp::transport::Endpoint& endpoint,
-                    const char* method, const uint8_t* req, size_t req_len, std::chrono::milliseconds timeout,
-                    icp::transport::Client::Completion done, icp::rpc::WorkerPool* callbacks) {
+                    const char* method, const uint8_t* req, size_t req_len, int timeout_ms,
+                    icp_result_cb on_result, void* user_data, icp::rpc::WorkerPool* callbacks) {
   using icp::transport::CallResult;
+  auto call = std::make_shared<const icp::rpc::OutgoingCall>(
+      icp::rpc::prepare_call(method, std::chrono::milliseconds(timeout_ms)));
+  const auto timeout = call->timeout;
+  auto done = deliver_to(callbacks, on_result, user_data, call);
   if (auto client = pool.try_get(endpoint)) {
-    client->call_async(method, {req, req_len}, timeout, std::move(done));
+    client->call_async(method, {req, req_len}, timeout, std::move(done), call->context);
     return ICP_OK;
   }
-  auto job = [&pool, owner, destroyed, endpoint, timeout, done, name = std::string(method),
+  auto job = [&pool, owner, destroyed, endpoint, timeout, done, call, name = std::string(method),
               request = std::vector<uint8_t>(req, req + req_len)]() mutable {
-    if (destroyed && *destroyed) return done(CallResult{ICP_ERR_DISCONNECTED, {}, "the client was destroyed"});
+    if (destroyed && *destroyed) return done(CallResult{ICP_ERR_DISCONNECTED, {}, "the client was destroyed", {}, {}});
     const auto start = std::chrono::steady_clock::now();
     std::shared_ptr<icp::transport::Client> client;
     try {
       client = pool.get(endpoint, timeout);
     } catch (const icp::transport::TransportError& ex) {
-      return done(CallResult{ex.status(), {}, ex.what()});
+      return done(CallResult{ex.status(), {}, ex.what(), {}, {}});
     } catch (const std::exception& ex) {
-      return done(CallResult{ICP_ERR_INTERNAL, {}, ex.what()});
+      return done(CallResult{ICP_ERR_INTERNAL, {}, ex.what(), {}, {}});
     }
     auto left = timeout;
-    if (timeout.count() >= 0)
+    auto context = call->context;
+    if (timeout.count() >= 0) {
       left = std::max(timeout - std::chrono::duration_cast<std::chrono::milliseconds>(
                                     std::chrono::steady_clock::now() - start),
                       std::chrono::milliseconds(0));
-    client->call_async(name, request, left, std::move(done));
+      context.dl_ms = left.count();
+    }
+    client->call_async(name, request, left, std::move(done), context);
   };
   if (!callbacks->post(std::move(job))) return fail(ICP_ERR_STATE, std::string(function) + ": icp_shutdown was called");
   return ICP_OK;
@@ -375,7 +392,9 @@ ICP_API int icp_client_call(icp_client* client, const char* method, const uint8_
     if (const int rc = check_request("icp_client_call", method, req, req_len); rc != ICP_OK) return rc;
 
     auto& state = *client->state;
-    auto result = state.pool.call(state.endpoint, method, {req, req_len}, std::chrono::milliseconds(timeout_ms));
+    const auto call = icp::rpc::prepare_call(method, std::chrono::milliseconds(timeout_ms));
+    auto result = state.pool.call(state.endpoint, method, {req, req_len}, call.timeout, call.context);
+    icp::rpc::record_result(call, result.status, result.error, result.message, result.chain);
     if (result.status != ICP_OK) return fail(result.status, std::move(result.error));
     if (!result.payload.empty()) {
       auto* buf = static_cast<uint8_t*>(std::malloc(result.payload.size()));
@@ -398,8 +417,7 @@ ICP_API int icp_client_call_async(icp_client* client, const char* method, const 
     if (!callbacks) return fail(ICP_ERR_STATE, "icp_client_call_async: icp_shutdown was called");
     const auto& state = client->state;
     return pool_call_async("icp_client_call_async", state->pool, state, &state->destroyed, state->endpoint, method,
-                           req, req_len, std::chrono::milliseconds(timeout_ms),
-                           deliver_to(callbacks, on_result, user_data), callbacks);
+                           req, req_len, timeout_ms, on_result, user_data, callbacks);
   });
 }
 
@@ -409,7 +427,9 @@ ICP_API int icp_client_notify(icp_client* client, const char* method, const uint
     if (const int rc = check_request("icp_client_notify", method, req, req_len); rc != ICP_OK) return rc;
     std::string error;
     auto& state = *client->state;
-    const int rc = state.pool.get(state.endpoint, client->connect_timeout)->notify(method, {req, req_len}, &error);
+    const auto call = icp::rpc::prepare_call(method, std::chrono::milliseconds(-1));
+    const int rc =
+        state.pool.get(state.endpoint, client->connect_timeout)->notify(method, {req, req_len}, &error, call.context);
     return rc == ICP_OK ? rc : fail(rc, std::move(error));
   });
 }
@@ -453,7 +473,9 @@ ICP_API int icp_call(const char* peer, const char* method, const uint8_t* req, s
       if (!g.pool) g.pool = std::make_unique<icp::rpc::ConnectionPool>();
       pool = g.pool.get();   // never destroyed: safe to use outside the lock
     }
-    auto result = pool->call(endpoint, method, {req, req_len}, std::chrono::milliseconds(timeout_ms));
+    const auto call = icp::rpc::prepare_call(method, std::chrono::milliseconds(timeout_ms));
+    auto result = pool->call(endpoint, method, {req, req_len}, call.timeout, call.context);
+    icp::rpc::record_result(call, result.status, result.error, result.message, result.chain);
     if (result.status != ICP_OK) return fail(result.status, std::move(result.error));
     payload = std::move(result.payload);
     return int{ICP_OK};
@@ -481,9 +503,8 @@ ICP_API int icp_call_async(const char* peer, const char* method, const uint8_t* 
       if (!g.pool) g.pool = std::make_unique<icp::rpc::ConnectionPool>();
       pool = g.pool.get();   // never destroyed
     }
-    return pool_call_async("icp_call_async", *pool, nullptr, nullptr, endpoint, method, req, req_len,
-                           std::chrono::milliseconds(timeout_ms), deliver_to(callbacks, on_result, user_data),
-                           callbacks);
+    return pool_call_async("icp_call_async", *pool, nullptr, nullptr, endpoint, method, req, req_len, timeout_ms,
+                           on_result, user_data, callbacks);
   });
 }
 
@@ -590,6 +611,48 @@ ICP_API int icp_serve_typed(const icp_method_desc* desc, icp_handler fn, void* u
     auto typed = icp::rpc::describe(*desc, true);
     std::string name = typed.method;
     return serve(icp::rpc::Method{std::move(name), fn, user_data, std::move(typed)});
+  });
+}
+
+// ---- call chaining (Phase 3) ----------------------------------------------------
+
+ICP_API icp_context* icp_context_get(void) {
+  try {
+    auto scope = icp::rpc::current_scope();
+    return scope ? new icp_context{std::move(scope)} : nullptr;
+  } catch (...) {   // out of memory
+    return nullptr;
+  }
+}
+
+ICP_API void icp_context_set(const icp_context* context) {
+  icp::rpc::set_current_scope(context ? context->scope : nullptr);
+}
+
+ICP_API void icp_context_free(icp_context* context) { delete context; }
+
+ICP_API int icp_context_info(const icp_context* context, char* trace, size_t trace_size, int* remaining_ms,
+                             int* hop) {
+  return guarded([&] {
+    if (trace && trace_size) *trace = '\0';
+    if (remaining_ms) *remaining_ms = -1;
+    if (hop) *hop = 0;
+    if (trace && !trace_size) return fail(ICP_ERR_INVALID_ARG, "icp_context_info: trace_size is 0");
+    const auto scope = context ? context->scope : icp::rpc::current_scope();
+    if (!scope) return fail(ICP_ERR_STATE, "icp_context_info: this thread is not handling a call");
+    if (trace) {
+      const std::size_t n = std::min(scope->trace.size(), trace_size - 1);
+      std::memcpy(trace, scope->trace.data(), n);
+      trace[n] = '\0';
+    }
+    if (remaining_ms && scope->deadline) {
+      const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(*scope->deadline -
+                                                                              std::chrono::steady_clock::now())
+                            .count();
+      *remaining_ms = static_cast<int>(std::clamp<long long>(left, 0, INT_MAX));
+    }
+    if (hop) *hop = static_cast<int>(scope->hop);
+    return int{ICP_OK};
   });
 }
 

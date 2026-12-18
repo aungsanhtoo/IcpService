@@ -73,6 +73,7 @@ from __future__ import annotations
 
 from ._core import (
     DEFAULT_TIMEOUT,
+    Chain,
     Client,
     Direction,
     Handler,
@@ -88,6 +89,7 @@ from ._core import (
     call_raw,
     call_raw_async,
     configure,
+    current_chain,
     listen,
     listen_endpoint,
     serve_raw,
@@ -106,6 +108,7 @@ __all__ = [
     "DEFAULT_TIMEOUT", "Client", "InOut", "Method", "Out", "Peer", "acall", "call", "call_async", "call_raw_async", "f64", "i32", "i64", "interface", "method", "proxy",
     "pack", "serve", "struct", "u64", "unpack", "Direction", "Handler", "IcpError", "LogLevel", "MethodDescription",
     "Param", "PassMode", "RemoteError", "Server", "Status", "Type", "call_raw", "configure", "last_error",
+    "Chain", "current_chain",
     "library_path", "listen", "listen_endpoint", "serve_raw", "set_event_loop", "set_heartbeat", "set_logger", "shutdown",
     "version",
 ]

@@ -2,6 +2,7 @@
 
 #include "client.hpp"
 
+#include "rpc/call_context.hpp"
 #include "transport/pipe.hpp"
 
 #include <asio/connect.hpp>
@@ -40,12 +41,17 @@ CallResult error_result(int status, std::string message) {
   return r;
 }
 
-// Turns an Error frame payload into a result; unknown codes become ICP_ERR_REMOTE.
+// Turns an Error frame payload into a result; unknown codes become ICP_ERR_REMOTE. An
+// error that came through a chain of handlers shows it: "Inspect <- Detect: message".
 CallResult from_error_frame(const Frame& frame) {
   protocol::ErrorInfo info;
   if (protocol::decode_error(frame.payload, info) != protocol::Error::None)
     return error_result(ICP_ERR_PROTOCOL, "malformed error reply");
-  return error_result(is_known_status(info.code) ? info.code : ICP_ERR_REMOTE, info.message);
+  CallResult r = error_result(is_known_status(info.code) ? info.code : ICP_ERR_REMOTE,
+                              rpc::render_error(info.message, info.chain));
+  r.message = std::move(info.message);
+  r.chain = std::move(info.chain);
+  return r;
 }
 
 }  // namespace
@@ -387,11 +393,13 @@ void Client::cancel(const std::shared_ptr<Timer>& timer) {
   asio::post(timer->get_executor(), [timer] { timer->cancel(); });
 }
 
-int Client::notify(std::string_view method, std::span<const std::uint8_t> request, std::string* error) {
+int Client::notify(std::string_view method, std::span<const std::uint8_t> request, std::string* error,
+                   const std::optional<protocol::Context>& context) {
   Frame frame;
   frame.type = FrameType::Request;
   frame.flags = protocol::FrameFlags::NoReply;
   frame.method = std::string(method);
+  frame.context = context;
   frame.payload.assign(request.begin(), request.end());
   {
     std::lock_guard lock(mutex_);

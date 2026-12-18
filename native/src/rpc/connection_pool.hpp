@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -36,8 +37,11 @@ class ConnectionPool {
 
   // Connect (if needed) and call within one timeout covering both; negative waits
   // without limit. Never throws.
+  // 'context' (call chaining) is sent with the call; its deadline is set to the time
+  // left after connecting.
   transport::CallResult call(const transport::Endpoint& peer, std::string_view method,
-                             std::span<const std::uint8_t> request, std::chrono::milliseconds timeout);
+                             std::span<const std::uint8_t> request, std::chrono::milliseconds timeout,
+                             std::optional<protocol::Context> context = std::nullopt);
 
   // An open connection to the peer, connecting if needed. Throws TransportError.
   std::shared_ptr<transport::Client> get(const transport::Endpoint& peer, std::chrono::milliseconds timeout);

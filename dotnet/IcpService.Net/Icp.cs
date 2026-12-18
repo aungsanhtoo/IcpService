@@ -92,6 +92,7 @@ public static unsafe class Icp
     {
         ArgumentNullException.ThrowIfNull(peer);
         ArgumentNullException.ThrowIfNull(method);
+        using var chain = IcpChain.EnterCall();
         fixed (byte* req = request)
         {
             byte* p = req;   // the DLL copies the request before it returns
@@ -123,6 +124,7 @@ public static unsafe class Icp
         t_result = null;
         t_error = null;
         int status;
+        using (IcpChain.EnterCall())
         fixed (byte* req = request)
             status = Native.icp_call(peer, method, req, (nuint)request.Length, timeoutMs, &OnResult, 0);
         byte[]? result = t_result;

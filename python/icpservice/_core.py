@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import contextvars
 import ctypes
 import inspect
 import itertools
@@ -245,7 +246,9 @@ def _event_loop() -> asyncio.AbstractEventLoop:
         return _own_loop
 
 
-async def _await(awaitable):
+async def _await(awaitable, chain: "_ChainRef | None"):
+    if chain is not None:
+        _chain.set(chain)   # this task's own context: the handler's awaits keep it
     return await awaitable
 
 
@@ -267,7 +270,7 @@ def _finish(deferred: int, future) -> None:
         lib().icp_reply_error(deferred, utf8(_exception_text(ex)))
 
 
-def _defer_to_loop(awaitable, reply) -> None:
+def _defer_to_loop(awaitable, reply, chain: "_ChainRef | None") -> None:
     deferred = ctypes.c_void_p()
     if lib().icp_reply_defer(reply, ctypes.byref(deferred)) != 0:
         if inspect.iscoroutine(awaitable):
@@ -275,7 +278,7 @@ def _defer_to_loop(awaitable, reply) -> None:
         raise IcpError(Status.INTERNAL, last_error())
     handle = deferred.value
     try:
-        future = asyncio.run_coroutine_threadsafe(_await(awaitable), _event_loop())
+        future = asyncio.run_coroutine_threadsafe(_await(awaitable, chain), _event_loop())
     except BaseException as ex:  # noqa: BLE001 - e.g. the loop is closed
         if inspect.iscoroutine(awaitable):
             awaitable.close()
@@ -291,12 +294,15 @@ def _on_request(req, length, reply, user_data):
         handler, server_id = _handlers[user_data]
         previous = getattr(_tls, "server", 0)
         _tls.server = server_id
+        chain = _ChainRef.of_thread()
+        token = _chain.set(chain)
         try:
             result = handler(ctypes.string_at(req, length) if length else b"")
         finally:
+            _chain.reset(token)
             _tls.server = previous
         if inspect.isawaitable(result):
-            _defer_to_loop(result, reply)
+            _defer_to_loop(result, reply, chain)
             return 0
         if result:
             data = as_bytes(result)
@@ -309,6 +315,84 @@ def _on_request(req, length, reply, user_data):
         except BaseException:  # noqa: BLE001
             pass
         return 0
+
+
+# ---- call chaining (Phase 3) -------------------------------------------------------------
+
+
+class _ChainRef:
+    """A reference to a call chain of the library (icp_context_get), freed with the object."""
+
+    __slots__ = ("ptr",)
+
+    def __init__(self, ptr: int):
+        self.ptr = ptr
+
+    @staticmethod
+    def of_thread() -> "_ChainRef | None":
+        ptr = lib().icp_context_get()
+        return _ChainRef(ptr) if ptr else None
+
+    def __del__(self) -> None:
+        try:
+            lib().icp_context_free(self.ptr)
+        except BaseException:  # noqa: BLE001 - e.g. at interpreter exit
+            pass
+
+
+# The chain of the running handler; flows into the tasks it starts, like any ContextVar.
+_chain: contextvars.ContextVar[_ChainRef | None] = contextvars.ContextVar("icp_chain", default=None)
+
+
+class _InChain:
+    """Around a native call: the chain of the calling code becomes the library's chain of
+    this thread, which differs after an await (asyncio) or on a thread the code started."""
+
+    __slots__ = ("previous", "active")
+
+    def __enter__(self) -> None:
+        chain = _chain.get()
+        self.active = chain is not None
+        if self.active:
+            self.previous = lib().icp_context_get()
+            lib().icp_context_set(chain.ptr)   # the library keeps its own reference
+
+    def __exit__(self, *exc) -> None:
+        if self.active:
+            lib().icp_context_set(self.previous)
+            lib().icp_context_free(self.previous)
+
+
+@dataclass(frozen=True)
+class Chain:
+    """Where the running handler is in a call chain (see current_chain)."""
+
+    trace: str
+    """Trace ID made by the first call of the chain."""
+    hop: int
+    """Depth: 0 in the handler of a call from outside any handler, 1 one call deeper ..."""
+    remaining: float | None
+    """Seconds left before the chain's deadline when this was read; None: no deadline."""
+
+
+def current_chain() -> Chain | None:
+    """The call chain of the running handler, or None outside handlers.
+
+    A handler's calls continue its chain on their own: same trace ID, one hop deeper, and
+    a timeout cut to the time left. A call deeper than 8 hops raises IcpError (STATE); a
+    call when no time is left raises IcpError (TIMEOUT) at once. The chain flows into
+    tasks and threads started with the handler's context (asyncio tasks,
+    contextvars.copy_context().run), and an error the handler passes on shows where it
+    came from: "Inspect \u2190 Detect: model not loaded"."""
+    chain = _chain.get()
+    ref = chain if chain is not None else _ChainRef.of_thread()
+    if ref is None:
+        return None
+    trace = ctypes.create_string_buffer(128)
+    remaining, hop = ctypes.c_int(), ctypes.c_int()
+    _check(lib().icp_context_info(ref.ptr, trace, len(trace), ctypes.byref(remaining), ctypes.byref(hop)))
+    return Chain(trace.value.decode("utf-8", "replace"), hop.value,
+                 None if remaining.value < 0 else remaining.value / 1000)
 
 
 # ---- handle lifetime ---------------------------------------------------------------------
@@ -572,8 +656,9 @@ class Client:
         ms = timeout_ms(self.timeout if timeout is ... else timeout)
         ptr = self._handle.acquire()
         try:
-            status = lib().icp_client_call(ptr, utf8(method), data, len(data), ctypes.byref(resp),
-                                           ctypes.byref(length), ms)
+            with _InChain():
+                status = lib().icp_client_call(ptr, utf8(method), data, len(data), ctypes.byref(resp),
+                                               ctypes.byref(length), ms)
             if status != 0:
                 raise _error(status)
         finally:
@@ -599,8 +684,9 @@ class Client:
         ms = timeout_ms(self.timeout if timeout is ... else timeout)
         ptr = self._handle.acquire()
         try:
-            return _start_async(lambda key: lib().icp_client_call_async(ptr, utf8(method), data, len(data), ms,
-                                                                        _on_async_result, key))
+            with _InChain():
+                return _start_async(lambda key: lib().icp_client_call_async(ptr, utf8(method), data, len(data),
+                                                                            ms, _on_async_result, key))
         finally:
             self._handle.release()
 
@@ -621,7 +707,8 @@ class Client:
         data = as_bytes(request)
         ptr = self._handle.acquire()
         try:
-            _check(lib().icp_client_notify(ptr, utf8(method), data, len(data)))
+            with _InChain():
+                _check(lib().icp_client_notify(ptr, utf8(method), data, len(data)))
         finally:
             self._handle.release()
 
@@ -673,7 +760,8 @@ def call_raw(peer: str, method: str, request: bytes | bytearray | memoryview = b
     data = as_bytes(request)
     _tls.result = None
     _tls.error = None
-    status = lib().icp_call(utf8(peer), utf8(method), data, len(data), timeout_ms(timeout), _on_result, None)
+    with _InChain():
+        status = lib().icp_call(utf8(peer), utf8(method), data, len(data), timeout_ms(timeout), _on_result, None)
     result, error = _tls.result, _tls.error
     _tls.result = _tls.error = None
     if status != 0:
@@ -687,8 +775,9 @@ def call_raw_async(peer: str, method: str, request: bytes | bytearray | memoryvi
     once. A peer without an open connection is connected on a library thread."""
     data = as_bytes(request)
     ms = timeout_ms(timeout)
-    return _start_async(lambda key: lib().icp_call_async(utf8(peer), utf8(method), data, len(data), ms,
-                                                         _on_async_result, key))
+    with _InChain():
+        return _start_async(lambda key: lib().icp_call_async(utf8(peer), utf8(method), data, len(data), ms,
+                                                             _on_async_result, key))
 
 
 _default_server_used = False

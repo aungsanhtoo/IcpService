@@ -30,7 +30,7 @@ Frame error_frame(std::uint64_t request_id, int code, std::string message) {
   Frame f;
   f.type = FrameType::Error;
   f.request_id = request_id;
-  f.payload = protocol::encode_error({code, std::move(message)});
+  f.payload = protocol::encode_error({code, std::move(message), {}});
   return f;
 }
 

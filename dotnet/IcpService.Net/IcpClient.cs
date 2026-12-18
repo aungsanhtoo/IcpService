@@ -57,6 +57,7 @@ public sealed class IcpClient : IDisposable
         byte* resp = null;
         nuint respLen = 0;
         int status;
+        using (IcpChain.EnterCall())
         fixed (byte* req = request)
             status = Native.icp_client_call(_handle, method, req, (nuint)request.Length, &resp, &respLen, timeoutMs);
         if (status != 0) throw IcpException.From(status);
@@ -83,6 +84,7 @@ public sealed class IcpClient : IDisposable
     public unsafe Task<byte[]> CallRawAsync(string method, ReadOnlySpan<byte> request, int timeoutMs = DefaultTimeoutMs)
     {
         ArgumentNullException.ThrowIfNull(method);
+        using var chain = IcpChain.EnterCall();
         fixed (byte* req = request)
         {
             byte* p = req;   // the DLL copies the request before it returns
@@ -96,6 +98,7 @@ public sealed class IcpClient : IDisposable
     public unsafe void NotifyRaw(string method, ReadOnlySpan<byte> request)
     {
         ArgumentNullException.ThrowIfNull(method);
+        using (IcpChain.EnterCall())
         fixed (byte* req = request)
             IcpException.Check(Native.icp_client_notify(_handle, method, req, (nuint)request.Length));
     }

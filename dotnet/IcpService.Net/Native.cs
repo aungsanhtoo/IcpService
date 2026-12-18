@@ -5,7 +5,7 @@ using System.Runtime.InteropServices;
 namespace IcpService;
 
 /// <summary>
-/// Raw imports from icpservice.dll (source-generated P/Invoke): all 25 functions of
+/// Raw imports from icpservice.dll (source-generated P/Invoke): the functions of
 /// icpservice.h. Only the binding uses these; applications use <see cref="Icp"/>,
 /// <see cref="IcpServer"/> and <see cref="IcpClient"/>.
 /// </summary>
@@ -67,6 +67,13 @@ internal static unsafe partial class Native
     internal static partial int icp_configure(string configPath);
     [LibraryImport(Lib)] internal static partial void icp_shutdown();
     [LibraryImport(Lib)] internal static partial int icp_set_heartbeat(int intervalMs, int timeoutMs);
+
+    // Call chaining
+    [LibraryImport(Lib)] internal static partial nint icp_context_get();
+    [LibraryImport(Lib)] internal static partial void icp_context_set(nint context);
+    [LibraryImport(Lib)] internal static partial void icp_context_free(nint context);
+    [LibraryImport(Lib)]
+    internal static partial int icp_context_info(nint context, byte* trace, nuint traceSize, int* remainingMs, int* hop);
 
     // Typed methods
     [LibraryImport(Lib)] internal static partial int icp_method_signature(MethodDescNative* desc, ulong* hash);

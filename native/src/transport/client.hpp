@@ -77,7 +77,8 @@ class Client : public std::enable_shared_from_this<Client> {
                   const std::optional<protocol::Context>& context = std::nullopt);
 
   // One-way call: no reply. Returns ICP_OK once queued, or an error status.
-  int notify(std::string_view method, std::span<const std::uint8_t> request, std::string* error = nullptr);
+  int notify(std::string_view method, std::span<const std::uint8_t> request, std::string* error = nullptr,
+             const std::optional<protocol::Context>& context = std::nullopt);
 
   // Closes the connection; waiting calls return ICP_ERR_DISCONNECTED. Idempotent.
   void close();

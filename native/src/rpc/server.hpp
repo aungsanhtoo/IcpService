@@ -22,6 +22,9 @@
 namespace icp::transport {
 class Session;
 }
+namespace icp::rpc {
+struct CallScope;
+}
 
 // The reply a handler writes with icp_reply_set or icp_reply_error. Defined here, in
 // the global namespace, because the C header declares it as an opaque struct.
@@ -47,6 +50,8 @@ struct icp_reply {
   std::shared_ptr<icp::transport::Session> owned_session;
   std::shared_ptr<void> keep_alive;
   std::string owned_method;
+  // The call chain of the request (trace, deadline, hop, errors of nested calls).
+  std::shared_ptr<icp::rpc::CallScope> scope;
 };
 
 namespace icp::rpc {

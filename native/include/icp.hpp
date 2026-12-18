@@ -47,6 +47,8 @@
 #include <msgpack.hpp>
 
 #include <atomic>
+#include <optional>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -1434,6 +1436,71 @@ inline std::string listen_endpoint() {
 // Defaults 1000 and 3000; set_heartbeat(0, 0) turns heartbeats off. Throws icp::error
 // for other values unless 0 < interval_ms < timeout_ms.
 inline void set_heartbeat(int interval_ms, int timeout_ms) { detail::check(icp_set_heartbeat(interval_ms, timeout_ms)); }
+
+// ---- call chaining (Phase 3) ---------------------------------------------------
+//
+// A handler's calls continue the chain of its request on their own: same trace ID, the
+// deadline that is left, one hop deeper (see icpservice.h). So do calls from call_then
+// callbacks. Code that continues on a thread of its own takes the chain along:
+//
+//   auto chain = icp::CallChain::current();
+//   std::thread([chain] { icp::ChainScope in(chain); icp::call<int>(...); }).detach();
+
+// The call chain a thread is in; empty when the thread is not handling a call.
+class CallChain {
+ public:
+  CallChain() = default;
+  static CallChain current() {
+    CallChain c;
+    if (icp_context* h = icp_context_get()) c.h_.reset(h, icp_context_free);
+    return c;
+  }
+
+  bool empty() const noexcept { return !h_; }
+  explicit operator bool() const noexcept { return !empty(); }
+
+  // Trace ID made by the first call of the chain; "" when empty.
+  std::string trace() const { return info().trace; }
+  // Depth: 0 in the handler of a call from outside any handler.
+  int hop() const { return info().hop; }
+  // Time left before the deadline; nullopt without a deadline (or when empty).
+  std::optional<std::chrono::milliseconds> remaining() const {
+    const int ms = info().remaining_ms;
+    if (ms < 0) return std::nullopt;
+    return std::chrono::milliseconds(ms);
+  }
+
+ private:
+  friend class ChainScope;
+  struct Info {
+    std::string trace;
+    int remaining_ms = -1;
+    int hop = 0;
+  };
+  Info info() const {
+    Info i;
+    if (!h_) return i;
+    char trace[128];
+    detail::check(icp_context_info(h_.get(), trace, sizeof trace, &i.remaining_ms, &i.hop));
+    i.trace = trace;
+    return i;
+  }
+  std::shared_ptr<icp_context> h_;
+};
+
+// Puts this thread in 'chain' for its lifetime, then back in the chain it was in.
+class ChainScope {
+ public:
+  explicit ChainScope(const CallChain& chain) : previous_(CallChain::current()) {
+    icp_context_set(chain.h_.get());
+  }
+  ~ChainScope() { icp_context_set(previous_.h_.get()); }
+  ChainScope(const ChainScope&) = delete;
+  ChainScope& operator=(const ChainScope&) = delete;
+
+ private:
+  CallChain previous_;
+};
 
 inline void shutdown() { icp_shutdown(); }
 

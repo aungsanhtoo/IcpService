@@ -243,3 +243,89 @@ Reconnecting needs no binding code: the bindings call the handle functions of th
   server restart on the same endpoint.
 - C# (`ServerClientTests.cs`, 2 tests) and Python (`test_core.py`, 2 tests): the same; the
   existing "stopped server" tests accept `Disconnected` or `Timeout` (point 6).
+
+## Call chaining: decisions from task 4
+
+Four functions are appended to `icpservice.h` (33 in all):
+
+```c
+typedef struct icp_context icp_context;
+icp_context* icp_context_get(void);
+void icp_context_set(const icp_context* context);
+void icp_context_free(icp_context* context);
+int icp_context_info(const icp_context* context, char* trace, size_t trace_size,
+                     int* remaining_ms, int* hop);
+```
+
+The context block of the wire format (report Section 25.5: `trace`, `dl_ms`, `hop`, `origin`,
+`cancel`) existed since Phase 1 but was never filled in. Now it is.
+
+1. **A handler's calls continue its chain by themselves.** The server makes a scope for each
+   request when it arrives: its trace ID, its deadline (`dl_ms` from the time of arrival),
+   its hop and its origin. While the handler runs, the scope is the current scope of its
+   worker thread, and every call made from that thread carries it on: same trace ID, same
+   origin, hop + 1, and the deadline that is left. Synchronous handlers in all four
+   languages need no code for this.
+2. **Every call carries a context, not only calls in a chain.** The report sent the block
+   "only when a call is part of a chain", but then the first call's deadline and trace ID
+   could not reach the second hop. A call from outside any handler starts a chain: a new
+   16-digit hex trace ID, hop 0 and its timeout as the deadline. That is about 30 bytes per
+   call. A request without a context (an older caller) gets a new trace ID on the server.
+3. **Deadline.** A nested call gets the shorter of its own timeout and the time left; with
+   no time left it fails at once with `ICP_ERR_TIMEOUT` ("the deadline of the call chain
+   has passed"), without being sent. A server does not start a request whose deadline
+   passed while it waited for a worker; it answers `ICP_ERR_TIMEOUT`. The time a request
+   waits in the server's queue counts, because the deadline starts when the request
+   arrives. A handler that is already running is not stopped: that is cancellation (task 5).
+4. **Loop protection.** A call that would be deeper than 8 hops fails at the caller with
+   `ICP_ERR_STATE` ("the call chain would be deeper than 8 hops (a loop?)"), and a server
+   refuses such a request too. So at most 9 handlers run in one chain (hops 0 to 8). The
+   limit becomes configurable with `icp_configure` in Phase 5.
+5. **Error origin.** When a call inside a handler fails, the DLL records the error in the
+   handler's scope. When the handler then fails with exactly that error text, which is what
+   the bindings do when an exception passes through, the server adds the optional key
+   `"chain"` to the error reply: the methods the error came through, outermost first. The
+   caller sees "Inspect ← Detect: model not loaded". A handler that writes its own text
+   ("cannot inspect: ...") starts a new error with no chain. A single-hop error has no
+   `"chain"` key and its text is unchanged, so existing callers and tests see no difference.
+   Older peers ignore the key, so the protocol stays at version 1. Method names are used
+   because processes have no names before Phase 5.
+6. **Asynchronous calls and other threads.** The result callback of an asynchronous call
+   runs in the scope of the code that started it, so C++ `call_then` continuations and
+   deferred replies keep the chain. Code that continues on another thread takes the chain
+   with `icp_context_get` and sets it there with `icp_context_set`. C# `await` and Python
+   `asyncio` resume on other threads, so those two bindings keep the chain themselves
+   (`AsyncLocal`, `ContextVar`) and set it on the native thread around each call.
+7. **Caller identity.** `origin` is passed along unchanged; nothing sets it yet. Filling it
+   in and checking permissions against it come with security in Phase 5.
+
+### Bindings
+
+| | C++ (`icp.hpp`) | C# | Python |
+|---|---|---|---|
+| Read the chain | `icp::CallChain::current()`: `trace()`, `hop()`, `remaining()` | `IcpChain.Current`: `TraceId`, `Hop`, `Remaining` | `icp.current_chain()`: `trace`, `hop`, `remaining` (seconds) |
+| Other threads | `icp::ChainScope in(chain)` | flows with `await` and `Task.Run` (`AsyncLocal`) | flows into asyncio tasks (`ContextVar`) |
+
+In C# and Python the chain also flows into background work that a handler starts and does
+not wait for, so that work's calls count against the caller's deadline. Start such work
+inside `ExecutionContext.SuppressFlow()` (C#) or in a new `contextvars.Context()` (Python).
+
+### Tests
+
+- Native (`test_chain.cpp`, 18 tests). Rules without a server: a first call starts a trace;
+  a call in a scope continues it and is cut to the time left; the scope is restored after a
+  handler; hop and deadline limits; error text and the `"chain"` key on the wire. Real
+  calls, with the process calling itself over TCP: trace and hop over four hops with a
+  shrinking deadline; no deadline without a timeout; a nested call is cut to the caller's
+  500 ms instead of waiting for a 2 s handler; a call when no time is left fails at once; a
+  request that waited past its deadline in the queue of a one-worker server never runs; a
+  handler calling itself stops after 9 runs; error chains over two and three handlers, and
+  none when the handler adds its own words; the callback of an asynchronous call is in the
+  handler's chain; a chain handed to another thread; trace cut to a small buffer.
+- C++ wrapper (`test_wrapper.cpp`, 1 test): `CallChain` outside a handler; trace and hop
+  through a synchronous handler, a `call_then` continuation and a `ChainScope` thread; the
+  error chain through `icp::remote_error`.
+- C# (`ChainTests.cs`, 6 tests) and Python (`test_chain.py`, 7 tests): no chain outside a
+  handler; a synchronous handler; an async handler after an `await` that resumed on another
+  thread (Python: also in a task it created); the deadline; the loop limit; the error chain.
+- Across languages: the A → B → C → D Inspect demo of task 7.

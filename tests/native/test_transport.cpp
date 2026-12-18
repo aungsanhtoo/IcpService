@@ -39,7 +39,7 @@ struct EchoServer {
       reply.request_id = frame.request_id;
       if (frame.method == "Fail") {
         reply.type = FrameType::Error;
-        reply.payload = icp::protocol::encode_error({ICP_ERR_REMOTE, "boom"});
+        reply.payload = icp::protocol::encode_error({ICP_ERR_REMOTE, "boom", {}});
       } else {
         reply.type = FrameType::Response;
         reply.payload = std::move(frame.payload);

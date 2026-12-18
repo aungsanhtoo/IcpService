@@ -3,6 +3,7 @@
 #include "rpc/server.hpp"
 
 #include "protocol/frame.hpp"
+#include "rpc/call_context.hpp"
 #include "rpc/msgpack_scan.hpp"
 #include "rpc/worker_pool.hpp"
 #include "transport/errors.hpp"
@@ -23,12 +24,21 @@ using transport::TransportError;
 namespace {
 
 void send_error(const std::shared_ptr<Session>& session, std::uint64_t request_id, int code,
-                std::string message) {
+                std::string message, std::vector<std::string> chain = {}) {
   Frame f;
   f.type = FrameType::Error;
   f.request_id = request_id;
-  f.payload = protocol::encode_error({code, std::move(message)});
+  f.payload = protocol::encode_error({code, std::move(message), std::move(chain)});
   session->send(f);
+}
+
+// The error a handler reported. When it passes on the error of a call it made, the
+// reply names every method the error came through (a chain of one is not sent).
+void send_handler_error(const std::shared_ptr<Session>& session, std::uint64_t id, const std::string& method,
+                        const CallScope* scope, std::string text) {
+  HandlerError e = handler_error(scope, method, std::move(text));
+  if (e.chain.size() < 2) e.chain.clear();
+  send_error(session, id, ICP_ERR_REMOTE, std::move(e.message), std::move(e.chain));
 }
 
 std::string hex(std::uint64_t v) {
@@ -62,7 +72,7 @@ void send_reply(const std::shared_ptr<Session>& session, std::uint64_t id, const
     case icp_reply::State::Deferred:
       return;   // sent when the application finishes it
     case icp_reply::State::Error:
-      return send_error(session, id, ICP_ERR_REMOTE, std::move(reply.error));
+      return send_handler_error(session, id, method_name, reply.scope.get(), std::move(reply.error));
     case icp_reply::State::Empty:
       if (status != ICP_OK)
         return send_error(session, id, ICP_ERR_REMOTE,
@@ -79,8 +89,11 @@ void send_reply(const std::shared_ptr<Session>& session, std::uint64_t id, const
 }
 
 // Runs one handler on a worker thread and sends its reply.
+// 'scope' was made when the request arrived, so time spent waiting for a worker counts
+// against its deadline.
 void run_handler(const std::shared_ptr<Session>& session, const Method& method, const Frame& request,
-                 bool reply_wanted, const std::shared_ptr<transport::IoRuntime>& runtime) {
+                 const std::shared_ptr<CallScope>& scope, bool reply_wanted,
+                 const std::shared_ptr<transport::IoRuntime>& runtime) {
   const std::uint64_t id = request.request_id;
   if (method.typed) {
     if (std::string error = check_typed(*method.typed, request.payload); !error.empty()) {
@@ -89,7 +102,19 @@ void run_handler(const std::shared_ptr<Session>& session, const Method& method, 
     }
   }
 
+  // The request's place in a call chain: refused when it is too deep or too late, and
+  // current on this thread while the handler runs, so the calls it makes carry it on.
+  {
+    std::string error;
+    if (const int status = check_request(*scope, error); status != ICP_OK) {
+      if (reply_wanted) send_error(session, id, status, std::move(error));
+      return;
+    }
+  }
+  ScopeGuard current(scope);
+
   icp_reply reply;
+  reply.scope = scope;
   reply.max_payload = session->max_payload();
   reply.session = &session;
   reply.request_id = id;
@@ -126,6 +151,7 @@ icp_reply* defer_reply(icp_reply& reply) {
   later->owned_method = *reply.method;
   later->method = &later->owned_method;
   later->keep_alive = reply.keep_alive;
+  later->scope = reply.scope;
   later->deferred = true;
   reply.state = icp_reply::State::Deferred;
   return later.release();
@@ -199,13 +225,14 @@ struct Server::Core {
         ++dropped;
       return;
     }
+    auto scope = scope_for_request(frame.context, method->name);
     auto request = std::make_shared<const Frame>(std::move(frame));
     // 'this' is safe in the job: jobs run only while the pool exists, and the pool is
     // owned by this Core.
-    const bool posted = pool->post([this, session, method, request, reply_wanted, bytes] {
+    const bool posted = pool->post([this, session, method, request, scope, reply_wanted, bytes] {
       release(bytes);   // no longer waiting
       try {
-        run_handler(session, *method, *request, reply_wanted, runtime);
+        run_handler(session, *method, *request, scope, reply_wanted, runtime);
       } catch (const std::exception& ex) {   // e.g. out of memory while encoding the reply
         if (reply_wanted) send_error(session, request->request_id, ICP_ERR_INTERNAL, ex.what());
       }

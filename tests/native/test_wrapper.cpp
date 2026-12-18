@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdio>
 #include <map>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -610,4 +611,69 @@ TEST(Wrapper, TypedCallLatency) {
   std::sort(us.begin(), us.end());
   std::printf("[ latency  ] typed Measure call through icp.hpp: p50 %.0f us, p99 %.0f us\n", us[us.size() / 2],
               us[us.size() * 99 / 100]);
+}
+
+// ---- call chaining (Phase 3, task 4) ----------------------------------------------------
+
+TEST(Wrapper, CallChain) {
+  EXPECT_TRUE(icp::CallChain::current().empty());   // not handling a call
+  EXPECT_EQ(icp::CallChain::current().trace(), "");
+  EXPECT_FALSE(icp::CallChain::current().remaining());
+
+  icp::Server server("tcp://127.0.0.1:0");
+  std::string peer;
+  auto describe = [] {
+    const auto chain = icp::CallChain::current();
+    return chain.trace() + " " + std::to_string(chain.hop()) + " " +
+           std::to_string(chain.remaining() ? chain.remaining()->count() : -1);
+  };
+  server.on("Here", [&] { return describe(); });
+  server.on("Relay", [&] {
+    const std::string own = describe();   // before the nested call: the order of + operands is unspecified
+    return own + ";" + icp::call<std::string>(peer, "Here");
+  });
+  server.on_async("AsyncRelay", [&](icp::Respond<std::string> respond) {
+    const std::string own = describe();
+    icp::call_then<std::string>(peer, "Here", [respond, own](std::future<std::string> f) {
+      respond(own + ";" + f.get());
+    });
+  });
+  server.on("Thread", [&] {
+    const auto chain = icp::CallChain::current();
+    const std::string own = describe();
+    std::string nested;
+    std::thread([&] {
+      icp::ChainScope in(chain);
+      nested = icp::call<std::string>(peer, "Here");
+    }).join();
+    return own + ";" + nested;
+  });
+  server.on("Detect", []() -> int { throw std::runtime_error("model not loaded"); });
+  server.on("Inspect", [&] { return icp::call<int>(peer, "Detect"); });   // the error passes through
+  server.start(4);
+  peer = server.endpoint();
+  icp::Client client(peer);
+
+  for (const char* method : {"Relay", "AsyncRelay", "Thread"}) {
+    const auto text = client.call<std::string>(method);
+    const auto split = text.find(';');
+    ASSERT_NE(split, std::string::npos) << text;
+    std::istringstream own(text.substr(0, split)), nested(text.substr(split + 1));
+    std::string own_trace, nested_trace;
+    int own_hop = -1, nested_hop = -1, own_left = 0, nested_left = 0;
+    own >> own_trace >> own_hop >> own_left;
+    nested >> nested_trace >> nested_hop >> nested_left;
+    EXPECT_EQ(own_trace.size(), 16u) << method << ": " << text;
+    EXPECT_EQ(nested_trace, own_trace) << method << ": " << text;
+    EXPECT_EQ(own_hop, 0) << method;
+    EXPECT_EQ(nested_hop, 1) << method;
+    EXPECT_GT(nested_left, 0) << method << ": " << text;   // the client's default timeout, cut at each hop
+    EXPECT_LE(nested_left, own_left) << method << ": " << text;
+  }
+  try {
+    client.call<int>("Inspect");
+    FAIL() << "no exception";
+  } catch (const icp::remote_error& ex) {
+    EXPECT_EQ(std::string(ex.what()), "Inspect \xE2\x86\x90 Detect: model not loaded");
+  }
 }

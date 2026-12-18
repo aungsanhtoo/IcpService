@@ -330,6 +330,46 @@ ICP_API int icp_server_register_typed(icp_server* server, const icp_method_desc*
 ICP_API int icp_serve_typed(const icp_method_desc* desc, icp_handler fn,
                             void* user_data);
 
+/* ---- call chaining (Phase 3) ----------------------------------------------------
+
+   A handler that calls other methods makes a call chain: A calls B, B's handler calls C.
+   Each call carries a context: a trace ID made by the first call and kept by every
+   call after it, the time left (the deadline), and its depth in the chain (hop).
+   - While a handler runs, its thread is in the chain of its request, and every call it
+     makes from that thread continues the chain: same trace ID, hop + 1, and a timeout
+     cut to the time left. A call when no time is left fails at once with
+     ICP_ERR_TIMEOUT; a server does not start a request whose deadline has passed.
+   - A call deeper than 8 hops fails with ICP_ERR_STATE (loop protection).
+   - The result callback of an asynchronous call runs in the chain of the code that
+     started the call.
+   - When a handler fails with the exact error text of a call it made, the caller sees
+     every method the error came through: "Inspect <- Detect: model not loaded" (with
+     the arrow U+2190 in UTF-8).
+   Code that continues on another thread (a callback of its own, C# await, Python
+   asyncio) takes the context with icp_context_get and sets it on that thread with
+   icp_context_set before it calls on. */
+typedef struct icp_context icp_context;   /* opaque */
+
+/* The call chain of this thread, or NULL when it is not handling a call. Release it
+   with icp_context_free. */
+ICP_API icp_context* icp_context_get(void);
+
+/* Makes 'context' the call chain of this thread (the DLL keeps its own reference);
+   NULL leaves the chain. Restore the previous context when done. */
+ICP_API void icp_context_set(const icp_context* context);
+
+/* Releases a context from icp_context_get. NULL is allowed. */
+ICP_API void icp_context_free(icp_context* context);
+
+/* Describes 'context', or the call chain of this thread when it is NULL: its trace ID
+   (copied into trace, cut to trace_size - 1 bytes and NUL-terminated; 17 bytes hold the
+   IDs the DLL makes), the time left (*remaining_ms, -1 without a deadline) and its hop
+   (0 in the handler of a call made outside any handler, 1 one call deeper, ...).
+   Every output pointer may be NULL. Returns ICP_ERR_STATE when context is NULL and the
+   thread is not handling a call. */
+ICP_API int icp_context_info(const icp_context* context, char* trace, size_t trace_size,
+                             int* remaining_ms, int* hop);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

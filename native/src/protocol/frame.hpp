@@ -50,7 +50,8 @@ inline constexpr std::uint16_t Context = 1u << 2;      // context block before t
 inline constexpr std::uint16_t Known = Compressed | NoReply | Context;
 }  // namespace FrameFlags
 
-// Call-chaining context (Section 25.5), sent only when a call is part of a chain.
+// Call-chaining context (Section 25.5). Every request carries one since Phase 3 task 4
+// (a call outside any handler starts a chain); see rpc/call_context.hpp.
 // Encoded as a self-delimiting MessagePack map; only the fields that are set.
 struct Context {
   std::string trace;                    // "trace": trace id from the first call
@@ -142,6 +143,9 @@ struct Hello {
 struct ErrorInfo {
   int code = 0;
   std::string message;
+  // Optional "chain": the methods an error from a handler came through, outermost
+  // first (call chaining, Phase 3). Older peers ignore it.
+  std::vector<std::string> chain;
 
   bool operator==(const ErrorInfo&) const = default;
 };

@@ -123,6 +123,7 @@ internal static unsafe class Dispatch
     private static int OnRequest(byte* req, nuint len, nint reply, nint userData)
     {
         int previous = t_currentServerId;
+        var previousChain = IcpChain.EnterHandler();
         try
         {
             var registration = (Registration)GCHandle.FromIntPtr(userData).Target!;
@@ -145,6 +146,7 @@ internal static unsafe class Dispatch
         finally
         {
             t_currentServerId = previous;
+            IcpChain.Restore(previousChain);
         }
     }
 

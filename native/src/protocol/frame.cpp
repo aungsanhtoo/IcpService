@@ -280,9 +280,12 @@ Error decode_hello(std::span<const std::uint8_t> payload, Hello& out) noexcept {
 std::vector<std::uint8_t> encode_error(const ErrorInfo& info) {
   msgpack::sbuffer buf;
   msgpack::packer<msgpack::sbuffer> pk(buf);
-  pk.pack_map(2);
+  pk.pack_map(info.chain.empty() ? 2 : 3);
   pk.pack(std::string_view("code")); pk.pack(info.code);
   pk.pack(std::string_view("msg")); pk.pack(info.message);
+  if (!info.chain.empty()) {
+    pk.pack(std::string_view("chain")); pk.pack(info.chain);
+  }
   return {buf.data(), buf.data() + buf.size()};
 }
 
@@ -294,7 +297,9 @@ Error decode_error(std::span<const std::uint8_t> payload, ErrorInfo& out) noexce
     const auto* code = find(obj, "code");
     const auto* msg = find(obj, "msg");
     if (!code || !msg) return Error::BadPayload;
-    out = ErrorInfo{code->as<int>(), msg->as<std::string>()};
+    ErrorInfo info{code->as<int>(), msg->as<std::string>(), {}};
+    if (const auto* chain = find(obj, "chain")) info.chain = chain->as<std::vector<std::string>>();
+    out = std::move(info);
     return Error::None;
   } catch (...) {
     return Error::BadPayload;
