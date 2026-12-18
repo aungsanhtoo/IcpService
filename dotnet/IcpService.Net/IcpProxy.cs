@@ -92,15 +92,17 @@ internal sealed class ServiceContract
         : s_cache.GetOrAdd(type, new ServiceContract(type));   // a failure is not cached
 
     /// <summary>Registers every method of <paramref name="implementation"/>.</summary>
-    public void Register(object implementation, Action<IcpMethod, IcpHandler> registerRaw)
+    /// <summary>Methods returning Task or Task&lt;T&gt; are registered as asynchronous handlers.</summary>
+    public void Register(object implementation, Action<IcpMethod, IcpHandler> registerRaw,
+                         Action<IcpMethod, IcpAsyncHandler> registerRawAsync)
     {
         ArgumentNullException.ThrowIfNull(implementation);
-        if (Methods.FirstOrDefault(m => m.Shape.IsAsync) is { } asyncMethod)
-            throw new ArgumentException($"{asyncMethod.Shape.Invoke.DeclaringType!.Name}.{asyncMethod.Shape.Invoke.Name}: " +
-                                        "serving methods that return Task comes with Phase 3, task 2; " +
-                                        "serve a synchronous interface (a Task method may still call it)");
         foreach (var m in Methods)
-            registerRaw(m.Description, m.Codec.Handler(Invoker.ForHandler(implementation, m.Shape)));
+        {
+            var run = Invoker.ForHandler(implementation, m.Shape);
+            if (m.Shape.IsAsync) registerRawAsync(m.Description, m.Codec.AsyncHandler(run));
+            else registerRaw(m.Description, m.Codec.Handler(run));
+        }
     }
 }
 

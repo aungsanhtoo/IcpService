@@ -1,5 +1,5 @@
-// Phase 3, task 1: asynchronous calls in the C interface (icp_client_call_async,
-// icp_call_async).
+// Phase 3: asynchronous calls in the C interface (task 1: icp_client_call_async,
+// icp_call_async) and asynchronous handlers (task 2: icp_reply_defer).
 
 #include "icpservice.h"
 
@@ -237,4 +237,209 @@ TEST(Async, CallbackMayMakeBlockingCalls) {
   EXPECT_EQ(nested.status, ICP_OK);
   EXPECT_EQ(nested.data, std::vector<uint8_t>{3});
   icp_client_destroy(nested.client);
+}
+
+// ---- asynchronous handlers (Phase 3, task 2): icp_reply_defer ------------------------------
+
+namespace {
+
+// Defers the reply and finishes it on another thread after req[0] * 10 ms.
+int later(const uint8_t* req, size_t len, icp_reply* reply, void*) {
+  icp_reply* deferred = nullptr;
+  if (icp_reply_defer(reply, &deferred) != ICP_OK) return ICP_ERR_INTERNAL;
+  std::vector<uint8_t> data(req, req + len);
+  std::thread([deferred, data] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(data.empty() ? 0 : data[0] * 10));
+    if (data.size() > 1 && data[1] == 'E') icp_reply_error(deferred, "failed later");
+    else icp_reply_set(deferred, data.data(), data.size());
+  }).detach();
+  return ICP_OK;
+}
+
+struct DeferServer {
+  icp_server* h = nullptr;
+  std::string endpoint;
+  explicit DeferServer(int workers) {
+    EXPECT_EQ(icp_server_create("tcp://127.0.0.1:0", nullptr, &h), ICP_OK);
+    EXPECT_EQ(icp_server_register(h, "Later", later, nullptr), ICP_OK);
+    EXPECT_EQ(icp_server_start(h, workers), ICP_OK);
+    endpoint = icp_server_endpoint(h);
+  }
+  ~DeferServer() { icp_server_destroy(h); }
+};
+
+}  // namespace
+
+TEST(AsyncHandler, DeferredRepliesFreeTheWorker) {
+  DeferServer server(1);   // one worker: four 200 ms calls overlap only if it is free
+  icp_client* client = nullptr;
+  ASSERT_EQ(icp_client_connect(server.endpoint.c_str(), nullptr, 2000, &client), ICP_OK);
+  Results results;
+  const auto start = std::chrono::steady_clock::now();
+  for (uint8_t i = 0; i < 4; ++i) {
+    const uint8_t req[2] = {20, i};
+    ASSERT_EQ(icp_client_call_async(client, "Later", req, 2, 5000, &Results::on_result, &results), ICP_OK);
+  }
+  ASSERT_TRUE(results.wait_for(4));
+  EXPECT_LT(std::chrono::steady_clock::now() - start, 600ms);
+  for (const auto& e : results.entries) {
+    EXPECT_EQ(e.status, ICP_OK) << e.error;
+    EXPECT_EQ(e.data.size(), 2u);
+  }
+  // A deferred error reaches the caller as ICP_ERR_REMOTE.
+  const uint8_t bad[2] = {1, 'E'};
+  uint8_t* resp = nullptr;
+  size_t len = 0;
+  EXPECT_EQ(icp_client_call(client, "Later", bad, 2, &resp, &len, 2000), ICP_ERR_REMOTE);
+  EXPECT_STREQ(icp_last_error(), "failed later");
+  icp_client_destroy(client);
+}
+
+namespace {
+
+struct Misuse {
+  int set_after_defer = -1, defer_twice = -1, defer_null = -1, oversized = -1, error_after = -1;
+};
+
+int misuse(const uint8_t*, size_t, icp_reply* reply, void* user_data) {
+  auto* m = static_cast<Misuse*>(user_data);
+  m->defer_null = icp_reply_defer(reply, nullptr);
+  icp_reply* deferred = nullptr;
+  if (icp_reply_defer(reply, &deferred) != ICP_OK) return ICP_ERR_INTERNAL;
+  const uint8_t one = 1;
+  m->set_after_defer = icp_reply_set(reply, &one, 1);   // the original is taken over
+  icp_reply* again = nullptr;
+  m->defer_twice = icp_reply_defer(deferred, &again);
+  std::vector<uint8_t> big(65u * 1024 * 1024);           // above the default limit (64 MB)
+  m->oversized = icp_reply_set(deferred, big.data(), big.size());
+  m->error_after = icp_reply_error(deferred, "too large");   // the handle is still valid
+  return ICP_ERR_INTERNAL;                                    // ignored once deferred
+}
+
+}  // namespace
+
+TEST(AsyncHandler, MisuseIsReported) {
+  Misuse m;
+  icp_server* server = nullptr;
+  ASSERT_EQ(icp_server_create("tcp://127.0.0.1:0", nullptr, &server), ICP_OK);
+  ASSERT_EQ(icp_server_register(server, "Misuse", misuse, &m), ICP_OK);
+  ASSERT_EQ(icp_server_start(server, 1), ICP_OK);
+  icp_client* client = nullptr;
+  ASSERT_EQ(icp_client_connect(icp_server_endpoint(server), nullptr, 2000, &client), ICP_OK);
+  uint8_t* resp = nullptr;
+  size_t len = 0;
+  EXPECT_EQ(icp_client_call(client, "Misuse", nullptr, 0, &resp, &len, 2000), ICP_ERR_REMOTE);
+  EXPECT_STREQ(icp_last_error(), "too large");
+  EXPECT_EQ(m.defer_null, ICP_ERR_INVALID_ARG);
+  EXPECT_EQ(m.set_after_defer, ICP_ERR_STATE);
+  EXPECT_EQ(m.defer_twice, ICP_ERR_STATE);
+  EXPECT_EQ(m.oversized, ICP_ERR_INVALID_ARG);
+  EXPECT_EQ(m.error_after, ICP_OK);
+  icp_client_destroy(client);
+  icp_server_destroy(server);
+}
+
+namespace {
+
+std::atomic<icp_reply*> g_parked{nullptr};
+
+int park(const uint8_t*, size_t, icp_reply* reply, void*) {
+  icp_reply* deferred = nullptr;
+  const int rc = icp_reply_defer(reply, &deferred);
+  g_parked = deferred;
+  return rc;
+}
+
+}  // namespace
+
+TEST(AsyncHandler, FinishingAfterTheServerIsGoneIsSafe) {
+  icp_server* server = nullptr;
+  ASSERT_EQ(icp_server_create("tcp://127.0.0.1:0", nullptr, &server), ICP_OK);
+  ASSERT_EQ(icp_server_register(server, "Park", park, nullptr), ICP_OK);
+  ASSERT_EQ(icp_server_start(server, 1), ICP_OK);
+  icp_client* client = nullptr;
+  ASSERT_EQ(icp_client_connect(icp_server_endpoint(server), nullptr, 2000, &client), ICP_OK);
+  Results results;
+  ASSERT_EQ(icp_client_call_async(client, "Park", nullptr, 0, 5000, &Results::on_result, &results), ICP_OK);
+  for (int i = 0; i < 200 && !g_parked; ++i) std::this_thread::sleep_for(5ms);
+  ASSERT_NE(g_parked.load(), nullptr);
+  icp_server_destroy(server);   // does not wait for the parked reply
+  ASSERT_TRUE(results.wait_for(1));
+  EXPECT_EQ(results.entries[0].status, ICP_ERR_DISCONNECTED);
+  const uint8_t one = 1;
+  EXPECT_EQ(icp_reply_set(g_parked.exchange(nullptr), &one, 1), ICP_OK);   // sends nothing, frees
+  icp_client_destroy(client);
+}
+
+// Call chain A -> B -> A: A's handler 'Outer' calls B, whose handler calls back 'Inner'
+// on A. A has one worker. With a blocking Outer the worker would wait for B while B waits
+// for A's worker; Outer defers its reply and calls B asynchronously, so the worker is
+// free to serve Inner (report Section 25.4, "calling back into the caller").
+namespace {
+
+struct Chain {
+  std::string a, b;
+};
+Chain g_chain;
+
+int inner(const uint8_t* req, size_t len, icp_reply* reply, void*) {
+  std::vector<uint8_t> out(req, req + len);
+  out.push_back('i');
+  return icp_reply_set(reply, out.data(), out.size());
+}
+
+int middle(const uint8_t* req, size_t len, icp_reply* reply, void*) {
+  std::vector<uint8_t> out(req, req + len);
+  out.push_back('m');
+  const int rc = icp_call(g_chain.a.c_str(), "Inner", out.data(), out.size(), 3000,
+                          [](int status, const uint8_t* data, size_t n, void* ud) {
+                            if (status == ICP_OK) static_cast<std::vector<uint8_t>*>(ud)->assign(data, data + n);
+                          },
+                          &out);
+  if (rc != ICP_OK) return icp_reply_error(reply, icp_last_error());
+  return icp_reply_set(reply, out.data(), out.size());
+}
+
+int outer(const uint8_t* req, size_t len, icp_reply* reply, void*) {
+  icp_reply* deferred = nullptr;
+  if (const int rc = icp_reply_defer(reply, &deferred); rc != ICP_OK) return rc;
+  std::vector<uint8_t> out(req, req + len);
+  out.push_back('o');
+  const int rc = icp_call_async(
+      g_chain.b.c_str(), "Middle", out.data(), out.size(), 3000,
+      [](int status, const uint8_t* data, size_t n, void* ud) {
+        auto* d = static_cast<icp_reply*>(ud);
+        if (status == ICP_OK) icp_reply_set(d, data, n);
+        else icp_reply_error(d, icp_last_error());
+      },
+      deferred);
+  if (rc != ICP_OK) icp_reply_error(deferred, icp_last_error());
+  return ICP_OK;
+}
+
+}  // namespace
+
+TEST(AsyncHandler, CallbackIntoTheCallerWithOneWorker) {
+  icp_server* a = nullptr;
+  icp_server* b = nullptr;
+  ASSERT_EQ(icp_server_create("tcp://127.0.0.1:0", nullptr, &a), ICP_OK);
+  ASSERT_EQ(icp_server_register(a, "Outer", outer, nullptr), ICP_OK);
+  ASSERT_EQ(icp_server_register(a, "Inner", inner, nullptr), ICP_OK);
+  ASSERT_EQ(icp_server_start(a, 1), ICP_OK);
+  ASSERT_EQ(icp_server_create("tcp://127.0.0.1:0", nullptr, &b), ICP_OK);
+  ASSERT_EQ(icp_server_register(b, "Middle", middle, nullptr), ICP_OK);
+  ASSERT_EQ(icp_server_start(b, 1), ICP_OK);
+  g_chain = {icp_server_endpoint(a), icp_server_endpoint(b)};
+
+  icp_client* client = nullptr;
+  ASSERT_EQ(icp_client_connect(g_chain.a.c_str(), nullptr, 2000, &client), ICP_OK);
+  const uint8_t start = 's';
+  uint8_t* resp = nullptr;
+  size_t len = 0;
+  ASSERT_EQ(icp_client_call(client, "Outer", &start, 1, &resp, &len, 5000), ICP_OK) << icp_last_error();
+  EXPECT_EQ(std::string(reinterpret_cast<char*>(resp), len), "somi");
+  icp_buffer_free(resp);
+  icp_client_destroy(client);
+  icp_server_destroy(b);
+  icp_server_destroy(a);
 }

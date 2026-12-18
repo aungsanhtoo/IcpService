@@ -420,6 +420,130 @@ TEST(Wrapper, AsyncOnAClient) {
   }
 }
 
+// ---- asynchronous handlers (Phase 3, task 2) ----------------------------------------------
+
+TEST(Wrapper, AsyncHandlersAnswerLater) {
+  icp::Server server("tcp://127.0.0.1:0");
+  server.on_async("SlowAdd", [](icp::Respond<int> respond, int a, int b) {
+    std::thread([respond, a, b] {
+      std::this_thread::sleep_for(200ms);
+      respond(a + b);
+    }).detach();
+  });
+  server.on_async("Ping", [](icp::Respond<void> respond) { respond(); });
+  server.on_raw_async("RawLater", [](std::span<const std::uint8_t> req, icp::Reply reply) {
+    icp::bytes out(req.rbegin(), req.rend());
+    std::thread([reply, out] { reply.set(out); }).detach();
+  });
+  server.start(1);   // one worker: the four slow calls overlap only if it is free
+  icp::Client client(server.endpoint());
+  const auto start = std::chrono::steady_clock::now();
+  std::vector<std::future<int>> sums;
+  for (int i = 0; i < 4; ++i) sums.push_back(client.call_async<int>("SlowAdd", i, 10));
+  for (int i = 0; i < 4; ++i) EXPECT_EQ(sums[i].get(), i + 10);
+  EXPECT_LT(std::chrono::steady_clock::now() - start, 600ms);
+  client.call("Ping");
+  EXPECT_EQ(client.call_raw("RawLater", icp::bytes{1, 2, 3}), (icp::bytes{3, 2, 1}));
+}
+
+TEST(Wrapper, AsyncTypedHandlers) {
+  icp::Server server("tcp://127.0.0.1:0");
+  server.on_async(Measure, [](icp::Respond<std::tuple<int, double, std::string>> respond, int channel, double gain) {
+    std::thread([=] {
+      if (channel == 99) return respond.fail("no channel 99");
+      respond({channel * 10, gain * 1.5, "mV"});
+    }).detach();
+  });
+  server.on_async(MoveTo, [](icp::Respond<MoveResult> respond, double target, double speed) {
+    respond(MoveResult{speed > 0 ? 0 : 1, target});
+  });
+  server.on_async(Snapshot, [](icp::Respond<std::tuple<std::vector<double>, std::map<std::string, int>>> respond) {
+    respond({{1.5}, {{"ok", 1}}});
+  });
+  server.start(1);
+  icp::Client client(server.endpoint());
+
+  double gain = 4.0;
+  std::string unit;
+  EXPECT_EQ(Measure.call(client, 2, gain, unit), 20);   // a synchronous caller sees no difference
+  EXPECT_DOUBLE_EQ(gain, 6.0);
+  EXPECT_EQ(unit, "mV");
+  EXPECT_THROW(Measure.call(client, 99, gain, unit), icp::remote_error);
+  EXPECT_DOUBLE_EQ(MoveTo.call(client, 3.5, 1.0).position, 3.5);
+  std::vector<double> values;
+  std::map<std::string, int> counts;
+  Snapshot.call(client, values, counts);
+  EXPECT_EQ(values, std::vector<double>{1.5});
+}
+
+TEST(Wrapper, AsyncHandlerErrors) {
+  icp::Server server("tcp://127.0.0.1:0");
+  server.on_async("Throws", [](icp::Respond<int>, int) { throw std::runtime_error("bad input"); });
+  server.on_async("Drops", [](icp::Respond<int>) {});   // never answers
+  std::atomic<int> second_status{0};
+  server.on_async("Twice", [&](icp::Respond<int> respond) {
+    respond(1);
+    try {
+      respond(2);
+    } catch (const icp::error& ex) {
+      second_status = ex.status();
+    }
+  });
+  server.start(1);
+  icp::Client client(server.endpoint());
+  try {
+    client.call<int>("Throws", 1);
+    FAIL() << "no exception";
+  } catch (const icp::remote_error& ex) {
+    EXPECT_STREQ(ex.what(), "bad input");
+  }
+  try {
+    client.call<int>("Drops");
+    FAIL() << "no exception";
+  } catch (const icp::remote_error& ex) {
+    EXPECT_NE(std::string(ex.what()).find("did not finish"), std::string::npos) << ex.what();
+  }
+  EXPECT_EQ(client.call<int>("Twice"), 1);
+  EXPECT_EQ(second_status.load(), ICP_ERR_STATE);
+  EXPECT_THROW(client.call<int>("Throws", std::string("x")), icp::remote_error);   // argument error, at once
+}
+
+// A -> B -> A with one worker on A (report Section 25.4): A's asynchronous handler calls B
+// with call_then and answers from the continuation, so A's worker can serve B's call back.
+TEST(Wrapper, AsyncHandlerChainCallsBackIntoTheCaller) {
+  icp::Server a("tcp://127.0.0.1:0");
+  icp::Server b("tcp://127.0.0.1:0");
+  std::string a_endpoint;
+  std::string b_endpoint;
+  a.on("Inner", [](int x) { return x + 1; });
+  a.on_async("Outer", [&b_endpoint](icp::Respond<int> respond, int x) {
+    icp::call_then<int>(b_endpoint, "Middle",
+                        [respond](std::future<int> f) {
+                          try {
+                            respond(f.get() * 10);
+                          } catch (...) {
+                            respond.fail(std::current_exception());
+                          }
+                        },
+                        x);
+  });
+  b.on("Middle", [&a_endpoint](int x) { return icp::call<int>(a_endpoint, "Inner", x * 2); });
+  a.start(1);
+  b.start(1);
+  a_endpoint = a.endpoint();
+  b_endpoint = b.endpoint();
+  icp::Client client(a_endpoint);
+  EXPECT_EQ(client.call<int>("Outer", 5), 110);   // ((5 * 2) + 1) * 10
+
+  // The typed continuation form.
+  icp::Server m("tcp://127.0.0.1:0");
+  m.on(Measure, measure);
+  m.start();
+  std::promise<int> code;
+  Measure.call_then(m.endpoint(), [&code](auto f) { code.set_value(std::get<0>(f.get())); }, 3, 1.0);
+  EXPECT_EQ(code.get_future().get(), 30);
+}
+
 // ---- latency ------------------------------------------------------------------------------------
 
 TEST(Wrapper, TypedCallLatency) {

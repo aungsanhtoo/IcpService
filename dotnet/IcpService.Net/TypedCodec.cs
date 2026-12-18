@@ -98,38 +98,59 @@ internal sealed class TypedCodec
     {
         return request =>
         {
-            var values = new object?[_shape.Count];
-            bool haveA = false;
-            var reader = new MessagePackReader(request.ToArray());   // layout already checked by the DLL
-            int pairs = reader.ReadMapHeader();
-            for (int p = 0; p < pairs; p++)
-            {
-                if (reader.ReadString() != "a") { reader.Skip(); continue; }
-                haveA = true;
-                if (reader.ReadArrayHeader() != _sent)
-                    throw new IcpException(IcpStatus.InvalidArgument, $"'{Name}': malformed typed request");
-                for (int i = 0; i < _shape.Count; i++)
-                    if (_shape.Directions[i] != IcpDirection.Out)
-                        values[i] = Codec.Read(ref reader, _shape.Types[i], $"'{Name}' argument '{_shape.Names[i]}'",
-                                               IcpStatus.InvalidArgument);
-            }
-            if (!haveA) throw new IcpException(IcpStatus.InvalidArgument, $"'{Name}': malformed typed request");
-
-            object? result = run(values);
-
-            var buffer = new ArrayBufferWriter<byte>(64);
-            var writer = new MessagePackWriter(buffer);
-            writer.WriteMapHeader(2);
-            writer.Write("r");
-            if (_shape.Return == typeof(void)) writer.WriteNil();
-            else Codec.Write(ref writer, _shape.Return, result);
-            writer.Write("o");
-            writer.WriteArrayHeader(_returned);
-            for (int i = 0; i < _shape.Count; i++)
-                if (_shape.Directions[i] != IcpDirection.In)
-                    Codec.Write(ref writer, _shape.Types[i], values[i]);
-            writer.Flush();
-            return buffer.WrittenSpan.ToArray();
+            var values = ReadValues(request);
+            return WriteReply(run(values), values);
         };
+    }
+
+    /// <summary>Server side of a method returning Task or Task&lt;T&gt; (in parameters only).</summary>
+    public IcpAsyncHandler AsyncHandler(Func<object?[], object?> run)
+    {
+        var resultOf = Invoker.TaskResult(_shape.Return);
+        return async request =>
+        {
+            var values = ReadValues(request.Span);
+            var task = (Task?)run(values) ?? throw new InvalidOperationException($"'{Name}' returned a null task");
+            await task.ConfigureAwait(false);
+            return WriteReply(resultOf(task), values);
+        };
+    }
+
+    private object?[] ReadValues(ReadOnlySpan<byte> request)
+    {
+        var values = new object?[_shape.Count];
+        bool haveA = false;
+        var reader = new MessagePackReader(request.ToArray());   // layout already checked by the DLL
+        int pairs = reader.ReadMapHeader();
+        for (int p = 0; p < pairs; p++)
+        {
+            if (reader.ReadString() != "a") { reader.Skip(); continue; }
+            haveA = true;
+            if (reader.ReadArrayHeader() != _sent)
+                throw new IcpException(IcpStatus.InvalidArgument, $"'{Name}': malformed typed request");
+            for (int i = 0; i < _shape.Count; i++)
+                if (_shape.Directions[i] != IcpDirection.Out)
+                    values[i] = Codec.Read(ref reader, _shape.Types[i], $"'{Name}' argument '{_shape.Names[i]}'",
+                                           IcpStatus.InvalidArgument);
+        }
+        if (!haveA) throw new IcpException(IcpStatus.InvalidArgument, $"'{Name}': malformed typed request");
+        return values;
+    }
+
+    private byte[] WriteReply(object? result, object?[] values)
+    {
+        var buffer = new ArrayBufferWriter<byte>(64);
+        var writer = new MessagePackWriter(buffer);
+        writer.WriteMapHeader(2);
+        writer.Write("r");
+        if (_shape.Return == typeof(void)) writer.WriteNil();
+        else Codec.Write(ref writer, _shape.Return, result);
+        writer.Write("o");
+        writer.WriteArrayHeader(_returned);
+        for (int i = 0; i < _shape.Count; i++)
+            if (_shape.Directions[i] != IcpDirection.In)
+                Codec.Write(ref writer, _shape.Types[i], values[i]);
+        writer.Flush();
+        return buffer.WrittenSpan.ToArray();
     }
 }

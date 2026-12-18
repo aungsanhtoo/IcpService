@@ -5,8 +5,10 @@ Requests and replies are bytes (MessagePack payloads); the typed API builds on t
 
 from __future__ import annotations
 
+import asyncio
 import atexit
 import ctypes
+import inspect
 import itertools
 import threading
 import weakref
@@ -183,7 +185,10 @@ class MethodDescription:
 
 Handler = Callable[[bytes], Union[bytes, bytearray, memoryview, None]]
 """A byte-level handler: request payload in, reply payload out (None: empty reply).
-An exception is sent to the caller as RemoteError. Runs on a library worker thread."""
+An exception is sent to the caller as RemoteError. Runs on a library worker thread.
+A handler that returns an awaitable (an ``async def`` handler) is asynchronous: the
+worker is free at once, the awaitable runs on the event loop (see set_event_loop) and
+its result is the reply."""
 
 _DEFAULT_SERVER_ID = -1
 _tls = threading.local()            # per thread: running server id, call_raw result
@@ -212,6 +217,73 @@ def _exception_text(ex: BaseException) -> str:
     return str(ex) or type(ex).__name__
 
 
+# ---- asynchronous handlers: the event loop --------------------------------------------------
+
+_loop_lock = threading.Lock()
+_user_loop: asyncio.AbstractEventLoop | None = None
+_own_loop: asyncio.AbstractEventLoop | None = None
+
+
+def set_event_loop(loop: asyncio.AbstractEventLoop | None) -> None:
+    """Run asynchronous handlers on ``loop`` (for example the running loop of an asyncio
+    application: ``icp.set_event_loop(asyncio.get_running_loop())``). None: on a loop the
+    library runs on its own thread (the default)."""
+    global _user_loop
+    with _loop_lock:
+        _user_loop = loop
+
+
+def _event_loop() -> asyncio.AbstractEventLoop:
+    global _own_loop
+    with _loop_lock:
+        if _user_loop is not None and not _user_loop.is_closed():
+            return _user_loop
+        if _own_loop is None:
+            loop = asyncio.new_event_loop()
+            threading.Thread(target=loop.run_forever, name="icp-asyncio", daemon=True).start()
+            _own_loop = loop
+        return _own_loop
+
+
+async def _await(awaitable):
+    return await awaitable
+
+
+def _finish(deferred: int, future) -> None:
+    """Send a deferred reply from the handler's finished future, exactly once."""
+    try:
+        if future.cancelled():
+            raise asyncio.CancelledError("the handler was cancelled")
+        ex = future.exception()
+        if ex is None:
+            data = as_bytes(future.result() or b"")
+            if lib().icp_reply_set(deferred, data, len(data)) == 0:
+                return
+            text = last_error()   # e.g. reply too large: the handle is still ours
+        else:
+            text = _exception_text(ex)
+        lib().icp_reply_error(deferred, utf8(text))
+    except BaseException as ex:  # noqa: BLE001 - runs on the event loop
+        lib().icp_reply_error(deferred, utf8(_exception_text(ex)))
+
+
+def _defer_to_loop(awaitable, reply) -> None:
+    deferred = ctypes.c_void_p()
+    if lib().icp_reply_defer(reply, ctypes.byref(deferred)) != 0:
+        if inspect.iscoroutine(awaitable):
+            awaitable.close()   # never awaited
+        raise IcpError(Status.INTERNAL, last_error())
+    handle = deferred.value
+    try:
+        future = asyncio.run_coroutine_threadsafe(_await(awaitable), _event_loop())
+    except BaseException as ex:  # noqa: BLE001 - e.g. the loop is closed
+        if inspect.iscoroutine(awaitable):
+            awaitable.close()
+        lib().icp_reply_error(handle, utf8(_exception_text(ex)))
+        return
+    future.add_done_callback(lambda f: _finish(handle, f))
+
+
 @_native.HANDLER
 def _on_request(req, length, reply, user_data):
     # The single native entry point of every Python handler. Nothing may raise out of it.
@@ -223,6 +295,9 @@ def _on_request(req, length, reply, user_data):
             result = handler(ctypes.string_at(req, length) if length else b"")
         finally:
             _tls.server = previous
+        if inspect.isawaitable(result):
+            _defer_to_loop(result, reply)
+            return 0
         if result:
             data = as_bytes(result)
             if lib().icp_reply_set(reply, data, len(data)) != 0:   # e.g. reply too large

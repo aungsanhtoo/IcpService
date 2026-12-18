@@ -72,6 +72,7 @@ _SIGNATURES = {
     "icp_server_destroy": ([c_void_p], None),
     "icp_reply_set": ([c_void_p, c_char_p, c_size_t], c_int),
     "icp_reply_error": ([c_void_p, c_char_p], c_int),
+    "icp_reply_defer": ([c_void_p, POINTER(c_void_p)], c_int),
     # client
     "icp_client_connect": ([c_char_p, c_char_p, c_int, POINTER(c_void_p)], c_int),
     "icp_client_call": ([c_void_p, c_char_p, c_char_p, c_size_t, POINTER(POINTER(c_uint8)),

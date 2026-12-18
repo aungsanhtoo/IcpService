@@ -10,6 +10,14 @@ namespace IcpService;
 /// </summary>
 public delegate byte[]? IcpHandler(ReadOnlySpan<byte> request);
 
+/// <summary>
+/// An asynchronous request handler at byte level (Phase 3): returns a task of the reply
+/// payload (null: empty reply). The worker thread is free while the task runs; the reply is
+/// sent when it completes. A faulted task is sent to the caller as an error. The request is
+/// a copy the handler may keep.
+/// </summary>
+public delegate Task<byte[]?> IcpAsyncHandler(ReadOnlyMemory<byte> request);
+
 /// <summary>Owns an <c>icp_server*</c> and the GC handles of its registered handlers.</summary>
 internal sealed class ServerHandle : SafeHandle
 {
@@ -26,9 +34,13 @@ internal sealed class ServerHandle : SafeHandle
 
     /// <summary>Pins a handler for the lifetime of the native server; the result is the
     /// <c>user_data</c> for registration.</summary>
-    internal nint Pin(IcpHandler handler)
+    internal nint Pin(IcpHandler handler) => Pin(new Dispatch.Registration(handler, null, Id));
+
+    internal nint Pin(IcpAsyncHandler handler) => Pin(new Dispatch.Registration(null, handler, Id));
+
+    private nint Pin(Dispatch.Registration registration)
     {
-        var gc = GCHandle.Alloc(new Dispatch.Registration(handler, Id));
+        var gc = GCHandle.Alloc(registration);
         lock (_handlers) _handlers.Add(gc);
         return GCHandle.ToIntPtr(gc);
     }
@@ -77,7 +89,8 @@ internal sealed class ClientHandle : SafeHandle
 /// <summary>The single native entry point for every managed handler.</summary>
 internal static unsafe class Dispatch
 {
-    internal sealed record Registration(IcpHandler Handler, int ServerId);
+    /// <summary>One registered handler: synchronous or asynchronous.</summary>
+    internal sealed record Registration(IcpHandler? Handler, IcpAsyncHandler? AsyncHandler, int ServerId);
 
     /// <summary>Server id for handlers of the process-wide default server.</summary>
     internal const int DefaultServerId = -1;
@@ -92,7 +105,10 @@ internal static unsafe class Dispatch
     /// <summary>Pins a handler of the default server. Its handlers live as long as the
     /// process, like the default server itself, so the handle is never freed.</summary>
     internal static nint PinForever(IcpHandler handler) =>
-        GCHandle.ToIntPtr(GCHandle.Alloc(new Registration(handler, DefaultServerId)));
+        GCHandle.ToIntPtr(GCHandle.Alloc(new Registration(handler, null, DefaultServerId)));
+
+    internal static nint PinForever(IcpAsyncHandler handler) =>
+        GCHandle.ToIntPtr(GCHandle.Alloc(new Registration(null, handler, DefaultServerId)));
 
     /// <summary>Throws for a failed default-server registration and frees its handle.</summary>
     internal static void CheckOrUnpin(int status, nint userData)
@@ -111,7 +127,9 @@ internal static unsafe class Dispatch
         {
             var registration = (Registration)GCHandle.FromIntPtr(userData).Target!;
             t_currentServerId = registration.ServerId;
-            byte[]? result = registration.Handler(new ReadOnlySpan<byte>(req, checked((int)len)));
+            if (registration.AsyncHandler is { } asyncHandler)
+                return StartAsync(asyncHandler, new ReadOnlySpan<byte>(req, checked((int)len)).ToArray(), reply);
+            byte[]? result = registration.Handler!(new ReadOnlySpan<byte>(req, checked((int)len)));
             if (result is not { Length: > 0 }) return 0;   // ICP_OK without a reply: empty result
             int status;
             fixed (byte* p = result) status = Native.icp_reply_set(reply, p, (nuint)result.Length);
@@ -127,6 +145,61 @@ internal static unsafe class Dispatch
         finally
         {
             t_currentServerId = previous;
+        }
+    }
+
+    /// <summary>Defers the reply, starts the handler and finishes the reply when its task
+    /// completes (on the thread that completes it, or here if it already has).</summary>
+    private static int StartAsync(IcpAsyncHandler handler, byte[] request, nint reply)
+    {
+        nint deferred;
+        if (Native.icp_reply_defer(reply, &deferred) != 0)
+        {
+            Native.icp_reply_error(reply, Native.LastError());
+            return 0;
+        }
+        Task<byte[]?> task;
+        try
+        {
+            task = handler(request);
+        }
+        catch (Exception ex)
+        {
+            Finish(deferred, null, ex);
+            return 0;
+        }
+        if (task.IsCompleted)
+            Complete(task, deferred);
+        else
+            task.ContinueWith(static (t, state) => Complete(t, (nint)state!), deferred, CancellationToken.None,
+                              TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        return 0;
+    }
+
+    private static void Complete(Task<byte[]?> task, nint deferred)
+    {
+        if (task.IsCompletedSuccessfully) Finish(deferred, task.Result, null);
+        else if (task.IsCanceled) Finish(deferred, null, new OperationCanceledException("the handler was canceled"));
+        else Finish(deferred, null, task.Exception!.InnerExceptions.Count == 1 ? task.Exception.InnerException! : task.Exception);
+    }
+
+    /// <summary>Sends a deferred reply exactly once (icp_reply_set or icp_reply_error).</summary>
+    private static void Finish(nint deferred, byte[]? result, Exception? error)
+    {
+        try
+        {
+            if (error is null)
+            {
+                int status;
+                fixed (byte* p = result) status = Native.icp_reply_set(deferred, p, (nuint)(result?.Length ?? 0));
+                if (status == 0) return;
+                error = IcpException.From(status);   // e.g. reply too large: the handle is still ours
+            }
+            Native.icp_reply_error(deferred, error.Message);
+        }
+        catch
+        {
+            // nothing may escape into a continuation or native code
         }
     }
 }

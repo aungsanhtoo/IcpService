@@ -25,7 +25,7 @@ size_t icp_test_c_export_count(void) {
   (icp_any_fn)&icp_shutdown,         (icp_any_fn)&icp_method_signature,
   (icp_any_fn)&icp_server_register_typed, (icp_any_fn)&icp_serve_typed,
   (icp_any_fn)&icp_listen_endpoint,  (icp_any_fn)&icp_client_call_async,
-  (icp_any_fn)&icp_call_async,
+  (icp_any_fn)&icp_call_async,     (icp_any_fn)&icp_reply_defer,
   };
   size_t count = 0;
   for (size_t i = 0; i < sizeof exports / sizeof exports[0]; ++i)

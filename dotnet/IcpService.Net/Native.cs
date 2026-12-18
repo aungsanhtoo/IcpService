@@ -32,6 +32,7 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)] internal static partial int icp_server_stop(ServerHandle server);
     [LibraryImport(Lib)] internal static partial void icp_server_destroy(nint server);
     [LibraryImport(Lib)] internal static partial int icp_reply_set(nint reply, byte* data, nuint len);
+    [LibraryImport(Lib)] internal static partial int icp_reply_defer(nint reply, nint* deferred);
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial int icp_reply_error(nint reply, string message);
 

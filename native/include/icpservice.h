@@ -84,7 +84,8 @@ ICP_API void icp_buffer_free(uint8_t* buf);
 /* ======================================================================== */
 
 typedef struct icp_server icp_server;   /* opaque */
-typedef struct icp_reply  icp_reply;    /* opaque; valid only inside the handler */
+typedef struct icp_reply  icp_reply;    /* opaque; valid only inside the handler,
+                                           unless deferred (icp_reply_defer) */
 
 /* Handler for one method. 'req' is the request payload (MessagePack), owned by the
    DLL and valid only during the call. Write the result with icp_reply_set, or an
@@ -116,7 +117,8 @@ ICP_API int icp_server_start(icp_server* server, int worker_threads);
 ICP_API const char* icp_server_endpoint(icp_server* server);
 
 /* Stop accepting, close connections, drop requests still queued and wait for running
-   handlers. Idempotent. Fails with ICP_ERR_STATE inside one of the server's handlers. */
+   handlers (not for replies they deferred). Idempotent. Fails with ICP_ERR_STATE inside
+   one of the server's handlers. */
 ICP_API int icp_server_stop(icp_server* server);
 
 /* Stop if needed and release the server. NULL is allowed. Inside one of the server's
@@ -130,6 +132,17 @@ ICP_API int icp_reply_set(icp_reply* reply, const uint8_t* data, size_t len);
 
 /* Report an error to the caller, who receives ICP_ERR_REMOTE with this text. */
 ICP_API int icp_reply_error(icp_reply* reply, const char* message);
+
+/* Asynchronous handlers (Phase 3): inside a handler, take over the reply to finish it
+   later, from any thread, then return ICP_OK at once; the worker thread is free for other
+   requests meanwhile. *deferred receives a new handle; finish it exactly once with
+   icp_reply_set or icp_reply_error, which send the reply and release the handle (do not
+   use it afterwards). If icp_reply_set fails (reply too large), the handle stays valid:
+   finish it with icp_reply_error. 'reply' itself must not be set after deferring.
+   A deferred reply may outlive the server: after the connection closed or the server
+   stopped, finishing it sends nothing. One-way calls may be deferred too; finishing them
+   sends nothing. A handle that is never finished leaks and its caller times out. */
+ICP_API int icp_reply_defer(icp_reply* reply, icp_reply** deferred);
 
 /* ======================================================================== */
 /* Client (level 2)                                                          */

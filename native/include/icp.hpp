@@ -26,6 +26,12 @@
 //   auto reply = Measure.call_async(peer, 1, 2.0);  // in and in/out values only:
 //   auto [code, gain, unit] = reply.get();           // result, then in/out and out values
 //
+// Asynchronous handlers answer later, from any thread; the worker is free meanwhile:
+//
+//   icp::serve_async("Add", [](icp::Respond<int> respond, int a, int b) { respond(a + b); });
+//   icp::serve_async(Measure, [](icp::Respond<std::tuple<int, double, std::string>> respond,
+//                                int channel, double gain) { respond({channel * 10, gain, "mV"}); });
+//
 // Level 2 objects (icp::Client, icp::Server) give control over connections, tokens
 // and threads; they release their handles in the destructor.
 //
@@ -40,6 +46,7 @@
 
 #include <msgpack.hpp>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -315,6 +322,109 @@ void convert(const msgpack::object& o, T& out, const std::string& what) {
 
 // ---- handlers ---------------------------------------------------------------------------
 
+}  // namespace detail
+
+// ---- replies of asynchronous handlers -----------------------------------------------------------
+
+// A reply finished later, from any thread (icp_reply_defer). Copies share it; the first
+// set() or fail() sends it, later ones throw icp::error(ICP_ERR_STATE). If the last copy is
+// destroyed unfinished, the caller gets a remote error instead of waiting for its timeout.
+class Reply {
+ public:
+  Reply() = default;
+  explicit Reply(icp_reply* deferred) : s_(std::make_shared<Shared>(deferred)) {}
+
+  void set(std::span<const std::uint8_t> data) const {
+    icp_reply* h = take();
+    const int status = icp_reply_set(h, data.data(), data.size());
+    if (status != ICP_OK) {   // e.g. too large: the handle is still ours
+      const std::string message = icp_last_error();
+      icp_reply_error(h, message.c_str());
+      detail::throw_status(status, message);
+    }
+  }
+  void fail(const std::string& message) const { icp_reply_error(take(), message.c_str()); }
+
+  // Sends the error unless the reply was finished; never throws.
+  void try_fail(const std::string& message) const noexcept {
+    if (icp_reply* h = s_ ? s_->h.exchange(nullptr) : nullptr) icp_reply_error(h, message.c_str());
+  }
+  bool finished() const { return !s_ || !s_->h.load(); }
+
+ private:
+  struct Shared {
+    explicit Shared(icp_reply* r) : h(r) {}
+    ~Shared() {
+      if (icp_reply* r = h.exchange(nullptr)) icp_reply_error(r, "the handler did not finish its reply");
+    }
+    std::atomic<icp_reply*> h;
+  };
+  icp_reply* take() const {
+    icp_reply* h = s_ ? s_->h.exchange(nullptr) : nullptr;
+    if (!h) throw error(ICP_ERR_STATE, "the reply was already sent");
+    return h;
+  }
+  std::shared_ptr<Shared> s_;
+};
+
+// The reply of an asynchronous handler with a result of type T: respond(value), or
+// respond.fail("text"). For a typed method T is its async_result: the result and the
+// in/out and out values, as Method::call_async returns them.
+template <typename T>
+class Respond {
+ public:
+  Respond(Reply reply, std::function<bytes(T&&)> encode) : reply_(std::move(reply)), encode_(std::move(encode)) {}
+  void operator()(T value) const { reply_.set(encode_(std::move(value))); }
+  void fail(const std::string& message) const { reply_.fail(message); }
+  // Fails with the exception's text (what() of a std::exception).
+  void fail(std::exception_ptr ex) const { reply_.fail(describe(ex)); }
+  const Reply& reply() const { return reply_; }
+
+  static std::string describe(std::exception_ptr ex) {
+    try {
+      std::rethrow_exception(ex);
+    } catch (const std::exception& e) {
+      return e.what();
+    } catch (...) {
+      return "unknown C++ exception";
+    }
+  }
+
+ private:
+  Reply reply_;
+  std::function<bytes(T&&)> encode_;
+};
+
+template <>
+class Respond<void> {
+ public:
+  Respond(Reply reply, std::function<bytes()> encode) : reply_(std::move(reply)), encode_(std::move(encode)) {}
+  void operator()() const { reply_.set(encode_()); }
+  void fail(const std::string& message) const { reply_.fail(message); }
+  void fail(std::exception_ptr ex) const { reply_.fail(Respond<int>::describe(ex)); }
+  const Reply& reply() const { return reply_; }
+
+ private:
+  Reply reply_;
+  std::function<bytes()> encode_;
+};
+
+namespace detail {
+
+template <typename T>
+struct is_respond : std::false_type {};
+template <typename T>
+struct is_respond<Respond<T>> : std::true_type {
+  using value_type = T;
+};
+
+// Defers 'reply' and returns the deferred handle as a Reply.
+inline Reply defer(icp_reply* reply) {
+  icp_reply* deferred = nullptr;
+  check(icp_reply_defer(reply, &deferred));
+  return Reply(deferred);
+}
+
 struct Handler {
   virtual ~Handler() = default;
   virtual void handle(std::span<const std::uint8_t> request, icp_reply* reply) = 0;
@@ -386,6 +496,83 @@ class DynamicHandler<F, R(A...)> final : public Handler {
   F fn_;
 };
 
+// Runs an asynchronous handler: a synchronous exception before it finished the reply
+// becomes the caller's remote error.
+template <typename Fn>
+void run_async(const Reply& reply, Fn&& fn) {
+  try {
+    fn();
+  } catch (const std::exception& ex) {
+    reply.try_fail(ex.what());
+  } catch (...) {
+    reply.try_fail("unknown C++ exception in handler");
+  }
+}
+
+class AsyncRawHandler final : public Handler {
+ public:
+  using Fn = std::function<void(std::span<const std::uint8_t>, Reply)>;
+  explicit AsyncRawHandler(Fn fn) : fn_(std::move(fn)) {}
+  void handle(std::span<const std::uint8_t> request, icp_reply* reply) override {
+    Reply later = defer(reply);
+    run_async(later, [&] { fn_(request, later); });
+  }
+
+ private:
+  Fn fn_;
+};
+
+// Plain function answered later: void(icp::Respond<R>, A...).
+template <typename F, typename Sig = typename fn_traits<F>::signature>
+class AsyncDynamicHandler;
+
+template <typename F, typename Ret, typename First, typename... A>
+class AsyncDynamicHandler<F, Ret(First, A...)> final : public Handler {
+  using RespondT = std::decay_t<First>;
+  static_assert(is_respond<RespondT>::value, "the first parameter of an asynchronous handler is icp::Respond<R>");
+
+ public:
+  AsyncDynamicHandler(std::string method, F fn) : method_(std::move(method)), fn_(std::move(fn)) {}
+
+  void handle(std::span<const std::uint8_t> request, icp_reply* reply) override {
+    // Arguments are checked before the reply is deferred: errors go back at once.
+    std::tuple<std::decay_t<A>...> args;
+    if constexpr (sizeof...(A) > 0) read(request, args);
+    Reply later = defer(reply);
+    run_async(later, [&] { std::apply(fn_, std::tuple_cat(std::make_tuple(make_respond(later)), std::move(args))); });
+  }
+
+ private:
+  static RespondT make_respond(const Reply& later) {
+    using T = typename is_respond<RespondT>::value_type;
+    if constexpr (std::is_void_v<T>) return RespondT(later, [] { return bytes{}; });
+    else return RespondT(later, [](T&& value) { return pack(value); });
+  }
+
+  template <typename Tuple>
+  void read(std::span<const std::uint8_t> request, Tuple& args) {
+    msgpack::object_handle handle;
+    try {
+      handle = parse(request);
+    } catch (const std::exception&) {
+      throw error(ICP_ERR_INVALID_ARG, "'" + method_ + "': request is not MessagePack");
+    }
+    const msgpack::object& o = handle.get();
+    if (o.type != msgpack::type::ARRAY || o.via.array.size != sizeof...(A))
+      throw error(ICP_ERR_INVALID_ARG, "'" + method_ + "' expects " + std::to_string(sizeof...(A)) +
+                                           " argument(s) in a MessagePack array");
+    read_args(o, args, std::index_sequence_for<A...>{});
+  }
+
+  template <typename Tuple, std::size_t... I>
+  void read_args(const msgpack::object& o, Tuple& args, std::index_sequence<I...>) {
+    (convert(o.via.array.ptr[I], std::get<I>(args), "'" + method_ + "' argument " + std::to_string(I + 1)), ...);
+  }
+
+  std::string method_;
+  F fn_;
+};
+
 }  // namespace detail
 
 class Client;
@@ -398,6 +585,7 @@ template <typename T, typename Decode>
 struct AsyncCall {
   std::promise<T> promise;
   Decode decode;
+  std::function<void(std::future<T>)> then;   // call_then: runs with the ready future
 
   static void on_result(int status, const std::uint8_t* data, std::size_t len, void* user_data) noexcept {
     std::unique_ptr<AsyncCall> self(static_cast<AsyncCall*>(user_data));
@@ -413,14 +601,40 @@ struct AsyncCall {
     } catch (...) {
       self->promise.set_exception(std::current_exception());
     }
+    if (self->then) {
+      try {
+        self->then(self->promise.get_future());
+      } catch (...) {
+        // A continuation reports its own errors; nothing may escape into the DLL.
+      }
+    }
   }
 };
+
+// Like start_async, but runs 'then' with the ready future on a DLL callback thread
+// (also when the call cannot start: then on the calling thread).
+template <typename T, typename Decode, typename Start>
+void start_then(Decode decode, std::function<void(std::future<T>)> then, Start&& start) {
+  std::unique_ptr<AsyncCall<T, Decode>> call(
+      new AsyncCall<T, Decode>{std::promise<T>(), std::move(decode), std::move(then)});
+  const int status = start(&AsyncCall<T, Decode>::on_result, static_cast<void*>(call.get()));
+  if (status == ICP_OK) {
+    call.release();
+    return;
+  }
+  try {
+    throw_status(status, icp_last_error());
+  } catch (...) {
+    call->promise.set_exception(std::current_exception());
+  }
+  call->then(call->promise.get_future());
+}
 
 // Starts an asynchronous call: start(callback, user_data) calls icp_*_async. Every error,
 // also one that stops the call from starting, comes from future.get().
 template <typename T, typename Decode, typename Start>
 std::future<T> start_async(Decode decode, Start&& start) {
-  std::unique_ptr<AsyncCall<T, Decode>> call(new AsyncCall<T, Decode>{std::promise<T>(), std::move(decode)});
+  std::unique_ptr<AsyncCall<T, Decode>> call(new AsyncCall<T, Decode>{std::promise<T>(), std::move(decode), {}});
   std::future<T> future = call->promise.get_future();
   const int status = start(&AsyncCall<T, Decode>::on_result, static_cast<void*>(call.get()));
   if (status == ICP_OK) {
@@ -488,6 +702,19 @@ std::future<R> call_async(const std::string& peer, const std::string& method, co
     return icp_call_async(peer.c_str(), method.c_str(), request.data(), request.size(), kDefaultCallTimeoutMs, cb,
                           user_data);
   });
+}
+
+// Asynchronous call with a continuation instead of a future to wait on: 'then' runs with
+// the ready future on a DLL callback thread. The way an asynchronous handler calls on:
+//   icp::call_then<int>(peer, "Add", [respond](std::future<int> f) { respond(f.get() * 2); }, 2, 3);
+template <typename R = void, typename Then, typename... A>
+void call_then(const std::string& peer, const std::string& method, Then then, const A&... args) {
+  const bytes request = pack_args(args...);
+  detail::start_then<R>(detail::unpack_as<R>(), std::function<void(std::future<R>)>(std::move(then)),
+                        [&](icp_result_cb cb, void* user_data) {
+                          return icp_call_async(peer.c_str(), method.c_str(), request.data(), request.size(),
+                                                kDefaultCallTimeoutMs, cb, user_data);
+                        });
 }
 
 // A peer with a fixed timeout: auto dev = icp::proxy("tcp://pc-b:5555"); dev.call<int>("Add", 2, 3).
@@ -695,6 +922,19 @@ class Method<R(P...)> {
     });
   }
 
+  // Asynchronous call with a continuation (see icp::call_then):
+  // Measure.call_then(peer, [](auto f) { auto [code, gain, unit] = f.get(); }, 1, 2.0).
+  template <typename Then, typename... S>
+  void call_then(const std::string& peer, Then then, S&&... sent) const {
+    const bytes request = make_async_request(std::forward<S>(sent)...);
+    detail::start_then<async_result>(reply_decoder(),
+                                     std::function<void(std::future<async_result>)>(std::move(then)),
+                                     [&](icp_result_cb cb, void* user_data) {
+                                       return icp_call_async(peer.c_str(), d_->name.c_str(), request.data(),
+                                                             request.size(), timeout_ms_, cb, user_data);
+                                     });
+  }
+
   // Asynchronous call through a level 2 client (its own timeout applies; it must
   // outlive the call).
   template <typename... S>
@@ -711,6 +951,55 @@ class Method<R(P...)> {
   // int value = measure(1, gain, unit). The building block of typed proxy classes.
   BoundMethod<R(P...)> bind(std::string peer) const;
   BoundMethod<R(P...)> bind(const Client& client) const;
+
+  // Server side of an asynchronous handler: the in and in/out values of a request.
+  sent_values read_sent(std::span<const std::uint8_t> request) const {
+    const auto handle = detail::parse(request);   // layout already checked by the DLL
+    const msgpack::object* a = detail::find_key(handle.get(), "a");
+    if (!a || a->type != msgpack::type::ARRAY || a->via.array.size != kSent)
+      throw error(ICP_ERR_INVALID_ARG, "'" + d_->name + "': malformed typed request");
+    sent_values sent{};
+    std::size_t k = 0;
+    std::apply([&](auto&... v) {
+      ((detail::convert(a->via.array.ptr[k], v, "'" + d_->name + "' argument " + std::to_string(k + 1)), ++k), ...);
+    }, sent);
+    return sent;
+  }
+
+  // Encodes what an asynchronous handler responds (async_result) as { r, o }.
+  template <typename V>
+  static bytes encode_result(V&& value) {
+    msgpack::sbuffer buffer;
+    msgpack::packer<msgpack::sbuffer> pk(buffer);
+    pk.pack_map(2);
+    detail::pack_key(pk, "r");
+    if constexpr (kReturned == 0) {
+      pk.pack(value);
+      detail::pack_key(pk, "o");
+      pk.pack_array(0);
+    } else if constexpr (std::is_void_v<R>) {
+      pk.pack_nil();
+      detail::pack_key(pk, "o");
+      pk.pack_array(static_cast<std::uint32_t>(kReturned));
+      std::apply([&pk](const auto&... v) { (pk.pack(v), ...); }, value);
+    } else {
+      pk.pack(std::get<0>(value));
+      detail::pack_key(pk, "o");
+      pk.pack_array(static_cast<std::uint32_t>(kReturned));
+      pack_tail(pk, value, std::make_index_sequence<kReturned>{});
+    }
+    return detail::take(buffer);
+  }
+  static bytes encode_void_result() {   // R void, no in/out or out parameters
+    msgpack::sbuffer buffer;
+    msgpack::packer<msgpack::sbuffer> pk(buffer);
+    pk.pack_map(2);
+    detail::pack_key(pk, "r");
+    pk.pack_nil();
+    detail::pack_key(pk, "o");
+    pk.pack_array(0);
+    return detail::take(buffer);
+  }
 
   // Server side: decodes the request, runs the handler, encodes { r, o }.
   template <typename F>
@@ -813,6 +1102,11 @@ class Method<R(P...)> {
         else return std::tuple_cat(std::make_tuple(std::move(result)), std::move(outs));
       }
     };
+  }
+
+  template <typename Tuple, std::size_t... I>
+  static void pack_tail(msgpack::packer<msgpack::sbuffer>& pk, const Tuple& value, std::index_sequence<I...>) {
+    (pk.pack(std::get<I + 1>(value)), ...);
   }
 
   template <bool Send, typename T>
@@ -967,6 +1261,31 @@ class TypedHandler final : public Handler {
   F fn_;
 };
 
+// Typed method answered later: void(icp::Respond<Method::async_result>, in and in/out values...).
+template <typename Sig, typename F>
+class AsyncTypedHandler final : public Handler {
+  using Result = typename Method<Sig>::async_result;
+
+ public:
+  AsyncTypedHandler(Method<Sig> method, F fn) : method_(std::move(method)), fn_(std::move(fn)) {}
+  void handle(std::span<const std::uint8_t> request, icp_reply* reply) override {
+    auto sent = method_.read_sent(request);
+    Reply later = defer(reply);
+    run_async(later, [&] { std::apply(fn_, std::tuple_cat(std::make_tuple(respond(later)), std::move(sent))); });
+  }
+
+ private:
+  static Respond<Result> respond(const Reply& later) {
+    if constexpr (std::is_void_v<Result>)
+      return Respond<void>(later, [] { return Method<Sig>::encode_void_result(); });
+    else
+      return Respond<Result>(later, [](Result&& value) { return Method<Sig>::encode_result(std::move(value)); });
+  }
+
+  Method<Sig> method_;
+  F fn_;
+};
+
 }  // namespace detail
 
 // ---- level 2: server ----------------------------------------------------------------------------
@@ -993,6 +1312,24 @@ class Server {
   template <typename Sig, typename F>
   Server& on(const Method<Sig>& method, F fn) {
     return add(method.name(), std::make_unique<detail::TypedHandler<Sig, F>>(method, std::move(fn)), &method.desc());
+  }
+
+  // Asynchronous handlers: the first parameter is icp::Respond<R>; answer through it
+  // later, from any thread. srv.on_async("Add", [](icp::Respond<int> r, int a, int b) { r(a + b); }).
+  template <typename F>
+  Server& on_async(const std::string& method, F fn) {
+    return add(method, std::make_unique<detail::AsyncDynamicHandler<F>>(method, std::move(fn)), nullptr);
+  }
+
+  // Typed: void(icp::Respond<Method::async_result>, in and in/out values...).
+  template <typename Sig, typename F>
+  Server& on_async(const Method<Sig>& method, F fn) {
+    return add(method.name(), std::make_unique<detail::AsyncTypedHandler<Sig, F>>(method, std::move(fn)),
+               &method.desc());
+  }
+
+  Server& on_raw_async(const std::string& method, detail::AsyncRawHandler::Fn fn) {
+    return add(method, std::make_unique<detail::AsyncRawHandler>(std::move(fn)), nullptr);
   }
 
   // Bytes in, bytes out, for your own serialization.
@@ -1063,6 +1400,22 @@ void serve(const Method<Sig>& method, F fn) {
 
 inline void serve_raw(const std::string& method, detail::RawHandler::Fn fn) {
   detail::serve_handler(method, std::make_unique<detail::RawHandler>(std::move(fn)), nullptr);
+}
+
+// Asynchronous handlers on the default server (see Server::on_async).
+template <typename F>
+void serve_async(const std::string& method, F fn) {
+  detail::serve_handler(method, std::make_unique<detail::AsyncDynamicHandler<F>>(method, std::move(fn)), nullptr);
+}
+
+template <typename Sig, typename F>
+void serve_async(const Method<Sig>& method, F fn) {
+  detail::serve_handler(method.name(), std::make_unique<detail::AsyncTypedHandler<Sig, F>>(method, std::move(fn)),
+                        &method.desc());
+}
+
+inline void serve_raw_async(const std::string& method, detail::AsyncRawHandler::Fn fn) {
+  detail::serve_handler(method, std::make_unique<detail::AsyncRawHandler>(std::move(fn)), nullptr);
 }
 
 inline void listen(const std::string& endpoint, int worker_threads = 0) {

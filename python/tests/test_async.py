@@ -157,11 +157,129 @@ class AsyncioTest(unittest.TestCase):
 
         asyncio.run(main())
 
-    def test_async_interfaces_cannot_be_served_yet(self):
+
+
+# ---- asynchronous handlers (Phase 3, task 2) -----------------------------------------------
+
+
+class MyDeviceAsync(DeviceAsync):
+    async def Measure(self, channel, gain):
+        await asyncio.sleep(0.01)
+        if channel == 99:
+            raise ValueError("no channel 99")
+        return 100 * channel, gain, "mV"
+
+    async def MoveTo(self, target, speed):
+        return MoveResult(0, target)
+
+    async def Add(self, a, b):
+        return a + b
+
+
+class AsyncHandlerTest(unittest.TestCase):
+    def test_async_handlers_free_the_worker(self):
         server = Server("tcp://127.0.0.1:0")
+
+        async def slow_add(a, b):
+            await asyncio.sleep(0.2)
+            return a + b
+
+        async def ping():
+            await asyncio.sleep(0)
+
+        async def fails(x):
+            await asyncio.sleep(0)
+            raise RuntimeError("failed later")
+
+        async def raw_later(request):
+            await asyncio.sleep(0)
+            return request[::-1]
+
+        server.register("SlowAdd", slow_add)
+        server.register("Ping", ping)
+        server.register("Fails", fails)
+        server.register_raw("RawLater", raw_later)
+        server.register("Lambda", lambda x: slow_add(x, 1))   # returns a coroutine: also async
+        server.start(1)   # four 200 ms calls overlap only if the worker is free
         try:
-            with self.assertRaisesRegex(TypeError, "task 2"):
-                server.register(DeviceAsync, object())
+            with Client(server.endpoint) as client:
+                start = time.perf_counter()
+                futures = [client.call_async("SlowAdd", i, 10) for i in range(4)]
+                self.assertEqual([f.result(5) for f in futures], [10, 11, 12, 13])
+                self.assertLess(time.perf_counter() - start, 0.6)
+                self.assertIsNone(client.call("Ping"))
+                with self.assertRaises(RemoteError) as ctx:
+                    client.call("Fails", 1)
+                self.assertIn("failed later", str(ctx.exception))
+                self.assertEqual(client.call_raw("RawLater", b"abc"), b"cba")
+                self.assertEqual(client.call("Lambda", 4), 5)
+        finally:
+            server.close()
+
+    def test_async_typed_and_interface_handlers(self):
+        server = Server("tcp://127.0.0.1:0")
+        server.register(DeviceAsync, MyDeviceAsync())
+        server.start(1)
+        try:
+            # A synchronous caller sees no difference.
+            self.assertEqual(Measure.call(server.endpoint, 2, 3.0), (200, 3.0, "mV"))
+            device = icp.proxy(Device, server.endpoint)   # only the methods it calls must exist
+            self.assertEqual(device.MoveTo(1.5, 1.0), MoveResult(0, 1.5))
+            with self.assertRaises(RemoteError):
+                Measure.call(server.endpoint, 99, 1.0)
+
+            async def main():
+                proxy = icp.proxy(DeviceAsync, server.endpoint)
+                self.assertEqual(await proxy.Add(2, 3), 5)
+
+            asyncio.run(main())
+        finally:
+            server.close()
+
+    def test_chain_calls_back_into_the_caller(self):
+        # A -> B -> A with one worker on A (report Section 25.4).
+        a = Server("tcp://127.0.0.1:0")
+        b = Server("tcp://127.0.0.1:0")
+        endpoints = {}
+        a.register("Inner", lambda x: x + 1)
+
+        async def outer(x):
+            return 10 * await icp.acall(endpoints["b"], "Middle", x)
+
+        a.register("Outer", outer)
+        b.register("Middle", lambda x: icp.call(endpoints["a"], "Inner", x * 2))
+        a.start(1)
+        b.start(1)
+        endpoints.update(a=a.endpoint, b=b.endpoint)
+        try:
+            self.assertEqual(icp.call(endpoints["a"], "Outer", 5), 110)
+        finally:
+            b.close()
+            a.close()
+
+    def test_handlers_run_on_the_application_loop(self):
+        server = Server("tcp://127.0.0.1:0")
+        seen = []
+
+        async def where():
+            seen.append(asyncio.get_running_loop())
+            return 1
+
+        server.register("Where", where)
+        server.start()
+
+        async def main():
+            icp.set_event_loop(asyncio.get_running_loop())
+            try:
+                self.assertEqual(await icp.acall(server.endpoint, "Where"), 1)
+                self.assertIs(seen[-1], asyncio.get_running_loop())
+            finally:
+                icp.set_event_loop(None)
+
+        try:
+            asyncio.run(main())
+            self.assertEqual(icp.call(server.endpoint, "Where"), 1)   # the library's loop again
+            self.assertIsNot(seen[-1], seen[0])
         finally:
             server.close()
 

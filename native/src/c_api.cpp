@@ -261,12 +261,15 @@ ICP_API int icp_reply_set(icp_reply* reply, const uint8_t* data, size_t len) {
     if (!reply) return fail(ICP_ERR_INVALID_ARG, "icp_reply_set: reply is NULL");
     if (!data && len > 0) return fail(ICP_ERR_INVALID_ARG, "icp_reply_set: data is NULL");
     if (reply->state != icp_reply::State::Empty)
-      return fail(ICP_ERR_STATE, "icp_reply_set: the reply was already set");
+      return fail(ICP_ERR_STATE, reply->state == icp_reply::State::Deferred
+                                     ? "icp_reply_set: the reply was deferred; finish the deferred handle"
+                                     : "icp_reply_set: the reply was already set");
     if (len > reply->max_payload)
       return fail(ICP_ERR_INVALID_ARG, "icp_reply_set: reply of " + std::to_string(len) +
                                            " bytes exceeds the maximum of " + std::to_string(reply->max_payload));
     reply->payload.assign(data, data + len);
     reply->state = icp_reply::State::Result;
+    if (reply->deferred) icp::rpc::finish_deferred(reply);   // sent; the handle is gone
     return int{ICP_OK};
   });
 }
@@ -275,9 +278,22 @@ ICP_API int icp_reply_error(icp_reply* reply, const char* message) {
   return guarded([&] {
     if (!reply) return fail(ICP_ERR_INVALID_ARG, "icp_reply_error: reply is NULL");
     if (reply->state != icp_reply::State::Empty)
-      return fail(ICP_ERR_STATE, "icp_reply_error: the reply was already set");
+      return fail(ICP_ERR_STATE, reply->state == icp_reply::State::Deferred
+                                     ? "icp_reply_error: the reply was deferred; finish the deferred handle"
+                                     : "icp_reply_error: the reply was already set");
     reply->error = message ? message : "";
     reply->state = icp_reply::State::Error;
+    if (reply->deferred) icp::rpc::finish_deferred(reply);
+    return int{ICP_OK};
+  });
+}
+
+ICP_API int icp_reply_defer(icp_reply* reply, icp_reply** deferred) {
+  return guarded([&] {
+    if (deferred) *deferred = nullptr;
+    if (!reply) return fail(ICP_ERR_INVALID_ARG, "icp_reply_defer: reply is NULL");
+    if (!deferred) return fail(ICP_ERR_INVALID_ARG, "icp_reply_defer: deferred is NULL");
+    *deferred = icp::rpc::defer_reply(*reply);
     return int{ICP_OK};
   });
 }

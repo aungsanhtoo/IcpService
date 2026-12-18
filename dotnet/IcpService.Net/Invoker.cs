@@ -36,8 +36,8 @@ internal sealed class DelegateShape
         {
             throw new ArgumentException(allowAsync
                 ? $"{method.Name}: use Task or Task<T> for asynchronous methods"
-                : "asynchronous handlers and typed delegates come with Phase 3, task 2: use a synchronous delegate, " +
-                  "Icp.CallAsync or a proxy interface with Task methods");
+                : "typed delegates (IcpMethod<TDelegate>) are synchronous: for Task methods use a service interface " +
+                  "(Register<TService>, Icp.Proxy) or a plain function (Register(name, delegate), Icp.CallAsync)");
         }
     }
 
@@ -79,7 +79,7 @@ internal static class Invoker
         var instance = Expression.Convert(Expression.Constant(target), shape.Invoke.DeclaringType!);
         Expression call = Expression.Call(instance, shape.Invoke, locals);
         var result = Expression.Variable(typeof(object), "result");
-        body.Add(shape.Return == typeof(void)
+        body.Add(shape.Invoke.ReturnType == typeof(void)   // a Task method returns its task
             ? call
             : Expression.Assign(result, Expression.Convert(call, typeof(object))));
         for (int i = 0; i < locals.Length; i++)
@@ -126,29 +126,60 @@ internal static class Invoker
         if (shape.HasByRef)
             throw new ArgumentException($"'{method}': ref and out parameters need a typed method (IcpMethod<TDelegate>)");
         var run = ForHandler(fn, shape);
-        return request =>
+        return request => EncodeResult(shape, run(ReadArgs(method, shape, request)));
+    }
+
+    /// <summary>A plain function returning Task or Task&lt;T&gt; as an asynchronous handler;
+    /// null for a synchronous function.</summary>
+    public static IcpAsyncHandler? DynamicAsync(string method, Delegate fn)
+    {
+        var shape = new DelegateShape(fn.GetType().GetMethod("Invoke")!, allowAsync: true);
+        if (!shape.IsAsync) return null;
+        var run = ForHandler(fn, shape);
+        var resultOf = TaskResult(shape.Return);
+        return async request =>
         {
-            var args = new object?[shape.Count];
-            if (shape.Count > 0)
-            {
-                var reader = new MessagePackReader(request.ToArray());
-                int count;
-                try { count = reader.ReadArrayHeader(); }
-                catch (MessagePackSerializationException) { count = -1; }
-                catch (EndOfStreamException) { count = -1; }
-                if (count != shape.Count)
-                    throw new IcpException(IcpStatus.InvalidArgument,
-                        $"'{method}' expects {shape.Count} argument(s) in a MessagePack array");
-                for (int i = 0; i < count; i++)
-                    args[i] = Codec.Read(ref reader, shape.Types[i], $"'{method}' argument {i + 1}", IcpStatus.InvalidArgument);
-            }
-            object? result = run(args);
-            if (shape.Return == typeof(void)) return null;
-            var buffer = new ArrayBufferWriter<byte>(64);
-            var writer = new MessagePackWriter(buffer);
-            Codec.Write(ref writer, shape.Return, result);
-            writer.Flush();
-            return buffer.WrittenSpan.ToArray();
+            var task = (Task?)run(ReadArgs(method, shape, request.Span))
+                       ?? throw new InvalidOperationException($"'{method}' returned a null task");
+            await task.ConfigureAwait(false);
+            return EncodeResult(shape, resultOf(task));
         };
+    }
+
+    /// <summary>The result of a completed Task&lt;T&gt; as an object (null for Task).</summary>
+    public static Func<Task, object?> TaskResult(Type resultType)
+    {
+        if (resultType == typeof(void)) return _ => null;
+        var task = Expression.Parameter(typeof(Task), "task");
+        var taskType = typeof(Task<>).MakeGenericType(resultType);
+        var body = Expression.Convert(Expression.Property(Expression.Convert(task, taskType), "Result"), typeof(object));
+        return Expression.Lambda<Func<Task, object?>>(body, task).Compile();
+    }
+
+    private static object?[] ReadArgs(string method, DelegateShape shape, ReadOnlySpan<byte> request)
+    {
+        var args = new object?[shape.Count];
+        if (shape.Count == 0) return args;
+        var reader = new MessagePackReader(request.ToArray());
+        int count;
+        try { count = reader.ReadArrayHeader(); }
+        catch (MessagePackSerializationException) { count = -1; }
+        catch (EndOfStreamException) { count = -1; }
+        if (count != shape.Count)
+            throw new IcpException(IcpStatus.InvalidArgument,
+                $"'{method}' expects {shape.Count} argument(s) in a MessagePack array");
+        for (int i = 0; i < count; i++)
+            args[i] = Codec.Read(ref reader, shape.Types[i], $"'{method}' argument {i + 1}", IcpStatus.InvalidArgument);
+        return args;
+    }
+
+    private static byte[]? EncodeResult(DelegateShape shape, object? result)
+    {
+        if (shape.Return == typeof(void)) return null;
+        var buffer = new ArrayBufferWriter<byte>(64);
+        var writer = new MessagePackWriter(buffer);
+        Codec.Write(ref writer, shape.Return, result);
+        writer.Flush();
+        return buffer.WrittenSpan.ToArray();
     }
 }

@@ -78,9 +78,8 @@ int icp_call_async(const char* peer, const char* method,
    `RunContinuationsAsynchronously`, so awaiting code resumes on the thread pool. Python sets
    the future on the callback thread: `add_done_callback` functions run there and should be
    short; `asyncio.wrap_future` moves the result to the event loop.
-10. **Serving asynchronous methods is task 2.** C# interfaces with `Task` methods and Python
-    interfaces with `async def` stubs can be used by proxies now; registering them on a server
-    is refused with a message that points to task 2.
+10. **Serving asynchronous methods is task 2** (done, see below). In task 1 they could be
+    used by proxies only.
 
 ### Tests
 
@@ -97,3 +96,81 @@ int icp_call_async(const char* peer, const char* method,
   proxies with `Task` and `async def` methods against a server that serves the synchronous
   interface, the asyncio event loop running while a call waits, and refusal to serve
   asynchronous interfaces.
+
+## Asynchronous handlers: decisions from task 2
+
+One function is appended to `icpservice.h` (28 in all):
+
+```c
+int icp_reply_defer(icp_reply* reply, icp_reply** deferred);
+```
+
+1. **Deferring, not a second handler type.** A handler stays an `icp_handler`. To answer
+   later it calls `icp_reply_defer` and returns `ICP_OK` at once; the worker thread is free for
+   other requests. The deferred handle is finished exactly once, from any thread, with the
+   existing `icp_reply_set` or `icp_reply_error`, which send the reply and release the handle.
+   No new callback type and no change for existing handlers; every binding builds on this.
+2. **Errors keep the handle.** If `icp_reply_set` fails (reply above the payload limit), the
+   handle stays valid so the reply can still be finished with `icp_reply_error`. Setting the
+   original reply after deferring, or deferring twice, fails with `ICP_ERR_STATE`. The status a
+   handler returns after deferring is ignored.
+3. **A deferred reply may outlive its server.** It holds the connection and the I/O runtime,
+   not the server. `icp_server_stop` and `icp_server_destroy` do not wait for deferred replies;
+   the connections close, so their callers get `ICP_ERR_DISCONNECTED`, and finishing a reply
+   afterwards sends nothing and frees it. One-way calls can be deferred too. A handle that is
+   never finished leaks and its caller times out; the bindings prevent this (point 5).
+4. **Calling back into the caller works.** A handler that waits for another service with a
+   deferred reply and an asynchronous call holds no worker, so a call back into its own
+   process is served even with one worker thread. Tested in all four layers with the chain
+   A → B → A, A having one worker (`AsyncHandler.CallbackIntoTheCallerWithOneWorker` and the
+   binding tests); with a blocking handler the same chain waits until it times out.
+
+### Bindings
+
+| | C++ (`icp.hpp`) | C# | Python |
+|---|---|---|---|
+| Plain function | `on_async` / `icp::serve_async`, first parameter `icp::Respond<R>` | `Register` / `Icp.Serve` with a delegate returning `Task` or `Task<T>` | `async def` function (or any function returning an awaitable) |
+| Typed method | `on_async(Method, fn)`: `Respond<async_result>`, in and in/out values | interface methods returning `Task`/`Task<T>` (`Register<TService>`) | `async def` handlers of a `Method` or interface |
+| Byte level | `on_raw_async` / `serve_raw_async` with `icp::Reply` | `RegisterRawAsync` / `Icp.ServeRawAsync` with `IcpAsyncHandler` | a raw handler returning an awaitable |
+| Calling on | `icp::call_then`, `Method::call_then` (continuation) | `await Icp.CallAsync` | `await icp.acall`, `await Method.acall` |
+
+5. **C++: `icp::Respond<T>` and `icp::Reply`.** The handler receives `Respond<R>` and calls
+   `respond(value)` or `respond.fail(text)` later, from any thread. Copies share one reply; the
+   first answer sends it, a second throws `icp::error(ICP_ERR_STATE)`. When the last copy is
+   destroyed unanswered, the caller gets a remote error ("the handler did not finish its
+   reply") instead of waiting for its timeout. An exception thrown before answering becomes the
+   caller's remote error. Typed asynchronous handlers mirror `call_async`: they receive the in
+   and in/out values and respond with `async_result` (the result and the in/out and out values,
+   or just `R`).
+6. **C++: `call_then`.** `std::future` has no continuation, and waiting on `get()` inside a
+   handler would hold a thread again. `icp::call_then<R>(peer, method, then, args...)` and
+   `Method::call_then(peer, then, sent...)` run `then(std::future<R>)` with the ready future on
+   a DLL callback thread, so a handler can call on and respond from the continuation.
+7. **C#: `Task` is the marker.** A plain function or an interface method returning `Task` or
+   `Task<T>` is registered as an asynchronous handler; its signature is that of the synchronous
+   method, so callers cannot tell the difference. The reply is finished when the task completes
+   (a faulted task sends its exception's message, a cancelled one an error). `ValueTask` is
+   refused, as are `ref`/`out` parameters on `Task` methods. Typed delegates
+   (`IcpMethod<TDelegate>`) stay synchronous; services use interfaces.
+8. **Python: an awaitable result is the marker.** A handler that returns an awaitable (every
+   `async def`, also a lambda returning a coroutine) is asynchronous. It runs on an event loop:
+   the library's own, on a daemon thread started on first use, or the application's after
+   `icp.set_event_loop(loop)` (for example the running loop of an asyncio program, so handlers
+   share its state without locks). `set_event_loop(None)` goes back to the library's loop.
+9. **Server stop.** Asynchronous handlers are not waited for when a server stops; replies
+   they finish later are dropped (point 3). Task 5 (cancellation) will let a stopping server
+   cancel them.
+
+### Tests
+
+- Native (`test_async.cpp`, 4 tests): four deferred 200 ms calls on one worker overlap, a
+  deferred error, misuse (set after defer, defer twice, NULL, oversized reply then error),
+  finishing after the server is destroyed, and the A → B → A chain with one worker.
+- C++ wrapper (`test_wrapper.cpp`, 4 tests): `on_async` with `Respond<int>` and
+  `Respond<void>`, `on_raw_async`; typed handlers with tuples, `R` only and out values only;
+  errors (exception, dropped reply, answering twice, argument errors); the chain with
+  `call_then`, and `Method::call_then`.
+- C# (`AsyncTests.cs`, 3 tests and an updated one) and Python (`test_async.py`, 4 tests): the
+  worker is free while handlers wait, errors, asynchronous interfaces served and called by
+  synchronous and asynchronous callers, the chain with one worker, and (Python) handlers on the
+  application's event loop.

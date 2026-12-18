@@ -458,6 +458,11 @@ class Method(MethodDescription):
             except _Wrong as ex:
                 raise IcpError(Status.INVALID_ARG, f"{ex} has the wrong type") from None
             result = fn(*args)
+            if inspect.isawaitable(result):   # async def handler: encoded when it completes
+                return _then_encode(result, encode)
+            return encode(result)
+
+        def encode(result: Any) -> bytes:
             if expected == 0:
                 values = []
             elif expected == 1:
@@ -536,9 +541,15 @@ def _plain_handler(method_name: str, fn: Callable[..., Any]) -> Callable[[bytes]
                 raise IcpError(Status.INVALID_ARG,
                                f"'{method_name}' expects {count} argument(s) in a MessagePack array") from None
         result = fn(*args)
+        if inspect.isawaitable(result):   # async def handler: encoded when it completes
+            return _then_encode(result, lambda value: None if value is None else pack(value))
         return None if result is None else pack(result)
 
     return handle
+
+
+async def _then_encode(awaitable: Any, encode: Callable[[Any], Any]) -> Any:
+    return encode(await awaitable)
 
 
 def _plain_result(reply: bytes, method_name: str) -> Any:
@@ -577,10 +588,6 @@ def _register(name_or_method: Any, fn: Callable | None, add_raw: Callable[[Any, 
             raise TypeError(f"pass an object that implements {name_or_method.__name__}: "
                             f"serve({name_or_method.__name__}, implementation)")
         contract = _contract(name_or_method)
-        if any(m._is_async for m in contract.values()):
-            attr = next(a for a, m in contract.items() if m._is_async)
-            raise TypeError(f"{name_or_method.__name__}.{attr}: serving async def methods comes with Phase 3, task 2; "
-                            "serve an interface with plain methods (an async interface may still call it)")
         for attr, m in contract.items():
             add_raw(m, m._handler(_implementation_of(name_or_method, fn, attr)))
         return fn

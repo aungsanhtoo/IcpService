@@ -103,18 +103,96 @@ public class AsyncTests
     }
 
     [Fact]
-    public void TaskMethodsCannotHaveRefParametersOrBeServed()
+    public void TaskMethodsCannotHaveRefParameters()
     {
         Assert.Throws<ArgumentException>(() => Icp.Proxy<IAsyncWithRef>("tcp://127.0.0.1:1"));
         using var server = new IcpServer("tcp://127.0.0.1:0");
-        var ex = Assert.Throws<ArgumentException>(() => server.Register<IDeviceAsync>(new DeviceAsync()));
-        Assert.Contains("task 2", ex.Message);
+        Assert.Throws<ArgumentException>(() => server.Register<IAsyncWithRef>(null!));
     }
+
+    // ---- asynchronous handlers (Phase 3, task 2) ----------------------------------------------
 
     private sealed class DeviceAsync : IDeviceAsync
     {
-        public Task<MoveResult> MoveTo(double target, double speed) => Task.FromResult(new MoveResult(0, target));
+        public int Resets;
+        public async Task<MoveResult> MoveTo(double target, double speed)
+        {
+            await Task.Delay(10);
+            return speed <= 0 ? throw new ArgumentException("speed must be positive") : new MoveResult(0, target);
+        }
         public Task<int> AddAsync(int a, int b) => Task.FromResult(a + b);
-        public Task Reset() => Task.CompletedTask;
+        public Task Reset()
+        {
+            Interlocked.Increment(ref Resets);
+            return Task.CompletedTask;
+        }
+    }
+
+    [Fact]
+    public async Task AsyncHandlersFreeTheWorker()
+    {
+        using var server = new IcpServer("tcp://127.0.0.1:0");
+        server.Register("SlowAdd", async (int a, int b) =>
+        {
+            await Task.Delay(200);
+            return a + b;
+        });
+        server.Register("Ping", async () => await Task.Yield());
+        server.Register("Fails", async (int x) =>
+        {
+            await Task.Delay(1);
+            return x > 0 ? throw new InvalidOperationException("failed later") : x;
+        });
+        server.RegisterRawAsync("RawLater", async request =>
+        {
+            await Task.Delay(1);
+            return request.ToArray().Reverse().ToArray();
+        });
+        server.Start(workerThreads: 1);   // four 200 ms calls overlap only if the worker is free
+        using var client = IcpClient.Connect(server.Endpoint!);
+
+        var watch = Stopwatch.StartNew();
+        var sums = Enumerable.Range(0, 4).Select(i => client.CallAsync<int>("SlowAdd", i, 10)).ToArray();
+        int[] results = await Task.WhenAll(sums);
+        Assert.Equal(new[] { 10, 11, 12, 13 }, results);
+        Assert.True(watch.ElapsedMilliseconds < 600, $"took {watch.ElapsedMilliseconds} ms");
+
+        client.Call("Ping");
+        var ex = Assert.Throws<IcpRemoteException>(() => client.Call<int>("Fails", 1));
+        Assert.Contains("failed later", ex.Message);
+        Assert.Equal(new byte[] { 3, 2, 1 }, client.CallRaw("RawLater", new byte[] { 1, 2, 3 }));
+    }
+
+    [Fact]
+    public async Task AsyncInterfaceIsServed()
+    {
+        var device = new DeviceAsync();
+        using var server = new IcpServer("tcp://127.0.0.1:0");
+        server.Register<IDeviceAsync>(device);
+        server.Start(workerThreads: 1);
+        var proxy = Icp.Proxy<IDeviceAsync>(server.Endpoint!);
+        Assert.Equal(new MoveResult(0, 2.5), await proxy.MoveTo(2.5, 1));
+        Assert.Equal(7, await proxy.AddAsync(3, 4));
+        await proxy.Reset();
+        Assert.Equal(1, device.Resets);
+        var ex = await Assert.ThrowsAsync<IcpRemoteException>(() => proxy.MoveTo(1, 0));
+        Assert.Contains("speed must be positive", ex.Message);
+    }
+
+    /// <summary>A -> B -> A with one worker on A (report Section 25.4): A's handler awaits B,
+    /// B calls back into A; A's worker is free while A's handler waits.</summary>
+    [Fact]
+    public async Task ChainCallsBackIntoTheCaller()
+    {
+        using var a = new IcpServer("tcp://127.0.0.1:0");
+        using var b = new IcpServer("tcp://127.0.0.1:0");
+        string? aEndpoint = null, bEndpoint = null;
+        a.Register("Inner", (int x) => x + 1);
+        a.Register("Outer", async (int x) => 10 * await Icp.CallAsync<int>(bEndpoint!, "Middle", x));
+        b.Register("Middle", (int x) => Icp.Call<int>(aEndpoint!, "Inner", x * 2));
+        a.Start(workerThreads: 1);
+        b.Start(workerThreads: 1);
+        (aEndpoint, bEndpoint) = (a.Endpoint, b.Endpoint);
+        Assert.Equal(110, await Icp.CallAsync<int>(aEndpoint!, "Outer", 5));
     }
 }

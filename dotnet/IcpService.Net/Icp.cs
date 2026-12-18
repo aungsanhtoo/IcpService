@@ -158,7 +158,8 @@ public static unsafe class Icp
     {
         ArgumentNullException.ThrowIfNull(method);
         ArgumentNullException.ThrowIfNull(function);
-        ServeRaw(method, Invoker.Dynamic(method, function));
+        if (Invoker.DynamicAsync(method, function) is { } asyncHandler) ServeRawAsync(method, asyncHandler);
+        else ServeRaw(method, Invoker.Dynamic(method, function));
     }
 
     /// <summary>Serves a typed method on the default server; the handler has the method's
@@ -192,10 +193,31 @@ public static unsafe class Icp
         Dispatch.CheckOrUnpin(status, user);
     }
 
+    /// <summary>Asynchronous form of <see cref="ServeRaw(string, IcpHandler)"/> (see <see cref="IcpAsyncHandler"/>).</summary>
+    public static void ServeRawAsync(string method, IcpAsyncHandler handler)
+    {
+        ArgumentNullException.ThrowIfNull(method);
+        ArgumentNullException.ThrowIfNull(handler);
+        nint user = Dispatch.PinForever(handler);
+        Dispatch.CheckOrUnpin(Native.icp_serve(method, Dispatch.Entry, user), user);
+    }
+
+    /// <summary>Asynchronous typed form of <see cref="ServeRaw(IcpMethod, IcpHandler)"/>.</summary>
+    public static void ServeRawAsync(IcpMethod method, IcpAsyncHandler handler)
+    {
+        ArgumentNullException.ThrowIfNull(method);
+        ArgumentNullException.ThrowIfNull(handler);
+        nint user = Dispatch.PinForever(handler);
+        int status;
+        using (var native = new NativeMethod(method))
+            status = Native.icp_serve_typed(native.Pointer, Dispatch.Entry, user);
+        Dispatch.CheckOrUnpin(status, user);
+    }
+
     /// <summary>Serves every method of a service interface on the default server:
     /// <c>Icp.Serve&lt;IDevice&gt;(new Device())</c>.</summary>
     public static void Serve<TService>(TService implementation) where TService : class =>
-        ServiceContract.For(typeof(TService)).Register(implementation, ServeRaw);
+        ServiceContract.For(typeof(TService)).Register(implementation, ServeRaw, ServeRawAsync);
 
     /// <summary>Starts the default server, once per process (a failed listen may be retried).
     /// It requires no auth token yet: listen on 127.0.0.1, or use <see cref="IcpServer"/>
