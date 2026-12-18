@@ -30,6 +30,12 @@ using Clock = std::chrono::steady_clock;
 
 namespace {
 
+// Heartbeat timings of the tests: short to keep the tests quick, with room for a busy CI
+// machine, where a thread can stall for well over 100 ms.
+constexpr int kIntervalMs = 100;
+constexpr int kTimeoutMs = 600;
+constexpr auto kTimeout = std::chrono::milliseconds(kTimeoutMs);
+
 // Sets the process-wide heartbeat for one test and restores the default afterwards.
 struct HeartbeatScope {
   HeartbeatScope(int interval_ms, int timeout_ms) { EXPECT_EQ(icp_set_heartbeat(interval_ms, timeout_ms), ICP_OK); }
@@ -171,7 +177,7 @@ void raw_handshake(asio::ip::tcp::socket& raw, std::uint16_t port, std::uint32_t
 }
 
 template <typename F>
-bool eventually(F condition, std::chrono::milliseconds limit = 3s) {
+bool eventually(F condition, std::chrono::milliseconds limit = 5s) {
   const auto end = Clock::now() + limit;
   while (Clock::now() < end) {
     if (condition()) return true;
@@ -212,14 +218,14 @@ TEST(Heartbeat, ClientAnnouncesItsTimeout) {
 TEST(Heartbeat, SilentServerFailsWaitingCallsAtOnce) {
   FakeServer fake(1);
   auto client = icp::transport::Client::connect(*icp::transport::parse_endpoint(fake.endpoint()),
-                                                with_heartbeat(50, 200), 2s);
+                                                with_heartbeat(kIntervalMs, kTimeoutMs), 2s);
   const auto start = Clock::now();
   const auto r = client->call("Echo", Bytes{1, 2, 3}, 10s);
   const auto took = Clock::now() - start;
   EXPECT_EQ(r.status, ICP_ERR_DISCONNECTED);
   EXPECT_NE(r.error.find("heartbeat"), std::string::npos) << r.error;
-  EXPECT_GE(took, 180ms);
-  EXPECT_LT(took, 2s);   // not the 10 s call timeout
+  EXPECT_GE(took, kTimeout - 50ms);
+  EXPECT_LT(took, 5s);   // not the 10 s call timeout
   EXPECT_FALSE(client->is_open());
 }
 
@@ -235,8 +241,8 @@ TEST(Heartbeat, OffWaitsForTheCallTimeout) {
 TEST(Heartbeat, IdleConnectionStaysOpen) {
   TestServer server;
   auto client = icp::transport::Client::connect(*icp::transport::parse_endpoint(server.endpoint.c_str()),
-                                                with_heartbeat(50, 200), 2s);
-  std::this_thread::sleep_for(800ms);   // four timeouts without calls
+                                                with_heartbeat(kIntervalMs, kTimeoutMs), 2s);
+  std::this_thread::sleep_for(3 * kTimeout);   // three timeouts without calls
   EXPECT_TRUE(client->is_open());
   const auto r = client->call("Echo", Bytes{7}, 2s);
   EXPECT_EQ(r.status, ICP_OK);
@@ -245,23 +251,23 @@ TEST(Heartbeat, IdleConnectionStaysOpen) {
 TEST(Heartbeat, SlowHandlerKeepsTheConnection) {
   // The handler takes three heartbeat timeouts; the server's I/O thread still answers
   // heartbeats meanwhile.
-  HeartbeatScope scope(50, 200);
+  HeartbeatScope scope(kIntervalMs, kTimeoutMs);
   TestServer server;
   icp_client* client = nullptr;
-  ASSERT_EQ(icp_client_connect(server.endpoint.c_str(), nullptr, 2000, &client), ICP_OK);
-  const uint8_t tenths = 60;   // 600 ms
+  ASSERT_EQ(icp_client_connect(server.endpoint.c_str(), nullptr, 5000, &client), ICP_OK);
+  const uint8_t tenths = 3 * kTimeoutMs / 10;   // handler sleeps 3 * kTimeout (1.8 s)
   uint8_t* resp = nullptr;
   size_t resp_len = 0;
-  EXPECT_EQ(icp_client_call(client, "Slow", &tenths, 1, &resp, &resp_len, 5000), ICP_OK) << icp_last_error();
+  EXPECT_EQ(icp_client_call(client, "Slow", &tenths, 1, &resp, &resp_len, 10000), ICP_OK) << icp_last_error();
   icp_buffer_free(resp);
   icp_client_destroy(client);
 }
 
 TEST(Heartbeat, AsyncCallFailsAtOnce) {
-  HeartbeatScope scope(50, 200);
+  HeartbeatScope scope(kIntervalMs, kTimeoutMs);
   FakeServer fake(1);
   icp_client* client = nullptr;
-  ASSERT_EQ(icp_client_connect(fake.endpoint().c_str(), nullptr, 2000, &client), ICP_OK);
+  ASSERT_EQ(icp_client_connect(fake.endpoint().c_str(), nullptr, 5000, &client), ICP_OK);
 
   struct Result {
     std::mutex m;
@@ -283,7 +289,7 @@ TEST(Heartbeat, AsyncCallFailsAtOnce) {
             ICP_OK);
   {
     std::unique_lock lock(result.m);
-    ASSERT_TRUE(result.cv.wait_for(lock, 2s, [&] { return result.status != -1; }));
+    ASSERT_TRUE(result.cv.wait_for(lock, 5s, [&] { return result.status != -1; }));
     EXPECT_EQ(result.status, ICP_ERR_DISCONNECTED);
     EXPECT_NE(result.error.find("heartbeat"), std::string::npos) << result.error;
   }
@@ -297,7 +303,7 @@ TEST(Heartbeat, ServerClosesClientThatGoesSilent) {
   server->start([](const std::shared_ptr<icp::transport::Session>&, Frame&&) {});
   asio::io_context io;
   asio::ip::tcp::socket raw(io);
-  raw_handshake(raw, server->local_endpoint().port, 200);
+  raw_handshake(raw, server->local_endpoint().port, kTimeoutMs);
   EXPECT_EQ(server->session_count(), 1u);
 
   const auto start = Clock::now();
@@ -305,7 +311,7 @@ TEST(Heartbeat, ServerClosesClientThatGoesSilent) {
   std::error_code ec;
   asio::read(raw, asio::buffer(&byte, 1), ec);   // blocks until the server closes
   EXPECT_TRUE(ec) << "the server should close the connection";
-  EXPECT_LT(Clock::now() - start, 2s);
+  EXPECT_LT(Clock::now() - start, 5s);
   EXPECT_TRUE(eventually([&] { return server->session_count() == 0; }));
 }
 
@@ -335,10 +341,10 @@ TEST(Heartbeat, SettingsAreChecked) {
 }
 
 TEST(Heartbeat, ClientHandleConnectsAgainAfterTheConnectionDied) {
-  HeartbeatScope scope(50, 200);
+  HeartbeatScope scope(kIntervalMs, kTimeoutMs);
   FakeServer fake(1);   // first connection silent, the next one answers
   icp_client* client = nullptr;
-  ASSERT_EQ(icp_client_connect(fake.endpoint().c_str(), nullptr, 2000, &client), ICP_OK);
+  ASSERT_EQ(icp_client_connect(fake.endpoint().c_str(), nullptr, 5000, &client), ICP_OK);
   const uint8_t req[] = {4, 5};
   uint8_t* resp = nullptr;
   size_t resp_len = 0;
@@ -346,7 +352,7 @@ TEST(Heartbeat, ClientHandleConnectsAgainAfterTheConnectionDied) {
   EXPECT_NE(std::string(icp_last_error()).find("heartbeat"), std::string::npos) << icp_last_error();
 
   // Not sent again by itself; the next call opens a new connection.
-  ASSERT_EQ(icp_client_call(client, "Echo", req, 2, &resp, &resp_len, 2000), ICP_OK) << icp_last_error();
+  ASSERT_EQ(icp_client_call(client, "Echo", req, 2, &resp, &resp_len, 5000), ICP_OK) << icp_last_error();
   EXPECT_EQ(resp_len, 2u);
   icp_buffer_free(resp);
   EXPECT_EQ(fake.accepted(), 2);
@@ -355,10 +361,10 @@ TEST(Heartbeat, ClientHandleConnectsAgainAfterTheConnectionDied) {
 }
 
 TEST(Heartbeat, AsyncCallConnectsAgainAfterTheConnectionDied) {
-  HeartbeatScope scope(50, 200);
+  HeartbeatScope scope(kIntervalMs, kTimeoutMs);
   FakeServer fake(1);
   icp_client* client = nullptr;
-  ASSERT_EQ(icp_client_connect(fake.endpoint().c_str(), nullptr, 2000, &client), ICP_OK);
+  ASSERT_EQ(icp_client_connect(fake.endpoint().c_str(), nullptr, 5000, &client), ICP_OK);
   const uint8_t req = 9;
   uint8_t* resp = nullptr;
   size_t resp_len = 0;
@@ -370,7 +376,7 @@ TEST(Heartbeat, AsyncCallConnectsAgainAfterTheConnectionDied) {
     int status = -1;
   } result;
   ASSERT_EQ(icp_client_call_async(
-                client, "Echo", &req, 1, 2000,
+                client, "Echo", &req, 1, 5000,
                 [](int status, const uint8_t*, size_t, void* user) {
                   auto* r = static_cast<Result*>(user);
                   std::lock_guard lock(r->m);
@@ -380,14 +386,14 @@ TEST(Heartbeat, AsyncCallConnectsAgainAfterTheConnectionDied) {
                 &result),
             ICP_OK);
   std::unique_lock lock(result.m);
-  ASSERT_TRUE(result.cv.wait_for(lock, 3s, [&] { return result.status != -1; }));
+  ASSERT_TRUE(result.cv.wait_for(lock, 5s, [&] { return result.status != -1; }));
   EXPECT_EQ(result.status, ICP_OK);
   lock.unlock();
   icp_client_destroy(client);
 }
 
 TEST(Heartbeat, OneLineCallConnectsAgainAfterTheConnectionDied) {
-  HeartbeatScope scope(50, 200);
+  HeartbeatScope scope(kIntervalMs, kTimeoutMs);
   FakeServer fake(1);
   const uint8_t req = 3;
   struct Out {
@@ -395,21 +401,21 @@ TEST(Heartbeat, OneLineCallConnectsAgainAfterTheConnectionDied) {
   } out;
   auto keep = [](int status, const uint8_t*, size_t, void* user) { static_cast<Out*>(user)->status = status; };
   EXPECT_EQ(icp_call(fake.endpoint().c_str(), "Echo", &req, 1, 10000, keep, &out), ICP_ERR_DISCONNECTED);
-  EXPECT_EQ(icp_call(fake.endpoint().c_str(), "Echo", &req, 1, 2000, keep, &out), ICP_OK) << icp_last_error();
+  EXPECT_EQ(icp_call(fake.endpoint().c_str(), "Echo", &req, 1, 5000, keep, &out), ICP_OK) << icp_last_error();
   EXPECT_EQ(out.status, ICP_OK);
 }
 
 TEST(Heartbeat, DestroyedClientHandleFailsItsPendingReconnect) {
   // Destroying the handle while an asynchronous call is still connecting completes that
   // call with ICP_ERR_DISCONNECTED or its result, exactly once.
-  HeartbeatScope scope(50, 200);
+  HeartbeatScope scope(kIntervalMs, kTimeoutMs);
   TestServer server;
   icp_client* client = nullptr;
-  ASSERT_EQ(icp_client_connect(server.endpoint.c_str(), nullptr, 2000, &client), ICP_OK);
+  ASSERT_EQ(icp_client_connect(server.endpoint.c_str(), nullptr, 5000, &client), ICP_OK);
   std::atomic<int> calls{0};
   const uint8_t req = 1;
   ASSERT_EQ(icp_client_call_async(
-                client, "Echo", &req, 1, 2000,
+                client, "Echo", &req, 1, 5000,
                 [](int, const uint8_t*, size_t, void* user) { ++*static_cast<std::atomic<int>*>(user); }, &calls),
             ICP_OK);
   icp_client_destroy(client);

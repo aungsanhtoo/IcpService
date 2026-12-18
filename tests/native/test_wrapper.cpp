@@ -361,7 +361,7 @@ TEST(Wrapper, HeartbeatSettings) {
 }
 
 TEST(Wrapper, ClientConnectsAgainAfterTheServerRestarted) {
-  icp::set_heartbeat(50, 200);
+  icp::set_heartbeat(100, 600);
   auto server = std::make_unique<icp::Server>("tcp://127.0.0.1:0");
   server->on("Add", [](int a, int b) { return a + b; });
   server->start();

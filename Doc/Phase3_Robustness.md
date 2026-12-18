@@ -230,7 +230,8 @@ Reconnecting needs no binding code: the bindings call the handle functions of th
 
 ### Tests
 
-- Native (`test_heartbeat.cpp`, 14 tests), against a fake server that completes the handshake
+- Native (`test_heartbeat.cpp`, 14 tests, with a 100 ms interval and a 600 ms
+  timeout to leave room for busy CI machines), against a fake server that completes the handshake
   and then stays silent: the handshake carries `"hb"` only when set; a blocking and an
   asynchronous call on a silent server fail with `ICP_ERR_DISCONNECTED` within the heartbeat
   timeout, not their 10 s timeout; with heartbeats off they time out instead; an idle
