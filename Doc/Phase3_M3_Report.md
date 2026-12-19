@@ -3,9 +3,9 @@
 **Draft, 19 December 2026.** Branch `phase3/robustness` (tasks 1–7), based on `main` at
 66677a3. Decisions per task: [`Phase3_Robustness.md`](Phase3_Robustness.md).
 
-The API is **not frozen yet**: the freeze (v1.0-rc) and the merge into `main` wait for two
-decisions by the project owner, listed under [Before the freeze](#before-the-freeze). This
-report is final once they are made.
+The API is **not frozen yet**. Of the two decisions listed under
+[Before the freeze](#before-the-freeze), the deadline errors are decided and implemented; the
+C header sign-off is open. This report is final once the API is frozen.
 
 ## M3 acceptance criteria
 
@@ -18,7 +18,7 @@ latency measured* (M3, week 13), and from slide 15: *Stable API frozen as v1.0-r
 | Call chaining | **Met** | Tasks 4 and 5 (`0ce75db`, `5889e49`): trace ID, deadline, hop limit, error origin, cancellation, in the C API and all three bindings. Task 7: the Inspect demo checks each across four processes and three languages |
 | Reconnect | **Met** | Task 3 (`f6a837f`): heartbeats; client handles reconnect on the next call; leases survive a reconnect within the grace period (task 6) |
 | p99 latency measured | **Met** (to be measured again on a quiet PC) | Task 7: `samples/inspect.md`. Full chain A → B → C → D (4 processes, 3 hops): p50 about 2.0 ms, p99 about 4.9 ms; one hop to C++: p99 0.7–0.9 ms |
-| Stable API frozen as v1.0-rc | **Open** | Waits for the C header sign-off and the decision on deadline errors (below) |
+| Stable API frozen as v1.0-rc | **Open** | Waits for the C header sign-off (below); deadline errors decided and implemented |
 
 ## Scope delivered
 
@@ -99,18 +99,18 @@ Decisions for the project owner:
 
 1. **Sign off the C header.** Review `native/include/icpservice.h` (41 functions) and fill in
    the sign-off table in [`Phase1_C_API.md`](Phase1_C_API.md#sign-off). Open since M1.
-2. **Deadline errors** ([task 7, item 4](Phase3_Robustness.md#tests-and-demo-decisions-from-task-7)).
-   A passed deadline reaches the caller as `ICP_ERR_TIMEOUT`, or as `ICP_ERR_REMOTE` with "… no
-   reply … within N ms" or "… the handler was cancelled", depending on which process notices
-   first. Proposal: pass the status of a timeout or cancel along the chain, so that a caller
-   whose deadline passed always sees `ICP_ERR_TIMEOUT`. This changes what callers see, so it
-   belongs before the freeze, or it is documented as the v1.0 behaviour.
+2. **Deadline errors: decided, always `ICP_ERR_TIMEOUT`** (19 December 2026;
+   [task 7, item 4](Phase3_Robustness.md#tests-and-demo-decisions-from-task-7)). A passed
+   deadline used to reach the caller as `ICP_ERR_TIMEOUT`, or as `ICP_ERR_REMOTE` with "… no
+   reply … within N ms" or "… the handler was cancelled", depending on which process noticed
+   first. Now the server sends such errors with the code `ICP_ERR_TIMEOUT`, keeping text and
+   chain. Implemented in the commit "feat: deadline errors always reach the caller as ICP_ERR_TIMEOUT".
 
 Then, to freeze (task 8):
 
 | Step | What |
 |---|---|
-| 1 | Implement decision 2, if accepted (C API, bindings, tests) |
+| 1 | ~~Implement decision 2~~: done ("feat: deadline errors always reach the caller as ICP_ERR_TIMEOUT") |
 | 2 | Set the version to 1.0.0-rc.1 (`project(... VERSION ...)` in `CMakeLists.txt`; the binding tests read it through `ICP_EXPECTED_VERSION`) |
 | 3 | Full verification (Windows Release and Debug, Linux), push, CI green |
 | 4 | Merge `phase3/robustness` into `main` with `git merge --no-ff`; CI green on `main`; tag `v1.0-rc.1` |
@@ -123,7 +123,7 @@ behaviour do not change, and the protocol stays compatible with version 1 peers.
 
 | Open point | Planned for |
 |---|---|
-| The two decisions above | Before the freeze (task 8) |
+| The C header sign-off | Before the freeze (task 8) |
 | Measure latency again on a quiet machine (Phase 2 binding overhead and the chain) | Before the release |
 | Reduce the overhead of Python `async def` handlers (about 0.4–0.5 ms per hand-off) | Phase 4 |
 | Asynchronous methods in the code generator (`idl/`), so typed services can be asynchronous | Phase 4 |

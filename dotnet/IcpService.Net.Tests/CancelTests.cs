@@ -114,11 +114,9 @@ public class CancelTests : IDisposable
     {
         long start = _watch.ElapsedMilliseconds;
         var error = await Assert.ThrowsAnyAsync<IcpException>(() => new IcpPeer(_peer, 300).CallAsync<int>("Wait"));
-        // The caller's timer and the server's deadline end at about the same time: either the
-        // call times out here, or the handler's "cancelled" reply arrives first (busy machines).
-        Assert.True(error.Status == IcpStatus.Timeout ||
-                    (error.Status == IcpStatus.Remote && error.Message.Contains("cancelled")),
-                    $"{error.Status}: {error.Message}");
+        // The call times out here, or the handler's "cancelled" reply arrives first: sent as
+        // a timeout too, because the deadline has passed.
+        Assert.True(error.Status == IcpStatus.Timeout, $"{error.Status}: {error.Message}");
         long seen = await _sawCancel.Task.WaitAsync(TimeSpan.FromSeconds(3));
         Assert.True(seen - start < 2000, $"took {seen - start} ms");
     }

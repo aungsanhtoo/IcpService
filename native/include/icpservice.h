@@ -47,7 +47,7 @@ extern "C" {
 typedef enum icp_status {
   ICP_OK               = 0,
   ICP_ERR_INVALID_ARG  = 1,   /* NULL handle, bad endpoint, oversize request ...      */
-  ICP_ERR_TIMEOUT      = 2,   /* no answer within timeout_ms                           */
+  ICP_ERR_TIMEOUT      = 2,   /* no answer within timeout_ms, or the chain's deadline  */
   ICP_ERR_NOT_FOUND    = 3,   /* unknown method or peer name                           */
   ICP_ERR_DISCONNECTED = 4,   /* connection refused or lost                            */
   ICP_ERR_REMOTE       = 5,   /* the handler reported an error; text in icp_last_error */
@@ -131,7 +131,8 @@ ICP_API void icp_server_destroy(icp_server* server);
 /* Set the result payload (copied). Call at most once per handler invocation. */
 ICP_API int icp_reply_set(icp_reply* reply, const uint8_t* data, size_t len);
 
-/* Report an error to the caller, who receives ICP_ERR_REMOTE with this text. */
+/* Report an error to the caller, who receives ICP_ERR_REMOTE with this text
+   (ICP_ERR_TIMEOUT when the deadline of the call chain caused it; see below). */
 ICP_API int icp_reply_error(icp_reply* reply, const char* message);
 
 /* Asynchronous handlers (Phase 3): inside a handler, take over the reply to finish it
@@ -340,6 +341,11 @@ ICP_API int icp_serve_typed(const icp_method_desc* desc, icp_handler fn,
      makes from that thread continues the chain: same trace ID, hop + 1, and a timeout
      cut to the time left. A call when no time is left fails at once with
      ICP_ERR_TIMEOUT; a server does not start a request whose deadline has passed.
+   - When the deadline passes, the first caller gets ICP_ERR_TIMEOUT, whichever process
+     noticed first: a handler's error is sent as ICP_ERR_TIMEOUT (with its text and
+     chain) when its request's deadline has passed, or when it passes on the error of a
+     call that the deadline ended. A call that fails on its own, shorter timeout while
+     the chain still has time stays ICP_ERR_REMOTE at the caller.
    - A call deeper than 8 hops fails with ICP_ERR_STATE (loop protection).
    - The result callback of an asynchronous call runs in the chain of the code that
      started the call.

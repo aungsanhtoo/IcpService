@@ -153,15 +153,13 @@ static class Ui
             var ex = Throws<IcpException>(() => new IcpPeer(service, 500).Call<InspectResult>("Inspect", "slow-motion"));
             long took = watch.ElapsedMilliseconds;
             // Every hop has the same deadline. Whoever notices first ends the chain: A's own
-            // timer (Timeout), a deeper call timing out ("... within N ms") or a deeper handler
-            // cancelled by the deadline ("... cancelled"), whose error may reach A first.
-            Expect(ex.Status == IcpStatus.Timeout ||
-                   (ex.Status == IcpStatus.Remote && (ex.Message.Contains(" within ") || ex.Message.Contains("cancelled"))),
-                   $"status {ex.Status}: {ex.Message}");
+            // timer, a deeper call timing out or a deeper handler cancelled by the deadline.
+            // A sees a timeout in every case; an error from further down keeps its chain.
+            Expect(ex.Status == IcpStatus.Timeout, $"status {ex.Status}: {ex.Message}");
             Expect(took < 2500, $"took {took} ms");   // not the 5 s of the move
             var d = Eventually(() => Icp.Call<ChainSeen>(motion, "LastChain"), s => s.What == "slow" && s.Cancelled);
             Expect(d is not null, "D's move did not see the deadline");
-            string how = ex.Status == IcpStatus.Timeout ? "timeout" : "timeout further down";
+            string how = ex.Message.Contains(" ← ") ? "timeout further down" : "timeout";
             return $"500 ms call: {how} after {took} ms; D's 5 s move stopped at hop {d!.Hop}";
         });
 

@@ -97,12 +97,9 @@ class CancelTest(unittest.TestCase):
         start = time.monotonic()
         with self.assertRaises(IcpError) as caught:
             icp.call(self.peer, "Wait", timeout=0.3)
-        # The caller's timer and the server's deadline end at about the same time: either the
-        # call times out here, or the handler's "cancelled" reply arrives first (busy machines).
-        error = caught.exception
-        self.assertTrue(error.status == Status.TIMEOUT or
-                        (error.status == Status.REMOTE and "cancelled" in error.message),
-                        f"{error.status!r}: {error.message}")
+        # The call times out here, or the handler's "cancelled" reply arrives first: sent as
+        # a timeout too, because the deadline has passed.
+        self.assertEqual(caught.exception.status, Status.TIMEOUT, caught.exception.message)
         self.assertTrue(self.saw_cancel.wait(3))
         self.assertLess(time.monotonic() - start, 2)
 

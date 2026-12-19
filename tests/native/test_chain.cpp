@@ -145,6 +145,14 @@ int deadline_handler(const uint8_t*, size_t, icp_reply* reply, void*) {
   return icp_reply_error(reply, r.error.c_str());
 }
 
+// Calls Slow (2 s) with its own 100 ms timeout, shorter than the deadline; passes the error on.
+int short_wait_handler(const uint8_t*, size_t, icp_reply* reply, void*) {
+  const uint8_t two_seconds = 200;
+  Result r;
+  icp_call(g_peer.c_str(), "Slow", &two_seconds, 1, 100, collect, &r);
+  return icp_reply_error(reply, r.error.c_str());
+}
+
 // Waits past its deadline, then calls.
 int late_handler(const uint8_t*, size_t, icp_reply* reply, void*) {
   std::this_thread::sleep_for(500ms);
@@ -255,7 +263,8 @@ class Chain : public ::testing::Test {
                    {"Count", count_handler},     {"Deadline", deadline_handler}, {"Late", late_handler},
                    {"Loop", loop_handler},       {"Detect", detect_handler}, {"Inspect", inspect_handler},
                    {"PassOn", pass_on_handler},  {"Wrap", wrap_handler},     {"Async", async_handler},
-                   {"Thread", thread_handler},   {"SmallBuffer", small_buffer_handler}};
+                   {"Thread", thread_handler},   {"SmallBuffer", small_buffer_handler},
+                   {"ShortWait", short_wait_handler}};
     for (const auto& m : methods) ASSERT_EQ(icp_server_register(server_, m.name, m.fn, nullptr), ICP_OK);
     // Nested blocking calls each hold a worker: the loop test needs nine at once.
     ASSERT_EQ(icp_server_start(server_, 16), ICP_OK);
@@ -324,6 +333,29 @@ TEST(ChainRules, ScopeGuardRestoresThePreviousScope) {
     EXPECT_EQ(icp::rpc::current_scope(), outer);
   }
   EXPECT_EQ(icp::rpc::current_scope(), nullptr);
+}
+
+TEST(ChainRules, DeadlineFailuresBecomeTimeouts) {
+  auto scope = icp::rpc::scope_for_request(icp::protocol::Context{"abc", 1000, 3, "", std::nullopt}, "M");
+  icp::rpc::ScopeGuard guard(scope);
+  // A nested call whose timeout is the deadline left: its timeout is the chain's.
+  const auto bound = icp::rpc::prepare_call("N", -1ms);
+  EXPECT_TRUE(bound.deadline_bound);
+  icp::rpc::record_result(bound, ICP_ERR_TIMEOUT, "no reply A", "no reply A", {});
+  auto e = icp::rpc::handler_error(scope.get(), "M", "no reply A");
+  EXPECT_EQ(e.code, ICP_ERR_TIMEOUT);
+  EXPECT_EQ(e.message, "no reply A");
+  EXPECT_EQ(e.chain, (std::vector<std::string>{"M", "N"}));
+  // Its own, shorter timeout: the chain still has time, so a plain remote error.
+  const auto own = icp::rpc::prepare_call("N", 200ms);
+  EXPECT_FALSE(own.deadline_bound);
+  icp::rpc::record_result(own, ICP_ERR_TIMEOUT, "no reply B", "no reply B", {});
+  EXPECT_EQ(icp::rpc::handler_error(scope.get(), "M", "no reply B").code, ICP_ERR_REMOTE);
+  EXPECT_EQ(icp::rpc::handler_error(scope.get(), "M", "model not loaded").code, ICP_ERR_REMOTE);
+  EXPECT_EQ(icp::rpc::handler_error(nullptr, "M", "no reply A").code, ICP_ERR_REMOTE);
+  // Any error after the request's deadline passed: a timeout (a handler the deadline cancelled).
+  auto late = icp::rpc::scope_for_request(icp::protocol::Context{"t", 0, 1, "", std::nullopt}, "M");
+  EXPECT_EQ(icp::rpc::handler_error(late.get(), "M", "cancelled").code, ICP_ERR_TIMEOUT);
 }
 
 TEST(ChainRules, RequestsBeyondTheLimitsAreRefused) {
@@ -400,12 +432,20 @@ TEST_F(Chain, DeadlineCutsTheTimeoutOfNestedCalls) {
   const auto start = Clock::now();
   const Result r = call(g_peer, "Deadline", "", 500);
   // The handler's nested call times out a little before this one, so its error reply
-  // ("Deadline <- Slow: no reply ...") may arrive first.
-  EXPECT_TRUE(r.status == ICP_ERR_TIMEOUT || r.status == ICP_ERR_REMOTE) << r.status << " " << r.error;
+  // ("Deadline <- Slow: no reply ...") may arrive first: a timeout too.
+  EXPECT_EQ(r.status, ICP_ERR_TIMEOUT) << r.error;
   EXPECT_LT(Clock::now() - start, 1500ms);
   ASSERT_TRUE(seen_.wait());
   EXPECT_EQ(seen_.status, ICP_ERR_TIMEOUT) << seen_.text;   // not the 2 s of Slow
   EXPECT_LT(seen_.took, 1500ms);
+}
+
+TEST_F(Chain, OwnShortTimeoutStaysARemoteError) {
+  // The nested call timed out on its own 100 ms while the caller had 5 s left.
+  const Result r = call(g_peer, "ShortWait", "", 5000);
+  EXPECT_EQ(r.status, ICP_ERR_REMOTE) << r.error;
+  EXPECT_NE(r.error.find("ShortWait"), std::string::npos) << r.error;
+  EXPECT_NE(r.error.find("Slow: no reply"), std::string::npos) << r.error;
 }
 
 TEST_F(Chain, NoTimeLeftFailsAtOnce) {

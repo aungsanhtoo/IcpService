@@ -12,6 +12,11 @@
 // the handler then fails with the same text, the server reports the whole chain of
 // methods the error came through ("Inspect <- Detect: model not loaded").
 //
+// Deadlines: when the deadline of a chain passes, the caller sees ICP_ERR_TIMEOUT,
+// whichever process noticed first. A handler's error is sent as ICP_ERR_TIMEOUT (with its
+// text and chain) when the request's deadline has passed, or when the handler passes on
+// the failure of a call that the deadline ended (its timeout was the deadline left).
+//
 // Cancellation (task 5): a scope can be cancelled: by its caller (a Cancel frame), when
 // its caller's connection closes, when the server stops, by the application
 // (icp_context_cancel), or by the scope it was made in. Cancelling ends every call
@@ -86,6 +91,7 @@ struct CallScope : transport::CancelTarget, std::enable_shared_from_this<CallSco
     std::string text;                  // the error text the handler saw
     std::string message;               // without the chain
     std::vector<std::string> chain;    // methods the error came through, outermost first
+    bool deadline = false;             // the chain's deadline ended the call
   };
   void record(Failure failure);
   // The recorded failure whose text is 'text', if any.
@@ -145,6 +151,7 @@ struct OutgoingCall {
   std::chrono::milliseconds timeout{-1};   // the call's timeout, cut to the deadline left
   std::shared_ptr<CallScope> parent;       // the current scope when the call started
   std::string method;
+  bool deadline_bound = false;             // 'timeout' is the deadline left in 'parent'
 };
 
 // Prepares a call with 'timeout' (negative: no limit). Throws TransportError when the
@@ -155,11 +162,17 @@ OutgoingCall prepare_call(std::string_view method, std::chrono::milliseconds tim
 void record_result(const OutgoingCall& call, int status, const std::string& error, const std::string& message,
                    const std::vector<std::string>& chain);
 
-// The error a handler reports, with the chain of methods it came through.
+// The error a handler reports, with the chain of methods it came through, and its status:
+// ICP_ERR_TIMEOUT when the chain's deadline caused it (see "Deadlines" above), else
+// ICP_ERR_REMOTE.
 struct HandlerError {
   std::string message;
   std::vector<std::string> chain;
+  int code = ICP_ERR_REMOTE;
 };
+
+// True when the deadline of 'scope' has passed (false without a scope or a deadline).
+bool deadline_passed(const CallScope* scope);
 HandlerError handler_error(const CallScope* scope, const std::string& method, std::string text);
 
 // Error text shown to a caller: "A <- B: message" for a chain of two or more methods.

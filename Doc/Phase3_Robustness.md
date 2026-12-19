@@ -515,11 +515,18 @@ object methods; typed methods (`icp.method`, interfaces) do not declare referenc
    deadline, and whoever notices first ends the chain: the caller's own timer
    (`ICP_ERR_TIMEOUT`); a deeper call that times out, whose handler then fails
    (`ICP_ERR_REMOTE`, "… no reply to 'MarkDefects' … within 495 ms"); or a deeper handler that
-   the deadline cancels (`ICP_ERR_REMOTE`, "… the handler was cancelled"). The library works
-   correctly in all three, and the demo accepts all three. But a caller that tests for
-   `ICP_ERR_TIMEOUT` misses two of them. **To decide before the API freeze (task 8):** pass
-   on the status of a timeout or cancel along the chain (for example in the error reply's
-   `"chain"` data), so that a caller always sees `ICP_ERR_TIMEOUT` when its deadline passed.
+   the deadline cancels (`ICP_ERR_REMOTE`, "… the handler was cancelled"). A caller that
+   tested for `ICP_ERR_TIMEOUT` missed two of them, and the race made three tests flaky.
+   **Decided (19 December 2026, project owner): always `ICP_ERR_TIMEOUT`.** A server sends a
+   handler's error with the code `ICP_ERR_TIMEOUT` instead of `ICP_ERR_REMOTE` when the
+   request's deadline has passed, or when the handler passes on the failure of a call whose
+   timeout was the deadline left. The text and the chain stay ("Inspect ← MarkDefects: no
+   reply … within 495 ms"). A nested call that times out on its own, shorter timeout while the
+   chain has time left stays `ICP_ERR_REMOTE`: the caller's deadline did not pass. No
+   protocol change: the error reply already carries a code, and older clients know
+   `ICP_ERR_TIMEOUT`. Tests: `ChainRules.DeadlineFailuresBecomeTimeouts`,
+   `Chain.OwnShortTimeoutStaysARemoteError`; the deadline tests in all languages and the
+   demo now require `ICP_ERR_TIMEOUT`.
 5. **p99 latency (M3).** Measured with `--bench 5000` on the development PC, TCP loopback:
 
    | Step | p50 (µs) | p99 (µs) |

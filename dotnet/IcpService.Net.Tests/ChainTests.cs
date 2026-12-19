@@ -104,10 +104,12 @@ public class ChainTests : IDisposable
     public async Task DeadlineCutsTheTimeoutOfNestedCalls()
     {
         var error = Assert.ThrowsAny<IcpException>(() => new IcpPeer(_peer, 500).Call<int>("Deadline"));
-        Assert.Contains(error.Status, new[] { IcpStatus.Timeout, IcpStatus.Remote });   // whichever reply came first
+        Assert.Equal(IcpStatus.Timeout, error.Status);   // whichever reply came first
         var nested = await _nested.Task.WaitAsync(TimeSpan.FromSeconds(10));
-        Assert.Equal(IcpStatus.Timeout, nested.Status);   // not the 2 s of Sleep
-        Assert.True(nested.Ms < 1500, $"took {nested.Ms} ms");
+        // A timeout proves the nested call was cut to the deadline: with its own 10 s it would
+        // have waited for Sleep's reply (Ok after 2 s). No stopwatch: on a busy machine the
+        // continuation after the timeout can wait a long time for a thread.
+        Assert.Equal(IcpStatus.Timeout, nested.Status);
     }
 
     [Fact]

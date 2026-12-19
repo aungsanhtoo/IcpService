@@ -433,9 +433,9 @@ TEST_F(Cancel, DeadlineCancelsADeferredHandler) {
   const auto start = Clock::now();
   icp_call(g_peer.c_str(), "Defer", nullptr, 0, 300, Result::cb, &r);
   // The caller's timer and the server's deadline end at about the same time: either the
-  // call times out here, or the handler's "cancelled" reply arrives first (busy machines).
-  EXPECT_TRUE(r.status == ICP_ERR_TIMEOUT || (r.status == ICP_ERR_REMOTE && r.error == "cancelled"))
-      << r.status << " " << r.error;
+  // call times out here, or the handler's "cancelled" reply arrives first, sent as a
+  // timeout because the deadline has passed.
+  EXPECT_EQ(r.status, ICP_ERR_TIMEOUT) << r.error;
   ASSERT_TRUE(callback_.wait(3s));
   EXPECT_EQ(callback_.value, 1);
   EXPECT_LT(Clock::now() - start, 2s);

@@ -113,7 +113,7 @@ class ChainTest(unittest.TestCase):
     def test_deadline_cuts_the_timeout_of_nested_calls(self):
         with self.assertRaises(IcpError) as ctx:
             icp.call(self.peer, "Deadline", timeout=0.5)
-        self.assertIn(ctx.exception.status, (Status.TIMEOUT, Status.REMOTE))   # whichever reply came first
+        self.assertEqual(ctx.exception.status, Status.TIMEOUT)   # whichever reply came first
         self.assertTrue(self.nested_done.wait(10))
         status, took = self.nested
         self.assertIn(status, (Status.TIMEOUT, Status.CANCELLED))   # not the 2 s of Sleep

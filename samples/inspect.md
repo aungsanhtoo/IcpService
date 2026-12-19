@@ -40,10 +40,10 @@ The image name picks the scenario (see `ai.py`).
 A prints a table and exits 0 when all pass. With `--bench N` it then times N calls of each
 step of the chain (below).
 
-A deadline error has one of three forms, depending on which process notices first: A's own
-timer (`IcpException`, `Timeout`), a deeper call timing out (`IcpRemoteException`, "… no reply
-… within N ms") or a deeper handler cancelled by the deadline (`IcpRemoteException`, "… the
-handler was cancelled"). Every hop has the same deadline, so under load any of them can win.
+When the deadline passes, A gets `IcpException` with `IcpStatus.Timeout`, whichever process
+notices first: A's own timer, a deeper call timing out or a deeper handler cancelled by the
+deadline. An error from further down keeps its text and chain ("Inspect ← Detect ←
+MarkDefects: …").
 
 ## Running it
 

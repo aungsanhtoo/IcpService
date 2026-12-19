@@ -39,7 +39,7 @@ void send_handler_error(const std::shared_ptr<Session>& session, std::uint64_t i
                         const CallScope* scope, std::string text) {
   HandlerError e = handler_error(scope, method, std::move(text));
   if (e.chain.size() < 2) e.chain.clear();
-  send_error(session, id, ICP_ERR_REMOTE, std::move(e.message), std::move(e.chain));
+  send_error(session, id, e.code, std::move(e.message), std::move(e.chain));
 }
 
 std::string hex(std::uint64_t v) {
@@ -87,7 +87,7 @@ void send_reply(const std::shared_ptr<Session>& session, std::uint64_t id, const
       return send_handler_error(session, id, method_name, reply.scope.get(), std::move(reply.error));
     case icp_reply::State::Empty:
       if (status != ICP_OK)
-        return send_error(session, id, ICP_ERR_REMOTE,
+        return send_error(session, id, deadline_passed(reply.scope.get()) ? ICP_ERR_TIMEOUT : ICP_ERR_REMOTE,
                           "handler for '" + method_name + "' failed with status " + std::to_string(status));
       [[fallthrough]];
     case icp_reply::State::Result: {

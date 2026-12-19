@@ -248,6 +248,7 @@ OutgoingCall prepare_call(std::string_view method, std::chrono::milliseconds tim
     if (parent->deadline) {
       const auto left =
           std::chrono::duration_cast<std::chrono::milliseconds>(*parent->deadline - CallScope::Clock::now());
+      call.deadline_bound = left.count() <= 0 || timeout.count() < 0 || left <= timeout;
       if (left.count() <= 0)
         refuse(call, ICP_ERR_TIMEOUT,
                "cannot call '" + call.method + "': the deadline of the call chain has passed; trace " + c.trace);
@@ -267,6 +268,7 @@ void record_result(const OutgoingCall& call, int status, const std::string& erro
   if (status == ICP_OK || !call.parent) return;
   CallScope::Failure f;
   f.text = error;
+  f.deadline = status == ICP_ERR_TIMEOUT && call.deadline_bound;
   if (chain.empty()) {
     f.message = error;
     f.chain = {call.method};
@@ -277,10 +279,16 @@ void record_result(const OutgoingCall& call, int status, const std::string& erro
   call.parent->record(std::move(f));
 }
 
+bool deadline_passed(const CallScope* scope) {
+  return scope && scope->deadline && CallScope::Clock::now() >= *scope->deadline;
+}
+
 HandlerError handler_error(const CallScope* scope, const std::string& method, std::string text) {
   HandlerError e;
+  if (deadline_passed(scope)) e.code = ICP_ERR_TIMEOUT;
   if (scope) {
     if (auto failure = scope->find(text)) {   // the handler passed on an error of a call it made
+      if (failure->deadline) e.code = ICP_ERR_TIMEOUT;
       e.message = std::move(failure->message);
       e.chain.reserve(failure->chain.size() + 1);
       e.chain.push_back(method);
