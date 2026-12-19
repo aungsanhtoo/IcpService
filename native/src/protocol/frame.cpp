@@ -251,7 +251,7 @@ Error decode(std::span<const std::uint8_t> bytes, Frame& out, std::uint32_t max_
 std::vector<std::uint8_t> encode_hello(const Hello& hello) {
   msgpack::sbuffer buf;
   msgpack::packer<msgpack::sbuffer> pk(buf);
-  pk.pack_map(3 + (hello.heartbeat_ms ? 1 : 0) + (hello.cancel ? 1 : 0));
+  pk.pack_map(3 + (hello.heartbeat_ms ? 1 : 0) + (hello.cancel ? 1 : 0) + (hello.client_id ? 1 : 0));
   pk.pack(std::string_view("v")); pk.pack(hello.version);
   pk.pack(std::string_view("token")); pk.pack(hello.token);
   pk.pack(std::string_view("name")); pk.pack(hello.name);
@@ -260,6 +260,9 @@ std::vector<std::uint8_t> encode_hello(const Hello& hello) {
   }
   if (hello.cancel) {
     pk.pack(std::string_view("cancel")); pk.pack(true);
+  }
+  if (hello.client_id) {
+    pk.pack(std::string_view("cid")); pk.pack(hello.client_id);
   }
   return {buf.data(), buf.data() + buf.size()};
 }
@@ -277,6 +280,7 @@ Error decode_hello(std::span<const std::uint8_t> payload, Hello& out) noexcept {
     if (const auto* n = find(obj, "name")) h.name = n->as<std::string>();
     if (const auto* hb = find(obj, "hb")) h.heartbeat_ms = hb->as<std::uint32_t>();
     if (const auto* c = find(obj, "cancel")) h.cancel = c->type == msgpack::type::BOOLEAN && c->via.boolean;
+    if (const auto* c = find(obj, "cid"); c && c->type == msgpack::type::POSITIVE_INTEGER) h.client_id = c->via.u64;
     out = std::move(h);
     return Error::None;
   } catch (...) {

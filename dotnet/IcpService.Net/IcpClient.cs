@@ -39,7 +39,7 @@ public sealed class IcpClient : IDisposable
     /// <exception cref="IcpRemoteException">The handler reported an error.</exception>
     /// <exception cref="IcpException">Timeout, unknown method, lost connection, unreadable reply ...</exception>
     public T Call<T>(string method, params object?[] args) =>
-        Codec.Unpack<T>(CallRaw(method, Codec.PackArgs(args), TimeoutMs), method);
+        Codec.Unpack<T>(CallRaw(method, Codec.PackArgs(args), TimeoutMs), method, Source);
 
     /// <summary>Calls a plain function and ignores its result.</summary>
     public void Call(string method, params object?[] args) => CallRaw(method, Codec.PackArgs(args), TimeoutMs);
@@ -74,7 +74,7 @@ public sealed class IcpClient : IDisposable
     /// <summary>Asynchronous <see cref="Call{T}"/>: <c>await client.CallAsync&lt;int&gt;("Add", 2, 3)</c>.
     /// Disposing the client completes calls still running with <see cref="IcpStatus.Disconnected"/>.</summary>
     public async Task<T> CallAsync<T>(string method, params object?[] args) =>
-        Codec.Unpack<T>(await CallRawAsync(method, Codec.PackArgs(args), TimeoutMs).ConfigureAwait(false), method);
+        Codec.Unpack<T>(await CallRawAsync(method, Codec.PackArgs(args), TimeoutMs).ConfigureAwait(false), method, Source);
 
     /// <summary>Asynchronous <see cref="Call"/>: the result is ignored.</summary>
     public Task CallAsync(string method, params object?[] args) => CallRawAsync(method, Codec.PackArgs(args), TimeoutMs);
@@ -83,7 +83,7 @@ public sealed class IcpClient : IDisposable
     /// the call with <see cref="OperationCanceledException"/> and tells the server.</summary>
     public async Task<T> CallAsync<T>(string method, CancellationToken cancellationToken, params object?[] args) =>
         Codec.Unpack<T>(await CallRawAsync(method, Codec.PackArgs(args), TimeoutMs, cancellationToken).ConfigureAwait(false),
-                        method);
+                        method, Source);
 
     /// <summary>Asynchronous <see cref="CallRaw"/>: returns at once; the task gives the reply
     /// payload or fails with <see cref="IcpRemoteException"/> or <see cref="IcpException"/>.</summary>
@@ -115,4 +115,5 @@ public sealed class IcpClient : IDisposable
 
     /// <summary>Closes the connection once no call is running on it.</summary>
     public void Dispose() => _handle.Dispose();
+    private RefSource Source => new(null, this, TimeoutMs);
 }

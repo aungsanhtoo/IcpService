@@ -80,6 +80,13 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)]
     internal static partial int icp_context_on_cancel(nint context, delegate* unmanaged<int, nint, void> onCancel,
                                                       nint userData);
+    [LibraryImport(Lib)]
+    internal static partial int icp_object_export(nint reply, nint obj,
+                                                  delegate* unmanaged<nint, byte*, byte*, nuint, nint, int> handler,
+                                                  delegate* unmanaged<nint, void> onFree, ulong* id);
+    [LibraryImport(Lib)] internal static partial int icp_server_revoke(ServerHandle server, ulong id);
+    [LibraryImport(Lib)] internal static partial int icp_server_set_object_grace(ServerHandle server, int graceMs);
+    [LibraryImport(Lib)] internal static partial int icp_server_object_count(ServerHandle server);
 
     // Typed methods
     [LibraryImport(Lib)] internal static partial int icp_method_signature(MethodDescNative* desc, ulong* hash);

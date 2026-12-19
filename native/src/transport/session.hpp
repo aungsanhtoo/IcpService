@@ -56,6 +56,8 @@ class Session : public std::enable_shared_from_this<Session> {
 
   // Set by the server once the handshake has succeeded.
   std::atomic<bool> authenticated{false};
+  // The client's "cid" from its handshake (0: none); set before 'authenticated'.
+  std::uint64_t client_id = 0;
 
   using Clock = std::chrono::steady_clock;
 

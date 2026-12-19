@@ -50,6 +50,7 @@ struct ClientOptions {
   std::string name;                                          // shown to the server, e.g. "pc-a/ui"
   std::uint32_t max_payload = protocol::kDefaultMaxPayload;
   std::optional<Heartbeat> heartbeat;                        // unset: default_heartbeat()
+  std::uint64_t client_id = 0;                               // "cid" in the handshake; 0: not sent
 };
 
 class Client : public std::enable_shared_from_this<Client> {

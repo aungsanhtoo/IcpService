@@ -17,6 +17,7 @@ from typing import Any, Callable
 
 import msgpack
 
+from ._objects import EXT_TYPE, Object, Ref, RefSource, export, ref_from_wire
 from ._core import (
     DEFAULT_TIMEOUT,
     Client,
@@ -26,7 +27,9 @@ from ._core import (
     Param,
     Status,
     Type,
+    _Exporting,
     _then,
+    _tls,
     call_raw,
     call_raw_async,
     serve_raw,
@@ -41,12 +44,14 @@ def _default(value: Any) -> Any:
     MessagePack counterparts."""
     if getattr(type(value), "__icp_struct__", None) is not None:
         return [getattr(value, f.name) for f in dataclasses.fields(value)]
+    if isinstance(value, (Ref, Object)):   # remote objects: extension type 1 with the ID
+        return msgpack.ExtType(EXT_TYPE, (value.id if isinstance(value, Ref) else export(value)).to_bytes(8, "big"))
     if isinstance(value, (tuple, set, frozenset)):
         return list(value)
     if isinstance(value, (bytearray, memoryview)):
         return bytes(value)
     raise TypeError(f"cannot send a {type(value).__name__} value: use numbers, str, bytes, lists, "
-                    "dicts or an @icp.struct dataclass")
+                    "dicts, an @icp.struct dataclass, icp.Object or icp.Ref")
 
 
 def pack(value: Any) -> bytes:
@@ -55,8 +60,15 @@ def pack(value: Any) -> bytes:
 
 
 def unpack(data: bytes) -> Any:
-    """One MessagePack value (str as str, bin as bytes, arrays as lists)."""
-    return msgpack.unpackb(data, raw=False, strict_map_key=False)
+    """One MessagePack value (str as str, bin as bytes, arrays as lists, object references
+    as icp.Ref)."""
+    return msgpack.unpackb(data, raw=False, strict_map_key=False, ext_hook=_ext_hook)
+
+
+def _ext_hook(code: int, data: bytes) -> Any:
+    if code == EXT_TYPE and len(data) == 8:
+        return ref_from_wire(int.from_bytes(data, "big"))
+    return msgpack.ExtType(code, data)
 
 
 # ---- wire types --------------------------------------------------------------------------
@@ -473,7 +485,8 @@ class Method(MethodDescription):
                 values = list(result)
             encoded = [spec.encode(v) for (_, spec), v in zip(self._returned, values)]
             r = encoded[0] if self._has_result else None
-            return pack({"r": r, "o": encoded[1:] if self._has_result else encoded})
+            with _Exporting():
+                return pack({"r": r, "o": encoded[1:] if self._has_result else encoded})
 
         return handle
 
@@ -542,36 +555,50 @@ def _plain_handler(method_name: str, fn: Callable[..., Any]) -> Callable[[bytes]
                                f"'{method_name}' expects {count} argument(s) in a MessagePack array") from None
         result = fn(*args)
         if inspect.isawaitable(result):   # async def handler: encoded when it completes
-            return _then_encode(result, lambda value: None if value is None else pack(value))
-        return None if result is None else pack(result)
+            return _then_encode(result, _encode_plain)
+        return _encode_plain(result)
 
     return handle
+
+
+def _encode_plain(result: Any) -> bytes | None:
+    if result is None:
+        return None
+    with _Exporting():   # an icp.Object in the result is exported through the reply
+        return pack(result)
 
 
 async def _then_encode(awaitable: Any, encode: Callable[[Any], Any]) -> Any:
     return encode(await awaitable)
 
 
-def _plain_result(reply: bytes, method_name: str) -> Any:
+def _plain_result(reply: bytes, method_name: str, source: RefSource | None = None) -> Any:
+    """The decoded result; an icp.Ref in it calls ``source``, where the reply came from."""
     if not reply:
         return None   # a void function
+    previous = getattr(_tls, "ref_source", None)
+    _tls.ref_source = source
     try:
         return unpack(reply)
     except Exception:
         raise IcpError(Status.PROTOCOL, f"'{method_name}': reply is not MessagePack") from None
+    finally:
+        _tls.ref_source = previous
 
 
 def call(peer: str, method: str, *args: Any, timeout: float | None = DEFAULT_TIMEOUT) -> Any:
     """Call a plain function on a peer through the connection pool:
     ``icp.call("tcp://pc-b:5555", "Add", 2, 3)``. Returns the decoded result (None for a
     void function). Raises RemoteError if the handler failed, IcpError otherwise."""
-    return _plain_result(call_raw(peer, method, pack(list(args)), timeout), method)
+    return _plain_result(call_raw(peer, method, pack(list(args)), timeout), method, RefSource(peer, None, timeout))
 
 
 def call_async(peer: str, method: str, *args: Any, timeout: float | None = DEFAULT_TIMEOUT) -> Future:
     """Asynchronous call(): returns a concurrent.futures.Future of the decoded result at once.
     ``icp.call_async(peer, "Add", 2, 3).result()`` gives 5; errors come from the future."""
-    return _then(call_raw_async(peer, method, pack(list(args)), timeout), lambda reply: _plain_result(reply, method))
+    source = RefSource(peer, None, timeout)
+    return _then(call_raw_async(peer, method, pack(list(args)), timeout),
+                 lambda reply: _plain_result(reply, method, source))
 
 
 async def acall(peer: str, method: str, *args: Any, timeout: float | None = DEFAULT_TIMEOUT) -> Any:

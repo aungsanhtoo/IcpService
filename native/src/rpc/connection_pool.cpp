@@ -2,6 +2,8 @@
 
 #include "rpc/connection_pool.hpp"
 
+#include "rpc/call_context.hpp"
+
 #include <algorithm>
 #include <vector>
 
@@ -13,7 +15,11 @@ using transport::Client;
 using transport::TransportError;
 
 ConnectionPool::ConnectionPool(transport::ClientOptions options, std::shared_ptr<transport::IoRuntime> runtime)
-    : options_(std::move(options)), runtime_(runtime ? std::move(runtime) : transport::IoRuntime::shared()) {}
+    : options_(std::move(options)), runtime_(runtime ? std::move(runtime) : transport::IoRuntime::shared()) {
+  // One client identity for every connection of the pool, also after reconnects: servers
+  // keep the objects leased to it while it reconnects.
+  if (!options_.client_id) options_.client_id = random_id();
+}
 
 ConnectionPool::~ConnectionPool() { close_all(); }
 

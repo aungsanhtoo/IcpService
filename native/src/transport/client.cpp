@@ -150,6 +150,7 @@ std::shared_ptr<Client> Client::connect(const Endpoint& endpoint, ClientOptions 
   protocol::Hello hello_payload{protocol::kVersion, client->options_.auth_token, client->options_.name};
   if (client->heartbeat_.enabled())
     hello_payload.heartbeat_ms = static_cast<std::uint32_t>(client->heartbeat_.timeout.count());
+  hello_payload.client_id = client->options_.client_id;
   hello.payload = protocol::encode_hello(hello_payload);
   client->session_->send(hello);
 

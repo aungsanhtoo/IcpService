@@ -403,3 +403,93 @@ caller went away) ends with `IcpException` (`Cancelled`).
   way to cancel; a synchronous handler polling and an async handler's token or task; a
   cancel down a chain; the deadline; C#: an already cancelled token, a `CancellationToken`
   parameter; Python: asyncio task cancellation, a closed connection, a finished future.
+
+## Remote objects with leases: decisions from task 6
+
+Four functions are appended to `icpservice.h` (41 in all), with two callback types.
+
+```c
+typedef int (*icp_object_handler)(void* object, const char* method, const uint8_t* req, size_t req_len,
+                                  icp_reply* reply);
+typedef void (*icp_object_free)(void* object);
+int icp_object_export(icp_reply* reply, void* object, icp_object_handler handler, icp_object_free on_free,
+                      uint64_t* id_out);
+int icp_server_revoke(icp_server* server, uint64_t id);
+int icp_server_set_object_grace(icp_server* server, int grace_ms);   /* default 10000 */
+int icp_server_object_count(const icp_server* server);               /* for leak checks */
+```
+
+1. **An object is exported through a reply.** A handler, or a deferred reply, exports an
+   object with `icp_object_export` and puts the returned ID into its result. If that reply
+   ends in an error, or the call wanted no reply, the objects exported through it are
+   freed again, so a failed call never leaves an object behind.
+2. **Calls on an object are ordinary calls with a reserved name:** `"#<id>.<method>"`, the
+   ID as 16 lowercase hex digits. Every call function works for objects (blocking,
+   asynchronous, one-way, chains, cancel), and the protocol stays at version 1. A one-way
+   call of `"#<id>.~"` releases the object. A call on an object that no longer exists fails
+   with `ICP_ERR_NOT_FOUND`.
+3. **In MessagePack a reference is extension type 1** holding the ID (8 bytes, big-endian),
+   the same in C++, C# and Python.
+4. **Leases go to the calling client, not to one connection.** A client sends a random
+   client ID (`"cid"`) in its handshake: an `icp_client` handle has one, and the process's
+   one-line calls share one for the whole pool. The ID stays the same across reconnects.
+   While the client has a connection open, its objects live. When its last connection
+   closes (or the heartbeat timeout closes it), a grace period starts, and a reconnect
+   within it keeps the objects; otherwise they are freed. A client that sends no `"cid"`
+   holds its objects for that one connection.
+5. **Only the lease holder can release; anyone who knows the ID can call.** Access control
+   per object comes with security in Phase 5. `icp_server_revoke` frees an object whoever
+   holds it (for example when its device is unplugged).
+6. **`on_free` runs exactly once, after the last call on the object has finished:** when
+   the object is released, revoked, its lease ends, or its server stops. It runs on a
+   worker thread, or on the thread that stops the server. Calls on one object may run at
+   the same time, so the object must be thread-safe, like a handler.
+
+### Bindings
+
+| | C++ (`icp.hpp`) | C# | Python |
+|---|---|---|---|
+| Server | `icp::Class<T>().on("Grab", &T::grab)`; return `icp::Object(std::make_shared<T>(...), cls)` | Return `new IcpObject(target)`: its public methods are called by name; an `IDisposable` target is disposed when freed | Return `icp.Object(target, on_free=None)`: its public methods (names without a leading `_`) are called by name, `async def` included; when freed, `on_free()` runs, or else `target.close()` if there is one |
+| Caller | `icp::Ref`: `call<R>`, `call_async<R>`, `release()`; the last copy releases | `IcpRef`: `Call<T>`, `CallAsync<T>`, `As<TService>()`, `Dispose()`; the finalizer releases | `icp.Ref`: `call`, `call_async`, `acall`, `call_raw`, `release()`, `with`; garbage collection releases |
+| Server control | `icp_server_revoke` etc. through `server.handle()` | `IcpServer.Revoke(id)`, `ObjectGrace`, `ObjectCount` | `Server.revoke(id)`, `set_object_grace(seconds)`, `object_count` |
+
+Shared rules in the three bindings:
+
+- An object can only be exported while a handler's **result** is encoded. An object in
+  the arguments of a call the handler makes is refused (`ICP_ERR_STATE`).
+- A reference read from a reply calls the peer or client handle that the reply came
+  through, and holds the lease. A reference received as an argument is not bound to a peer:
+  `on(peer)` binds it, but it never releases the object, which belongs to another client.
+- References that an object's method returns call the same peer or client.
+- The method that frees an object cannot be called remotely: C# hides `Dispose` and
+  `DisposeAsync`, and Python hides `close` when it is the free hook (no `on_free` given).
+- References are released one-way and never wait. A pooled reference uses an asynchronous
+  call whose result is ignored, since there is no one-line one-way call.
+
+Python: garbage collection can run on any thread, even while a lock of the package is held,
+so `Ref.__del__` only queues the release (`queue.SimpleQueue.put` is safe there). A
+daemon thread `icp-release` then sends it. Remote objects work with plain functions and
+object methods; typed methods (`icp.method`, interfaces) do not declare reference types yet.
+
+### Tests
+
+- Native (`test_objects.cpp`, 18 tests): call names and the `"cid"` handshake key; argument
+  checks; export, call and release; unknown objects and bad names; an asynchronous call
+  and a cancel on an object; a failed reply frees its objects; export through a deferred
+  reply; a closed client, the grace period, a reconnect within it, the heartbeat timeout; a
+  client without an ID; only the lease holder releases; revoke waits for the running call;
+  server stop; a leak check with 1000 objects; pooled one-line calls share one lease.
+- C++ wrapper (`test_wrapper.cpp`, 1 test): `icp::Class`, `icp::Object`, `icp::Ref` through
+  the pool and a client handle, an object returning an object, a deferred reply, release,
+  an unbound reference and `on(peer)`, server stop.
+- Python (`test_objects.py`, 17 tests): the pool and a client handle; `async def` methods;
+  `with` blocks and objects returned by objects; method errors, hidden `_` names and `close`;
+  objects inside a larger result; a failed reply frees its exports; a reference passed as
+  an argument; release by garbage collection; revoke; the lease ending with the client;
+  the grace period; server stop; `on_free`; objects outside a result refused; 200 objects
+  without a leak; the default server.
+- C# (`ObjectTests.cs`, 16 tests): the same cases as Python where they apply, plus the
+  typed view (`IcpRef.As<ICamera>()`, with `[IcpMethod]` names and `Dispose`), overloaded
+  methods refused, a `CancellationToken` parameter on an object method, and `Dispose`
+  hidden. An `IcpException` thrown while encoding (an `IcpObject` outside a result) now
+  reaches the caller unwrapped instead of as `MessagePackSerializationException`.

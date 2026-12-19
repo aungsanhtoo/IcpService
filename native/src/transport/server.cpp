@@ -228,6 +228,7 @@ void Server::on_frame(const std::shared_ptr<Session>& session, Frame&& frame) {
     if (!token_equal(hello.token, options_.auth_token))
       return session->send(error_frame(0, ICP_ERR_AUTH, "invalid auth token"), true);
 
+    session->client_id = hello.client_id;
     session->authenticated = true;
     if (hello.heartbeat_ms > 0)
       watch_silence(std::make_shared<asio::steady_timer>(session->executor()), session,

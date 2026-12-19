@@ -28,12 +28,39 @@ internal static class Codec
     internal static readonly MessagePackSerializerOptions DefaultOptions =
         ContractlessStandardResolver.Options.WithSecurity(MessagePackSecurity.UntrustedData);
 
-    internal static MessagePackSerializerOptions Options => Icp.SerializerOptions;
+    /// <summary>The user's options with the formatters of remote objects in front.</summary>
+    internal static MessagePackSerializerOptions Options
+    {
+        get
+        {
+            var user = Icp.SerializerOptions;
+            var cached = s_cached;
+            if (cached is not null && ReferenceEquals(cached.User, user)) return cached.Options;
+            cached = new Cached(user, user.WithResolver(CompositeResolver.Create(ObjectResolver.Instance, user.Resolver)));
+            s_cached = cached;
+            return cached.Options;
+        }
+    }
+
+    private sealed record Cached(MessagePackSerializerOptions User, MessagePackSerializerOptions Options);
+    private static volatile Cached? s_cached;
 
     internal static void Write(ref MessagePackWriter writer, Type type, object? value)
     {
-        if (value is null) writer.WriteNil();
-        else MessagePackSerializer.Serialize(type, ref writer, value, Options);
+        if (value is null)
+        {
+            writer.WriteNil();
+            return;
+        }
+        try
+        {
+            MessagePackSerializer.Serialize(type, ref writer, value, Options);
+        }
+        catch (MessagePackSerializationException ex) when (Inner(ex) is IcpException inner)
+        {
+            // e.g. an IcpObject outside a handler's result: the binding's own error, unwrapped
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(inner);
+        }
     }
 
     /// <summary>Reads one value; a value of another type becomes an IcpException with
@@ -64,13 +91,25 @@ internal static class Codec
         return buffer.WrittenSpan.ToArray();
     }
 
-    /// <summary>The result of a dynamic call.</summary>
-    internal static T Unpack<T>(byte[] reply, string method)
+    /// <summary>The result of a dynamic call; references in it call <paramref name="source"/>.</summary>
+    internal static T Unpack<T>(byte[] reply, string method, RefSource? source = null) =>
+        (T)Unpack(typeof(T), reply, method, source)!;
+
+    internal static object? Unpack(Type type, byte[] reply, string method, RefSource? source)
     {
         if (reply.Length == 0)
-            throw new IcpException(IcpStatus.Protocol, $"'{method}': empty reply, expected a {typeof(T).Name}");
+            throw new IcpException(IcpStatus.Protocol, $"'{method}': empty reply, expected a {type.Name}");
         var reader = new MessagePackReader(reply);
-        return (T)Read(ref reader, typeof(T), $"'{method}' result", IcpStatus.Protocol)!;
+        var previous = RefSource.t_current;
+        RefSource.t_current = source;
+        try
+        {
+            return Read(ref reader, type, $"'{method}' result", IcpStatus.Protocol);
+        }
+        finally
+        {
+            RefSource.t_current = previous;
+        }
     }
 
     // ---- type mapping (the same rules as icp.hpp) ----------------------------------------

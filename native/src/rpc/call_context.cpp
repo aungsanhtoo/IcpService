@@ -24,14 +24,19 @@ constexpr std::size_t kKeptFailures = 16;
 constexpr std::string_view kArrow = " \xE2\x86\x90 ";
 
 std::string new_trace_id() {
-  thread_local std::mt19937_64 rng{std::random_device{}() ^
-                                   static_cast<std::uint64_t>(CallScope::Clock::now().time_since_epoch().count())};
   char buf[17];
-  std::snprintf(buf, sizeof buf, "%016llx", static_cast<unsigned long long>(rng()));
+  std::snprintf(buf, sizeof buf, "%016llx", static_cast<unsigned long long>(random_id()));
   return buf;
 }
 
 }  // namespace
+
+std::uint64_t random_id() {
+  thread_local std::mt19937_64 rng{std::random_device{}() ^
+                                   static_cast<std::uint64_t>(CallScope::Clock::now().time_since_epoch().count())};
+  for (;;)
+    if (const std::uint64_t v = rng()) return v;
+}
 
 void CallScope::record(Failure failure) {
   if (parent) parent->record(failure);   // a context made inside a handler: the handler's error

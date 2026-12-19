@@ -141,6 +141,10 @@ struct Hello {
   // set; a client sends Cancel frames only to a server that announced it, because older
   // peers close the connection on an unknown frame type.
   bool cancel = false;
+  // Client only: identifies the client across its connections and reconnects, so the
+  // server keeps the remote objects leased to it while it reconnects (Phase 3, task 6).
+  // Sent as "cid" only when not 0; 0 = the objects are leased to this connection alone.
+  std::uint64_t client_id = 0;
 
   bool operator==(const Hello&) const = default;
 };

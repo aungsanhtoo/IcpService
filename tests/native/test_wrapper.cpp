@@ -736,3 +736,92 @@ TEST(Wrapper, Cancellation) {
     EXPECT_EQ(ex.status(), ICP_ERR_CANCELLED);
   }
 }
+
+// ---- remote objects (Phase 3, task 6) ---------------------------------------------------
+
+namespace {
+
+std::atomic<int> g_cameras_alive{0};
+
+struct Camera {
+  explicit Camera(int i) : index(i) { ++g_cameras_alive; }
+  ~Camera() { --g_cameras_alive; }
+  int grab(int exposure) { return index * 100 + exposure + ++frames; }
+  int index;
+  std::atomic<int> frames{0};
+};
+
+}  // namespace
+
+TEST(Wrapper, RemoteObjects) {
+  g_cameras_alive = 0;
+  icp::Server server("tcp://127.0.0.1:0");
+  const auto camera = icp::Class<Camera>()
+                          .on("Grab", &Camera::grab)
+                          .on("Frames", [](Camera& c) { return c.frames.load(); })
+                          .on("Twin", [](Camera& c, int offset) {   // an object returning an object
+                            return icp::Object(std::make_shared<Camera>(c.index + offset),
+                                               icp::Class<Camera>().on("Grab", &Camera::grab));
+                          });
+  server.on("Open", [&](int index) { return icp::Object(std::make_shared<Camera>(index), camera); });
+  server.on_async("OpenLater", [&](icp::Respond<icp::Object> respond, int index) {
+    std::thread([respond, index, &camera] { respond(icp::Object(std::make_shared<Camera>(index), camera)); }).detach();
+  });
+  server.start(4);
+  const std::string peer = server.endpoint();
+  auto count = [&] { return icp_server_object_count(server.handle()); };
+  auto eventually = [](auto condition) {
+    for (int i = 0; i < 300 && !condition(); ++i) std::this_thread::sleep_for(10ms);
+    return condition();
+  };
+
+  {
+    icp::Ref cam = icp::call<icp::Ref>(peer, "Open", 3);   // through the pool
+    ASSERT_TRUE(cam);
+    EXPECT_TRUE(cam.bound());
+    EXPECT_EQ(cam.call<int>("Grab", 20), 321);
+    EXPECT_EQ(cam.call_async<int>("Grab", 20).get(), 322);
+    EXPECT_EQ(cam.call<int>("Frames"), 2);
+    icp::Ref copy = cam;   // copies share the object
+    EXPECT_EQ(copy.id(), cam.id());
+    try {
+      cam.call<int>("Nope");
+      FAIL() << "no exception";
+    } catch (const icp::remote_error& ex) {
+      EXPECT_NE(std::string(ex.what()).find("no method 'Nope'"), std::string::npos) << ex.what();
+    }
+    icp::Ref twin = cam.call<icp::Ref>("Twin", 4);   // a ref returned by an object
+    EXPECT_EQ(twin.call<int>("Grab", 0), 701);
+    EXPECT_EQ(count(), 2);
+    EXPECT_EQ(g_cameras_alive, 2);
+  }   // the last copies release both
+  EXPECT_TRUE(eventually([&] { return count() == 0 && g_cameras_alive == 0; }));
+
+  {
+    icp::Client client(peer);
+    icp::Ref later = client.call<icp::Ref>("OpenLater", 5);   // exported through a deferred reply
+    EXPECT_EQ(later.call<int>("Grab", 1), 502);
+    icp::Ref async = client.call_async<icp::Ref>("Open", 6).get();
+    EXPECT_EQ(async.call<int>("Grab", 0), 601);
+    async.release();
+    EXPECT_TRUE(eventually([&] { return count() == 1; }));
+    try {
+      async.call<int>("Grab", 0);
+      FAIL() << "no exception";
+    } catch (const icp::error& ex) {
+      EXPECT_EQ(ex.status(), ICP_ERR_NOT_FOUND) << ex.what();
+    }
+    // A ref passed on as an argument is not bound: on(peer) binds it, without the lease.
+    icp::Ref passed = icp::unpack<icp::Ref>(icp::pack(later));
+    EXPECT_FALSE(passed.bound());
+    EXPECT_THROW(passed.call<int>("Grab", 0), icp::error);
+    EXPECT_EQ(passed.on(peer).call<int>("Grab", 0), 502);   // 500 + 0 + the second frame
+  }   // destroying the client ends its lease (grace 10 s): revoke instead
+  EXPECT_EQ(count(), 1);
+  server.stop();   // frees what is left
+  EXPECT_EQ(count(), 0);
+  EXPECT_EQ(g_cameras_alive, 0);
+
+  // An object outside a handler's result cannot be exported.
+  EXPECT_THROW(icp::pack(icp::Object(std::make_shared<Camera>(0), camera)), icp::error);
+}

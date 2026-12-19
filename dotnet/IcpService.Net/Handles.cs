@@ -122,15 +122,41 @@ internal static unsafe class Dispatch
     [UnmanagedCallersOnly]
     private static int OnRequest(byte* req, nuint len, nint reply, nint userData)
     {
-        int previous = t_currentServerId;
-        var previousChain = IcpChain.EnterHandler();
+        Registration registration;
         try
         {
-            var registration = (Registration)GCHandle.FromIntPtr(userData).Target!;
+            registration = (Registration)GCHandle.FromIntPtr(userData).Target!;
+        }
+        catch (Exception ex)
+        {
+            try { Native.icp_reply_error(reply, ex.Message); } catch { /* nothing left to do */ }
+            return 0;
+        }
+        return Run(registration, req, len, reply);
+    }
+
+    /// <summary>Runs a handler: a registered method, or a method of a remote object.</summary>
+    internal static int Run(Registration registration, byte* req, nuint len, nint reply)
+    {
+        int previous = t_currentServerId;
+        var previousChain = IcpChain.EnterHandler();
+        var previousSlot = ObjectExport.s_slot.Value;
+        try
+        {
             t_currentServerId = registration.ServerId;
             if (registration.AsyncHandler is { } asyncHandler)
                 return StartAsync(asyncHandler, new ReadOnlySpan<byte>(req, checked((int)len)).ToArray(), reply);
-            byte[]? result = registration.Handler!(new ReadOnlySpan<byte>(req, checked((int)len)));
+            var slot = new ReplySlot(reply);   // objects in the result are exported through 'reply'
+            ObjectExport.s_slot.Value = slot;
+            byte[]? result;
+            try
+            {
+                result = registration.Handler!(new ReadOnlySpan<byte>(req, checked((int)len)));
+            }
+            finally
+            {
+                slot.Close();
+            }
             if (result is not { Length: > 0 }) return 0;   // ICP_OK without a reply: empty result
             int status;
             fixed (byte* p = result) status = Native.icp_reply_set(reply, p, (nuint)result.Length);
@@ -147,6 +173,7 @@ internal static unsafe class Dispatch
         {
             t_currentServerId = previous;
             IcpChain.Restore(previousChain);
+            ObjectExport.s_slot.Value = previousSlot;
         }
     }
 
@@ -160,6 +187,8 @@ internal static unsafe class Dispatch
             Native.icp_reply_error(reply, Native.LastError());
             return 0;
         }
+        var slot = new ReplySlot(deferred);   // flows into the handler's task
+        ObjectExport.s_slot.Value = slot;
         Task<byte[]?> task;
         try
         {
@@ -167,18 +196,18 @@ internal static unsafe class Dispatch
         }
         catch (Exception ex)
         {
-            Finish(deferred, null, ex);
+            Finish(slot, null, ex);
             return 0;
         }
         if (task.IsCompleted)
-            Complete(task, deferred);
+            Complete(task, slot);
         else
-            task.ContinueWith(static (t, state) => Complete(t, (nint)state!), deferred, CancellationToken.None,
+            task.ContinueWith(static (t, state) => Complete(t, (ReplySlot)state!), slot, CancellationToken.None,
                               TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         return 0;
     }
 
-    private static void Complete(Task<byte[]?> task, nint deferred)
+    private static void Complete(Task<byte[]?> task, ReplySlot deferred)
     {
         if (task.IsCompletedSuccessfully) Finish(deferred, task.Result, null);
         else if (task.IsCanceled) Finish(deferred, null, new OperationCanceledException("the handler was canceled"));
@@ -186,8 +215,10 @@ internal static unsafe class Dispatch
     }
 
     /// <summary>Sends a deferred reply exactly once (icp_reply_set or icp_reply_error).</summary>
-    private static void Finish(nint deferred, byte[]? result, Exception? error)
+    private static void Finish(ReplySlot slot, byte[]? result, Exception? error)
     {
+        slot.Close();   // no exports through a sent reply
+        nint deferred = slot.Reply;
         try
         {
             if (error is null)

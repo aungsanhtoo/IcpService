@@ -186,6 +186,7 @@ internal static class Invoker
     private static byte[]? EncodeResult(DelegateShape shape, object? result)
     {
         if (shape.Return == typeof(void)) return null;
+        using var exporting = new ObjectExport.ResultScope();   // objects in the result are exported
         var buffer = new ArrayBufferWriter<byte>(64);
         var writer = new MessagePackWriter(buffer);
         Codec.Write(ref writer, shape.Return, result);

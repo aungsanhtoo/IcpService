@@ -52,6 +52,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <cstdio>
 #include <functional>
 #include <future>
 #include <map>
@@ -352,6 +353,8 @@ class Reply {
     if (icp_reply* h = s_ ? s_->h.exchange(nullptr) : nullptr) icp_reply_error(h, message.c_str());
   }
   bool finished() const { return !s_ || !s_->h.load(); }
+  // The deferred handle while unfinished (objects in a result are exported through it).
+  icp_reply* pending() const { return s_ ? s_->h.load() : nullptr; }
 
  private:
   struct Shared {
@@ -369,6 +372,36 @@ class Reply {
   std::shared_ptr<Shared> s_;
 };
 
+namespace detail {
+
+// Remote objects (Phase 3, task 6). Where a reply came from, so that an icp::Ref read from
+// it calls back to the same place; and the reply being encoded, so that an icp::Object
+// in a result is exported through it.
+struct RefTarget {
+  std::string peer;              // one-line calls through the pool
+  icp_client* client = nullptr;  // or a client handle (which must outlive its refs)
+  int timeout_ms = kDefaultCallTimeoutMs;
+};
+inline thread_local const RefTarget* ref_target = nullptr;
+inline thread_local icp_reply* export_reply = nullptr;
+
+struct TargetScope {
+  explicit TargetScope(const RefTarget* t) : previous(ref_target) { ref_target = t; }
+  ~TargetScope() { ref_target = previous; }
+  TargetScope(const TargetScope&) = delete;
+  TargetScope& operator=(const TargetScope&) = delete;
+  const RefTarget* previous;
+};
+struct ExportScope {
+  explicit ExportScope(icp_reply* r) : previous(export_reply) { export_reply = r; }
+  ~ExportScope() { export_reply = previous; }
+  ExportScope(const ExportScope&) = delete;
+  ExportScope& operator=(const ExportScope&) = delete;
+  icp_reply* previous;
+};
+
+}  // namespace detail
+
 // The reply of an asynchronous handler with a result of type T: respond(value), or
 // respond.fail("text"). For a typed method T is its async_result: the result and the
 // in/out and out values, as Method::call_async returns them.
@@ -376,7 +409,14 @@ template <typename T>
 class Respond {
  public:
   Respond(Reply reply, std::function<bytes(T&&)> encode) : reply_(std::move(reply)), encode_(std::move(encode)) {}
-  void operator()(T value) const { reply_.set(encode_(std::move(value))); }
+  void operator()(T value) const {
+    bytes data;
+    {
+      detail::ExportScope exporting(reply_.pending());
+      data = encode_(std::move(value));
+    }
+    reply_.set(data);
+  }
   void fail(const std::string& message) const { reply_.fail(message); }
   // Fails with the exception's text (what() of a std::exception).
   void fail(std::exception_ptr ex) const { reply_.fail(describe(ex)); }
@@ -484,6 +524,7 @@ class DynamicHandler<F, R(A...)> final : public Handler {
       std::apply(fn_, std::move(args));
       set_reply(reply, {});
     } else {
+      ExportScope exporting(reply);
       set_reply(reply, pack(std::apply(fn_, std::move(args))));
     }
   }
@@ -652,9 +693,12 @@ std::future<T> start_async(Decode decode, Start&& start) {
 }
 
 template <typename R>
-auto unpack_as() {
-  return []([[maybe_unused]] std::span<const std::uint8_t> reply) -> R {
-    if constexpr (!std::is_void_v<R>) return unpack<R>(reply);
+auto unpack_as(RefTarget target = {}) {
+  return [target = std::move(target)]([[maybe_unused]] std::span<const std::uint8_t> reply) -> R {
+    if constexpr (!std::is_void_v<R>) {
+      TargetScope from(&target);
+      return unpack<R>(reply);
+    }
   };
 }
 
@@ -684,7 +728,11 @@ inline bytes call_raw(const std::string& peer, const std::string& method, std::s
 template <typename R = void, typename... A>
 R call(const std::string& peer, const std::string& method, const A&... args) {
   const bytes reply = call_raw(peer, method, pack_args(args...));
-  if constexpr (!std::is_void_v<R>) return unpack<R>(reply);
+  if constexpr (!std::is_void_v<R>) {
+    const detail::RefTarget target{peer};
+    detail::TargetScope from(&target);
+    return unpack<R>(reply);
+  }
 }
 
 // Asynchronous raw call through the connection pool.
@@ -700,7 +748,7 @@ inline std::future<bytes> call_raw_async(const std::string& peer, const std::str
 template <typename R = void, typename... A>
 std::future<R> call_async(const std::string& peer, const std::string& method, const A&... args) {
   const bytes request = pack_args(args...);
-  return detail::start_async<R>(detail::unpack_as<R>(), [&](icp_result_cb cb, void* user_data) {
+  return detail::start_async<R>(detail::unpack_as<R>({peer}), [&](icp_result_cb cb, void* user_data) {
     return icp_call_async(peer.c_str(), method.c_str(), request.data(), request.size(), kDefaultCallTimeoutMs, cb,
                           user_data);
   });
@@ -712,7 +760,7 @@ std::future<R> call_async(const std::string& peer, const std::string& method, co
 template <typename R = void, typename Then, typename... A>
 void call_then(const std::string& peer, const std::string& method, Then then, const A&... args) {
   const bytes request = pack_args(args...);
-  detail::start_then<R>(detail::unpack_as<R>(), std::function<void(std::future<R>)>(std::move(then)),
+  detail::start_then<R>(detail::unpack_as<R>({peer}), std::function<void(std::future<R>)>(std::move(then)),
                         [&](icp_result_cb cb, void* user_data) {
                           return icp_call_async(peer.c_str(), method.c_str(), request.data(), request.size(),
                                                 kDefaultCallTimeoutMs, cb, user_data);
@@ -728,13 +776,17 @@ class Proxy {
   template <typename R = void, typename... A>
   R call(const std::string& method, const A&... args) const {
     const bytes reply = call_raw(peer_, method, pack_args(args...), timeout_ms_);
-    if constexpr (!std::is_void_v<R>) return unpack<R>(reply);
+    if constexpr (!std::is_void_v<R>) {
+      const detail::RefTarget target{peer_, nullptr, timeout_ms_};
+      detail::TargetScope from(&target);
+      return unpack<R>(reply);
+    }
   }
 
   template <typename R = void, typename... A>
   std::future<R> call_async(const std::string& method, const A&... args) const {
     const bytes request = pack_args(args...);
-    return detail::start_async<R>(detail::unpack_as<R>(), [&](icp_result_cb cb, void* user_data) {
+    return detail::start_async<R>(detail::unpack_as<R>({peer_, nullptr, timeout_ms_}), [&](icp_result_cb cb, void* user_data) {
       return icp_call_async(peer_.c_str(), method.c_str(), request.data(), request.size(), timeout_ms_, cb, user_data);
     });
   }
@@ -789,7 +841,11 @@ class Client {
   template <typename R = void, typename... A>
   R call(const std::string& method, const A&... args) const {
     const bytes reply = call_raw(method, pack_args(args...));
-    if constexpr (!std::is_void_v<R>) return unpack<R>(reply);
+    if constexpr (!std::is_void_v<R>) {
+      const detail::RefTarget target{{}, h_, timeout_ms_};
+      detail::TargetScope from(&target);
+      return unpack<R>(reply);
+    }
   }
 
   // Asynchronous calls. The client must outlive them; destroying it completes them with
@@ -803,7 +859,7 @@ class Client {
   template <typename R = void, typename... A>
   std::future<R> call_async(const std::string& method, const A&... args) const {
     const bytes request = pack_args(args...);
-    return detail::start_async<R>(detail::unpack_as<R>(), [&](icp_result_cb cb, void* user_data) {
+    return detail::start_async<R>(detail::unpack_as<R>({{}, h_, timeout_ms_}), [&](icp_result_cb cb, void* user_data) {
       return icp_client_call_async(h_, method.c_str(), request.data(), request.size(), timeout_ms_, cb, user_data);
     });
   }
@@ -820,6 +876,249 @@ class Client {
  private:
   icp_client* h_ = nullptr;
   int timeout_ms_ = kDefaultCallTimeoutMs;
+};
+
+// ---- remote objects (Phase 3, task 6) ---------------------------------------------------------
+//
+// A handler returns an object that stays in the server; the caller gets an icp::Ref and
+// calls methods on that object:
+//
+//   struct Camera { int grab(int exposure_ms); };
+//   const auto camera = icp::Class<Camera>().on("Grab", &Camera::grab);
+//   srv.on("OpenCamera", [&](int index) { return icp::Object(std::make_shared<Camera>(index), camera); });
+//
+//   icp::Ref cam = icp::call<icp::Ref>(peer, "OpenCamera", 0);
+//   int image = cam.call<int>("Grab", 20);   // the last copy of 'cam' releases the object
+//
+// The object is leased to the calling client: it lives while that client is connected
+// (and for a grace period after), and is freed when released, revoked or the server stops.
+
+namespace detail {
+
+inline std::string object_method(std::uint64_t id, const std::string& method) {
+  char buf[20];
+  std::snprintf(buf, sizeof buf, "#%016llx.", static_cast<unsigned long long>(id));
+  return buf + method;
+}
+
+}  // namespace detail
+
+// A reference to an object in a server. Copies share it; the last copy releases the
+// object (one-way, never blocks). A ref read from a reply calls the same peer or client
+// handle the reply came through; a ref received as an argument is not bound to a peer
+// (bind it with on()) and never releases the object, which belongs to another client.
+class Ref {
+ public:
+  Ref() = default;
+  Ref(std::uint64_t id, detail::RefTarget target, bool owner = true)
+      : s_(std::make_shared<State>(id, std::move(target), owner)) {}
+
+  std::uint64_t id() const { return s_ ? s_->id : 0; }
+  explicit operator bool() const { return s_ != nullptr; }
+  bool bound() const { return s_ && (s_->target.client || !s_->target.peer.empty()); }
+
+  // The same object through another peer (e.g. one passed on to this process).
+  Ref on(const std::string& peer, int timeout_ms = kDefaultCallTimeoutMs) const {
+    return Ref(id(), {peer, nullptr, timeout_ms}, false);
+  }
+
+  bytes call_raw(const std::string& method, std::span<const std::uint8_t> request) const {
+    const auto& t = target();
+    const std::string name = detail::object_method(s_->id, method);
+    if (!t.client) return icp::call_raw(t.peer, name, request, t.timeout_ms);
+    std::uint8_t* out = nullptr;
+    std::size_t len = 0;
+    detail::check(icp_client_call(t.client, name.c_str(), request.data(), request.size(), &out, &len, t.timeout_ms));
+    bytes result(out, out + len);
+    icp_buffer_free(out);
+    return result;
+  }
+
+  template <typename R = void, typename... A>
+  R call(const std::string& method, const A&... args) const {
+    const bytes reply = call_raw(method, pack_args(args...));
+    if constexpr (!std::is_void_v<R>) {
+      detail::TargetScope from(&s_->target);   // objects returned by an object
+      return unpack<R>(reply);
+    }
+  }
+
+  template <typename R = void, typename... A>
+  std::future<R> call_async(const std::string& method, const A&... args) const {
+    const auto& t = target();
+    const bytes request = pack_args(args...);
+    const std::string name = detail::object_method(s_->id, method);
+    return detail::start_async<R>(detail::unpack_as<R>(t), [&](icp_result_cb cb, void* user_data) {
+      return t.client ? icp_client_call_async(t.client, name.c_str(), request.data(), request.size(), t.timeout_ms, cb,
+                                              user_data)
+                      : icp_call_async(t.peer.c_str(), name.c_str(), request.data(), request.size(), t.timeout_ms, cb,
+                                       user_data);
+    });
+  }
+
+  // Releases the object now instead of with the last copy. Idempotent.
+  void release() const {
+    if (s_) s_->release();
+  }
+
+ private:
+  struct State {
+    State(std::uint64_t i, detail::RefTarget t, bool o) : id(i), target(std::move(t)), owner(o) {}
+    ~State() { release(); }
+    State(const State&) = delete;
+    State& operator=(const State&) = delete;
+    void release() noexcept {
+      if (!owner.exchange(false)) return;
+      try {
+        const std::string name = detail::object_method(id, "~");
+        if (target.client) {
+          icp_client_notify(target.client, name.c_str(), nullptr, 0);
+        } else if (!target.peer.empty()) {   // no one-line one-way call: an asynchronous one
+          icp_call_async(target.peer.c_str(), name.c_str(), nullptr, 0, target.timeout_ms,
+                         [](int, const std::uint8_t*, std::size_t, void*) {}, nullptr);
+        }
+      } catch (...) {   // out of memory: the lease frees it later
+      }
+    }
+    std::uint64_t id;
+    detail::RefTarget target;
+    std::atomic<bool> owner;
+  };
+  const detail::RefTarget& target() const {
+    if (!s_) throw error(ICP_ERR_STATE, "the reference is empty");
+    if (!bound()) throw error(ICP_ERR_STATE, "the reference is not bound to a peer: use ref.on(peer)");
+    return s_->target;
+  }
+  std::shared_ptr<State> s_;
+};
+
+// The methods of an exported class: icp::Class<Camera>().on("Grab", &Camera::grab). A
+// method is a member function or a callable taking T& first; its arguments come as a
+// MessagePack array, as for Server::on, and it may return another icp::Object.
+template <typename T>
+class Class {
+ public:
+  using Entry = std::function<void(T&, std::span<const std::uint8_t>, icp_reply*)>;
+
+  template <typename F>
+  Class& on(const std::string& method, F fn) {
+    using Sig = typename detail::fn_traits<F>::signature;
+    (*methods_)[method] = make<std::is_member_function_pointer_v<F>>(method, std::move(fn), static_cast<Sig*>(nullptr));
+    return *this;
+  }
+
+  // Runs one call (the object's C handler).
+  void dispatch(T& object, const std::string& method, std::span<const std::uint8_t> request, icp_reply* reply) const {
+    const auto it = methods_->find(method);
+    if (it == methods_->end()) throw error(ICP_ERR_NOT_FOUND, "the object has no method '" + method + "'");
+    it->second(object, request, reply);
+  }
+
+ private:
+  // Member: R(A...) are the arguments; callable: R(T&, A...), the first is the object.
+  template <bool Member, typename F, typename R, typename... A>
+  static Entry make(const std::string& method, F fn, R (*)(A...)) {
+    if constexpr (Member) return entry<F, A...>(method, std::move(fn));
+    else return entry_rest<F, A...>(method, std::move(fn));
+  }
+  template <typename F, typename Self, typename... P>
+  static Entry entry_rest(const std::string& method, F fn) {
+    return entry<F, P...>(method, std::move(fn));
+  }
+
+  template <typename F, typename... P>
+  static Entry entry(std::string method, F fn) {
+    return [method = std::move(method), fn = std::move(fn)](T& self, [[maybe_unused]] std::span<const std::uint8_t> request,
+                                                           icp_reply* reply) {
+      std::tuple<std::decay_t<P>...> args;
+      if constexpr (sizeof...(P) > 0) {
+        msgpack::object_handle handle;
+        try {
+          handle = detail::parse(request);
+        } catch (const std::exception&) {
+          throw error(ICP_ERR_INVALID_ARG, "'" + method + "': request is not MessagePack");
+        }
+        const msgpack::object& o = handle.get();
+        if (o.type != msgpack::type::ARRAY || o.via.array.size != sizeof...(P))
+          throw error(ICP_ERR_INVALID_ARG, "'" + method + "' expects " + std::to_string(sizeof...(P)) +
+                                               " argument(s) in a MessagePack array");
+        read(method, o, args, std::index_sequence_for<P...>{});
+      }
+      auto run = [&](auto&&... a) -> decltype(auto) { return std::invoke(fn, self, std::forward<decltype(a)>(a)...); };
+      using Result = decltype(std::apply(run, std::move(args)));
+      if constexpr (std::is_void_v<Result>) {
+        std::apply(run, std::move(args));
+        detail::set_reply(reply, {});
+      } else {
+        detail::ExportScope exporting(reply);
+        detail::set_reply(reply, pack(std::apply(run, std::move(args))));
+      }
+    };
+  }
+  template <typename Tuple, std::size_t... I>
+  static void read(const std::string& method, const msgpack::object& o, Tuple& args, std::index_sequence<I...>) {
+    (detail::convert(o.via.array.ptr[I], std::get<I>(args), "'" + method + "' argument " + std::to_string(I + 1)), ...);
+  }
+
+  std::shared_ptr<std::map<std::string, Entry>> methods_ = std::make_shared<std::map<std::string, Entry>>();
+};
+
+// An object to return from a handler: icp::Object(std::make_shared<Camera>(0), camera).
+// It is exported when the result is encoded, leased to the calling client; the caller
+// reads it as an icp::Ref. The server keeps a reference to the object until it is freed.
+class Object {
+ public:
+  template <typename T>
+  Object(std::shared_ptr<T> object, Class<T> cls) {
+    if (!object) throw error(ICP_ERR_INVALID_ARG, "icp::Object: the object is null");
+    auto held = std::make_shared<Held<T>>(std::move(object), std::move(cls));
+    held_ = std::move(held);
+  }
+
+  // Exports through the reply being encoded; returns the ID. Used by the MessagePack
+  // adaptor; throws icp::error outside a handler's result.
+  std::uint64_t export_now() const {
+    if (!detail::export_reply)
+      throw error(ICP_ERR_STATE, "an icp::Object can only be sent as (part of) a handler's result");
+    auto* holder = new std::shared_ptr<Base>(held_);
+    std::uint64_t id = 0;
+    const int status = icp_object_export(detail::export_reply, holder, &Object::handle, &Object::free, &id);
+    if (status != ICP_OK) {
+      delete holder;
+      detail::throw_status(status, icp_last_error());
+    }
+    return id;
+  }
+
+ private:
+  struct Base {
+    virtual ~Base() = default;
+    virtual void dispatch(const std::string& method, std::span<const std::uint8_t> request, icp_reply* reply) = 0;
+  };
+  template <typename T>
+  struct Held final : Base {
+    Held(std::shared_ptr<T> o, Class<T> c) : object(std::move(o)), cls(std::move(c)) {}
+    void dispatch(const std::string& method, std::span<const std::uint8_t> request, icp_reply* reply) override {
+      cls.dispatch(*object, method, request, reply);
+    }
+    std::shared_ptr<T> object;
+    Class<T> cls;
+  };
+
+  static int handle(void* object, const char* method, const std::uint8_t* req, std::size_t len,
+                    icp_reply* reply) noexcept {
+    try {
+      (*static_cast<std::shared_ptr<Base>*>(object))->dispatch(method, {req, len}, reply);
+    } catch (const std::exception& ex) {
+      icp_reply_error(reply, ex.what());
+    } catch (...) {
+      icp_reply_error(reply, "unknown C++ exception in an object method");
+    }
+    return ICP_OK;
+  }
+  static void free(void* object) noexcept { delete static_cast<std::shared_ptr<Base>*>(object); }
+
+  std::shared_ptr<Base> held_;
 };
 
 // ---- typed methods ----------------------------------------------------------------------------
@@ -1556,3 +1855,52 @@ class ChainScope {
 inline void shutdown() { icp_shutdown(); }
 
 }  // namespace icp
+
+// MessagePack: an object reference is extension type 1 holding the ID (8 bytes, big-endian).
+namespace msgpack {
+MSGPACK_API_VERSION_NAMESPACE(MSGPACK_DEFAULT_API_NS) {
+namespace adaptor {
+
+template <>
+struct convert<icp::Ref> {
+  const msgpack::object& operator()(const msgpack::object& o, icp::Ref& v) const {
+    if (o.type != msgpack::type::EXT || o.via.ext.type() != 1 || o.via.ext.size != 8) throw msgpack::type_error();
+    std::uint64_t id = 0;
+    for (int i = 0; i < 8; ++i) id = id << 8 | static_cast<std::uint8_t>(o.via.ext.data()[i]);
+    const icp::detail::RefTarget* t = icp::detail::ref_target;
+    v = t ? icp::Ref(id, *t, true) : icp::Ref(id, {}, false);
+    return o;
+  }
+};
+
+namespace detail_icp {
+template <typename Stream>
+void pack_ref_id(msgpack::packer<Stream>& o, std::uint64_t id) {
+  char buf[8];
+  for (int i = 0; i < 8; ++i) buf[i] = static_cast<char>(id >> (56 - 8 * i));
+  o.pack_ext(8, 1);
+  o.pack_ext_body(buf, 8);
+}
+}  // namespace detail_icp
+
+template <>
+struct pack<icp::Ref> {
+  template <typename Stream>
+  msgpack::packer<Stream>& operator()(msgpack::packer<Stream>& o, const icp::Ref& v) const {
+    detail_icp::pack_ref_id(o, v.id());
+    return o;
+  }
+};
+
+template <>
+struct pack<icp::Object> {
+  template <typename Stream>
+  msgpack::packer<Stream>& operator()(msgpack::packer<Stream>& o, const icp::Object& v) const {
+    detail_icp::pack_ref_id(o, v.export_now());
+    return o;
+  }
+};
+
+}  // namespace adaptor
+}  // MSGPACK_API_VERSION_NAMESPACE(MSGPACK_DEFAULT_API_NS)
+}  // namespace msgpack

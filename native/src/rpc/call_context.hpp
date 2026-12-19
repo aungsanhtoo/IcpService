@@ -36,6 +36,9 @@
 
 namespace icp::rpc {
 
+// A random 64-bit number, never 0: trace IDs, client IDs, remote object IDs.
+std::uint64_t random_id();
+
 // Deepest hop a call may have; a deeper call is refused (loop protection).
 inline constexpr std::uint32_t kMaxHops = 8;
 

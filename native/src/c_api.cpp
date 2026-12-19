@@ -10,6 +10,7 @@
 
 #include "protocol/frame.hpp"
 #include "rpc/call_context.hpp"
+#include "rpc/objects.hpp"
 #include "rpc/connection_pool.hpp"
 #include "rpc/server.hpp"
 #include "rpc/signature.hpp"
@@ -705,6 +706,43 @@ ICP_API int icp_context_on_cancel(const icp_context* context, icp_cancel_cb on_c
     });
     return int{ICP_OK};
   });
+}
+
+ICP_API int icp_object_export(icp_reply* reply, void* object, icp_object_handler handler, icp_object_free on_free,
+                              uint64_t* id_out) {
+  return guarded([&] {
+    if (!reply) return fail(ICP_ERR_INVALID_ARG, "icp_object_export: reply is NULL");
+    if (!handler) return fail(ICP_ERR_INVALID_ARG, "icp_object_export: handler is NULL");
+    if (!id_out) return fail(ICP_ERR_INVALID_ARG, "icp_object_export: id_out is NULL");
+    *id_out = icp::rpc::export_object(*reply, object, handler, on_free);
+    return int{ICP_OK};
+  });
+}
+
+ICP_API int icp_server_revoke(icp_server* server, uint64_t id) {
+  return guarded([&] {
+    if (!server) return fail(ICP_ERR_INVALID_ARG, "icp_server_revoke: server is NULL");
+    if (!server->impl.revoke(id)) return fail(ICP_ERR_NOT_FOUND, "icp_server_revoke: " + icp::rpc::object_text(id) + " does not exist");
+    return int{ICP_OK};
+  });
+}
+
+ICP_API int icp_server_set_object_grace(icp_server* server, int grace_ms) {
+  return guarded([&] {
+    if (!server) return fail(ICP_ERR_INVALID_ARG, "icp_server_set_object_grace: server is NULL");
+    if (grace_ms < 0) return fail(ICP_ERR_INVALID_ARG, "icp_server_set_object_grace: grace_ms is negative");
+    server->impl.set_object_grace(std::chrono::milliseconds(grace_ms));
+    return int{ICP_OK};
+  });
+}
+
+ICP_API int icp_server_object_count(const icp_server* server) {
+  if (!server) return -1;
+  try {
+    return static_cast<int>(server->impl.object_count());
+  } catch (...) {
+    return -1;
+  }
 }
 
 }  // extern "C"

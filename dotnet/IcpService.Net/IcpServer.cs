@@ -120,6 +120,19 @@ public sealed class IcpServer : IDisposable
     /// <see cref="IcpStatus.State"/> inside one of its own handlers.</summary>
     public void Stop() => IcpException.Check(Native.icp_server_stop(_handle));
 
+    /// <summary>Frees an exported object (<see cref="IcpObject"/>) now, whoever holds its
+    /// lease; later calls fail with <see cref="IcpStatus.NotFound"/>.</summary>
+    public void Revoke(ulong id) => IcpException.Check(Native.icp_server_revoke(_handle, id));
+
+    /// <summary>How long a client's objects outlive its last connection (default 10 s).</summary>
+    public TimeSpan ObjectGrace
+    {
+        set => IcpException.Check(Native.icp_server_set_object_grace(_handle, checked((int)value.TotalMilliseconds)));
+    }
+
+    /// <summary>The number of objects the server holds (for leak checks).</summary>
+    public int ObjectCount => Native.icp_server_object_count(_handle);
+
     /// <summary>Stops the server if needed and releases it. Allowed inside one of its own
     /// handlers: the release then completes after that handler returns.</summary>
     public void Dispose() => _handle.Dispose();

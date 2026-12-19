@@ -48,6 +48,17 @@ Interfaces: a class of method stubs, served by an object and called through a pr
     device = icp.proxy(Device, "tcp://127.0.0.1:5555")
     value, gain, unit = device.Measure(1, 2.0)
 
+Remote objects: a handler returns an object that stays in the server; the caller gets an
+icp.Ref and calls the object's methods. The object is freed when the reference is
+released, or when its caller has gone (leases):
+
+    @icp.serve
+    def OpenCamera(index):
+        return icp.Object(Camera(index))
+
+    with icp.call("tcp://127.0.0.1:5555", "OpenCamera", 0) as cam:
+        image = cam.call("Grab", 20)
+
 Byte-level API (requests and replies are MessagePack payloads you build yourself):
 
     import icpservice as icp
@@ -98,6 +109,7 @@ from ._core import (
     set_logger,
     shutdown,
 )
+from ._objects import Object, Ref
 from ._typed import (InOut, Method, Out, Peer, acall, call, call_async, f64, i32, i64, interface, method, pack,
                      proxy, serve, struct, u64, unpack)
 from ._native import library_path
@@ -108,7 +120,7 @@ __all__ = [
     "DEFAULT_TIMEOUT", "Client", "InOut", "Method", "Out", "Peer", "acall", "call", "call_async", "call_raw_async", "f64", "i32", "i64", "interface", "method", "proxy",
     "pack", "serve", "struct", "u64", "unpack", "Direction", "Handler", "IcpError", "LogLevel", "MethodDescription",
     "Param", "PassMode", "RemoteError", "Server", "Status", "Type", "call_raw", "configure", "last_error",
-    "Chain", "current_chain",
+    "Chain", "current_chain", "Object", "Ref",
     "library_path", "listen", "listen_endpoint", "serve_raw", "set_event_loop", "set_heartbeat", "set_logger", "shutdown",
     "version",
 ]

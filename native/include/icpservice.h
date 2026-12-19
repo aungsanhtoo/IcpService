@@ -412,6 +412,55 @@ typedef void (*icp_cancel_cb)(int cancelled, void* user_data);
 ICP_API int icp_context_on_cancel(const icp_context* context, icp_cancel_cb on_cancel,
                                   void* user_data);
 
+/* ---- remote objects (Phase 3) ------------------------------------------------------
+
+   A handler can return an object that stays in the server: it exports the object with
+   icp_object_export on the reply that carries the object's ID. The caller then calls
+   methods on that object: a call to the method "#<id>.<name>" (the ID as 16 lowercase hex
+   digits, e.g. "#00a1b2c3d4e5f607.Grab") goes to the object's handler with <name>. Every
+   call function works for objects (blocking, asynchronous, one-way, chains, cancel). A
+   one-way call of "#<id>.~" releases the object. A call on an object that no longer
+   exists fails with ICP_ERR_NOT_FOUND.
+
+   Leases: an object is leased to the client that made the call, identified by its
+   connection pool (an icp_client handle, or the process's one-line calls) across
+   reconnects. While that client has a connection open, its objects live; when its last
+   connection closes, a grace period starts (icp_server_set_object_grace, default 10 s)
+   and a reconnect within it keeps them. Otherwise they are freed. Only the client
+   holding the lease can release an object; anyone who knows the ID may call it.
+
+   on_free runs exactly once, after the last call on the object has finished: when the
+   object is released, revoked, its lease ends, or its server stops; on a worker thread,
+   or on the thread that stops the server. Calls on one object may run at the same time:
+   the object must be thread-safe, like a handler. */
+
+/* Runs a call on an exported object: 'method' is the name after "#<id>.". As a handler:
+   reply with icp_reply_set or icp_reply_error, or defer the reply. */
+typedef int (*icp_object_handler)(void* object, const char* method, const uint8_t* req, size_t req_len,
+                                  icp_reply* reply);
+typedef void (*icp_object_free)(void* object);
+
+/* Exports 'object' (any pointer; NULL allowed) through 'reply', a handler's reply or a
+   deferred one, and stores its ID in *id_out; put the ID into the reply. handler and
+   id_out are required; on_free may be NULL. If the reply ends in an error, or the call
+   wanted no reply, the objects exported through it are freed again. On error the object
+   stays the caller's: ICP_ERR_STATE when the reply was already sent or the server is
+   stopping. */
+ICP_API int icp_object_export(icp_reply* reply, void* object, icp_object_handler handler, icp_object_free on_free,
+                              uint64_t* id_out);
+
+/* Frees an exported object now, whoever holds its lease (e.g. its device was unplugged):
+   later calls fail with ICP_ERR_NOT_FOUND; on_free runs once the running calls on it have
+   finished. ICP_ERR_NOT_FOUND if the server has no such object. */
+ICP_API int icp_server_revoke(icp_server* server, uint64_t id);
+
+/* How long a client's objects outlive its last connection (default 10000 ms); 0: freed
+   when it closes. For connections closing after the call. */
+ICP_API int icp_server_set_object_grace(icp_server* server, int grace_ms);
+
+/* The number of objects the server holds (for leak checks); -1 if server is NULL. */
+ICP_API int icp_server_object_count(const icp_server* server);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif
