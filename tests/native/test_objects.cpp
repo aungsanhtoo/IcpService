@@ -342,7 +342,7 @@ TEST_F(Objects, GracePeriodKeepsObjectsUntilItEnds) {
   EXPECT_EQ(count(), 1);   // still within the grace period
   EXPECT_TRUE(eventually([&] { return count() == 0; }));
   EXPECT_GE(Clock::now() - closed, 350ms);
-  EXPECT_EQ(g_freed, 1);
+  EXPECT_TRUE(eventually([&] { return g_freed == 1; }));   // on_free runs just after the count drops
 }
 
 TEST_F(Objects, ReconnectWithinTheGraceKeepsTheLease) {
