@@ -36,8 +36,13 @@ jobs:
       - name: Prepare vcpkg
         shell: pwsh
         run: |
-          # The runner image ships a vcpkg clone; fetch so the builtin-baseline commit is present.
+          # The runner image ships a vcpkg clone, often older than our builtin-baseline: check
+          # out the baseline, so the version database lists every version it names (OpenSSL
+          # 3.5 is newer than the image's tree), and bootstrap the matching vcpkg tool.
+          $baseline = (Get-Content vcpkg.json -Raw | ConvertFrom-Json).'builtin-baseline'
           git -C "$env:VCPKG_INSTALLATION_ROOT" fetch --quiet origin
+          git -C "$env:VCPKG_INSTALLATION_ROOT" checkout --quiet --force $baseline
+          & "$env:VCPKG_INSTALLATION_ROOT/bootstrap-vcpkg.bat" -disableMetrics
           "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           New-Item -ItemType Directory -Force "${{ runner.temp }}/vcpkg-cache" | Out-Null
           "VCPKG_BINARY_SOURCES=clear;files,${{ runner.temp }}/vcpkg-cache,readwrite" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
@@ -108,8 +113,11 @@ jobs:
 
       - name: Prepare vcpkg and Ninja
         run: |
-          # The runner image ships a vcpkg clone; fetch so the builtin-baseline commit is present.
+          # The runner image's vcpkg clone at our builtin-baseline (see windows-x64).
+          baseline=$(python -c "import json; print(json.load(open('vcpkg.json'))['builtin-baseline'])")
           git -C "$VCPKG_INSTALLATION_ROOT" fetch --quiet origin
+          git -C "$VCPKG_INSTALLATION_ROOT" checkout --quiet --force "$baseline"
+          "$VCPKG_INSTALLATION_ROOT/bootstrap-vcpkg.sh" -disableMetrics
           echo "VCPKG_ROOT=$VCPKG_INSTALLATION_ROOT" >> "$GITHUB_ENV"
           mkdir -p "${{ runner.temp }}/vcpkg-cache"
           echo "VCPKG_BINARY_SOURCES=clear;files,${{ runner.temp }}/vcpkg-cache,readwrite" >> "$GITHUB_ENV"
