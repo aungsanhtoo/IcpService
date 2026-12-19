@@ -152,3 +152,37 @@ Recorded per task as the work goes on, as in Phases 1–3.
 6. **Tests** read the running pipe's DACL back: four ACEs for two listed accounts, the client
    rights for each, nothing for Everyone; a complete DACL as given. A test across two real user
    accounts needs a second account and is left to the manual release checklist (task 4).
+
+### Task 3: packages
+
+1. **Three packages, built by CI on every push** and kept as workflow artifacts (job
+   `packages`): the NuGet package `IcpService.Net`, the Python wheels `icpservice` (one for
+   Windows x64, one for Linux x64), and the C++ package (`IcpService-<version>-win-x64.zip`,
+   `IcpService-<version>-linux-x64.tar.gz`). Nothing is published to nuget.org or PyPI yet: the
+   license is still to be chosen (open item of the project owner), and the packages carry no
+   license field until then.
+2. **NuGet**: one package for both platforms; the native library sits in
+   `runtimes/win-x64/native/` and `runtimes/linux-x64/native/`, where .NET loads it from by
+   itself (`ICPSERVICE_DLL` still overrides). `dotnet pack` takes the two libraries as
+   properties (`IcpNativeWinX64`, `IcpNativeLinuxX64`), so a local pack with only the Windows
+   library works too.
+3. **Python wheel**: written directly by `tools/package_wheel.py` (a wheel is a ZIP with a
+   `.dist-info` folder), so it needs no build tools or network. The binding is pure Python
+   (ctypes), so one wheel per platform serves every Python from 3.11 on: `py3-none-win_amd64`
+   and `py3-none-linux_x86_64`. The Linux tag is not `manylinux`: PyPI would need a manylinux
+   build checked with auditwheel, which comes with publishing (Phase 5). Unit tests check names,
+   tags, contents and the RECORD hashes.
+4. **C++ package**: CMake install rules, a package config (`find_package(IcpService 1.0 CONFIG)`
+   gives `IcpService::icpservice` with the include folder, `MSGPACK_NO_BOOST` and C++20) and CPack.
+   It carries msgpack-cxx's headers, which `icp.hpp` uses (header-only, Boost Software License;
+   its license file is included), so nothing else needs installing. Version compatibility is
+   `SameMajorVersion`: 1.x only appends to the C API. On Windows the DLL goes next to the program
+   (the check copies it after building).
+5. **Runtime**: the Windows library uses the shared MSVC runtime (as before); PCs without the
+   Visual C++ Redistributable (x64) need it installed. Python brings its own copy; .NET programs
+   on a bare PC do not. The Linux library has no SONAME version (Python and .NET load it by file
+   name).
+6. **Checked as a user would** (job `package-check`, Windows and Linux): each package is installed
+   into a clean folder and a small program (`tests/packages`) starts a server, calls `Add` and
+   receives an event: the wheel with pip in a new virtual environment, the NuGet package from a
+   local folder with `dotnet run`, the C++ package with `find_package` and a new CMake project.

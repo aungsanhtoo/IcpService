@@ -96,17 +96,66 @@ add_library(icpservice SHARED
 )
 target_include_directories(icpservice PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/native/include>
+  $<INSTALL_INTERFACE:include>
 )
 target_compile_definitions(icpservice PRIVATE
   ICP_BUILD ICP_VERSION_STRING="${ICP_VERSION}" ${ICP_ASIO_DEFINITIONS}
 )
 target_link_libraries(icpservice PRIVATE icp_core)
-# icp.hpp, the header-only C++ wrapper, packs values with msgpack-cxx (header-only).
-target_link_libraries(icpservice INTERFACE msgpack-cxx)
+# icp.hpp, the header-only C++ wrapper, packs values with msgpack-cxx (header-only). The
+# installed package carries msgpack-cxx's headers in its include folder, with its settings.
+target_link_libraries(icpservice INTERFACE $<BUILD_INTERFACE:msgpack-cxx>)
+target_compile_definitions(icpservice INTERFACE
+  $<INSTALL_INTERFACE:MSGPACK_NO_BOOST> $<INSTALL_INTERFACE:MSGPACK_DEFAULT_API_VERSION=3>
+)
+target_compile_features(icpservice INTERFACE cxx_std_20)
 icp_warnings(icpservice)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_link_options(icpservice PRIVATE LINKER:--no-undefined)   # fail at link time, not load time
 endif()
+
+# ---- install and the C++ package (Phase 4, task 3) ----------------------------
+# cmake --install <build> --config Release --prefix <dir>, or cpack: a ZIP (Windows) or
+# .tar.gz (Linux) with the library, icpservice.h, icp.hpp, msgpack-cxx's headers and a
+# CMake package config: find_package(IcpService CONFIG) gives IcpService::icpservice.
+include(CMakePackageConfigHelpers)
+install(TARGETS icpservice EXPORT IcpServiceTargets
+  RUNTIME DESTINATION bin
+  LIBRARY DESTINATION lib
+  ARCHIVE DESTINATION lib
+)
+install(FILES native/include/icpservice.h native/include/icp.hpp DESTINATION include)
+get_target_property(ICP_MSGPACK_INCLUDE msgpack-cxx INTERFACE_INCLUDE_DIRECTORIES)
+list(GET ICP_MSGPACK_INCLUDE 0 ICP_MSGPACK_INCLUDE)
+install(FILES ${ICP_MSGPACK_INCLUDE}/msgpack.hpp DESTINATION include)
+install(DIRECTORY ${ICP_MSGPACK_INCLUDE}/msgpack DESTINATION include)
+if(EXISTS ${ICP_MSGPACK_INCLUDE}/../share/msgpack/copyright)
+  install(FILES ${ICP_MSGPACK_INCLUDE}/../share/msgpack/copyright
+          DESTINATION share/doc/IcpService RENAME msgpack-cxx-LICENSE.txt)
+endif()
+install(FILES README.md DESTINATION share/doc/IcpService)
+install(EXPORT IcpServiceTargets NAMESPACE IcpService:: DESTINATION lib/cmake/IcpService)
+configure_package_config_file(cmake/IcpServiceConfig.cmake.in
+  ${CMAKE_BINARY_DIR}/IcpServiceConfig.cmake INSTALL_DESTINATION lib/cmake/IcpService)
+# 1.x versions only append to the C API: any 1.x package satisfies find_package(IcpService 1.0).
+write_basic_package_version_file(${CMAKE_BINARY_DIR}/IcpServiceConfigVersion.cmake
+  VERSION ${PROJECT_VERSION} COMPATIBILITY SameMajorVersion)
+install(FILES ${CMAKE_BINARY_DIR}/IcpServiceConfig.cmake ${CMAKE_BINARY_DIR}/IcpServiceConfigVersion.cmake
+        DESTINATION lib/cmake/IcpService)
+
+if(WIN32)
+  set(CPACK_GENERATOR ZIP)
+  set(ICP_PACKAGE_RID win-x64)
+else()
+  set(CPACK_GENERATOR TGZ)
+  set(ICP_PACKAGE_RID linux-x64)
+endif()
+set(CPACK_PACKAGE_NAME IcpService)
+set(CPACK_PACKAGE_VERSION ${ICP_VERSION})
+set(CPACK_PACKAGE_FILE_NAME IcpService-${ICP_VERSION}-${ICP_PACKAGE_RID})
+set(CPACK_INCLUDE_TOPLEVEL_DIRECTORY ON)
+set(CPACK_OUTPUT_FILE_PREFIX ${CMAKE_BINARY_DIR}/packages)
+include(CPack)
 
 # ---- samples ---------------------------------------------------------------
 if(ICP_BUILD_SAMPLES)
