@@ -24,6 +24,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 namespace icp::transport {
 
@@ -51,6 +52,7 @@ struct ClientOptions {
   std::uint32_t max_payload = protocol::kDefaultMaxPayload;
   std::optional<Heartbeat> heartbeat;                        // unset: default_heartbeat()
   std::uint64_t client_id = 0;                               // "cid" in the handshake; 0: not sent
+  bool events = true;                                        // "ev": accepts Event frames (Phase 4)
 };
 
 class Client : public std::enable_shared_from_this<Client> {
@@ -87,6 +89,15 @@ class Client : public std::enable_shared_from_this<Client> {
   // One-way call: no reply. Returns ICP_OK once queued, or an error status.
   int notify(std::string_view method, std::span<const std::uint8_t> request, std::string* error = nullptr,
              const std::optional<protocol::Context>& context = std::nullopt);
+
+  // Events from the server (Phase 4). The handler runs on the connection's I/O strand,
+  // once per Event frame, in order: it must return quickly. 'dropped' is the number of
+  // earlier events of the topic the server dropped for this connection.
+  using EventHandler = std::function<void(std::string topic, std::vector<std::uint8_t> data, std::uint64_t dropped)>;
+  void set_event_handler(EventHandler handler);
+  // Runs once when the connection closes (at once if it already has), on the thread that
+  // noticed. Used to reconnect subscriptions.
+  void set_closed_handler(std::function<void()> handler);
 
   // Closes the connection; waiting calls return ICP_ERR_DISCONNECTED. Idempotent.
   void close();
@@ -141,6 +152,8 @@ class Client : public std::enable_shared_from_this<Client> {
   bool closed_ = false;
   std::string close_reason_;
   bool server_cancels_ = false;          // from the handshake reply
+  EventHandler event_handler_;
+  std::function<void()> closed_handler_;
 
   Heartbeat heartbeat_;                   // fixed at connect
   std::shared_ptr<Timer> heartbeat_timer_;   // set once, before connect returns

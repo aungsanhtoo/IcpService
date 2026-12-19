@@ -229,6 +229,7 @@ void Server::on_frame(const std::shared_ptr<Session>& session, Frame&& frame) {
       return session->send(error_frame(0, ICP_ERR_AUTH, "invalid auth token"), true);
 
     session->client_id = hello.client_id;
+    session->events = hello.events;
     session->authenticated = true;
     if (hello.heartbeat_ms > 0)
       watch_silence(std::make_shared<asio::steady_timer>(session->executor()), session,
@@ -288,6 +289,11 @@ Endpoint Server::local_endpoint() const { return endpoint_; }
 std::size_t Server::session_count() const {
   std::lock_guard lock(mutex_);
   return sessions_.size();
+}
+
+std::vector<std::shared_ptr<Session>> Server::sessions() const {
+  std::lock_guard lock(mutex_);
+  return {sessions_.begin(), sessions_.end()};
 }
 
 }  // namespace icp::transport

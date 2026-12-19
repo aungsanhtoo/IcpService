@@ -619,6 +619,7 @@ class AsyncDynamicHandler<F, Ret(First, A...)> final : public Handler {
 }  // namespace detail
 
 class Client;
+class Subscription;
 
 namespace detail {
 
@@ -871,12 +872,83 @@ class Client {
     detail::check(icp_client_notify(h_, method.c_str(), request.data(), request.size()));
   }
 
+  // Events (Phase 4): fn runs on the client's event thread for every event of 'topic',
+  // in order, as fn(value) or fn(value, dropped) (events of the topic lost before this
+  // one). An exception from fn, or a value that does not unpack as T, is ignored.
+  // Destroying the returned Subscription unsubscribes; destroy it before the client.
+  //   auto sub = client.subscribe<double>("temp", [](double t) { show(t); });
+  template <typename T, typename F>
+  Subscription subscribe(const std::string& topic, F fn) const {
+    return subscribe_raw(topic, [fn = std::move(fn)](std::span<const std::uint8_t> data, [[maybe_unused]] std::uint64_t dropped) {
+      if constexpr (std::is_invocable_v<F&, T, std::uint64_t>) fn(unpack<T>(data), dropped);
+      else fn(unpack<T>(data));
+    });
+  }
+
+  // Bytes of each event, for your own serialization.
+  Subscription subscribe_raw(const std::string& topic,
+                             std::function<void(std::span<const std::uint8_t>, std::uint64_t dropped)> fn) const;
+
   icp_client* handle() const { return h_; }
 
  private:
   icp_client* h_ = nullptr;
   int timeout_ms_ = kDefaultCallTimeoutMs;
 };
+
+// A subscription made with Client::subscribe; unsubscribes when destroyed (or with
+// reset()). Movable, not copyable. Must not outlive its client.
+class Subscription {
+ public:
+  using Fn = std::function<void(std::span<const std::uint8_t>, std::uint64_t dropped)>;
+
+  Subscription() = default;
+  ~Subscription() { reset(); }
+  Subscription(Subscription&& other) noexcept
+      : client_(std::exchange(other.client_, nullptr)), topic_(std::move(other.topic_)), fn_(std::move(other.fn_)) {}
+  Subscription& operator=(Subscription&& other) noexcept {
+    if (this != &other) {
+      reset();
+      client_ = std::exchange(other.client_, nullptr);
+      topic_ = std::move(other.topic_);
+      fn_ = std::move(other.fn_);
+    }
+    return *this;
+  }
+  Subscription(const Subscription&) = delete;
+  Subscription& operator=(const Subscription&) = delete;
+
+  // Unsubscribes now; when it returns the callback no longer runs (unless called from it).
+  void reset() noexcept {
+    if (client_) icp_client_unsubscribe(client_, topic_.c_str());
+    client_ = nullptr;
+    fn_.reset();
+  }
+  explicit operator bool() const { return client_ != nullptr; }
+  const std::string& topic() const { return topic_; }
+
+ private:
+  friend class Client;
+  Subscription(icp_client* client, std::string topic, Fn fn)
+      : topic_(std::move(topic)), fn_(std::make_unique<Fn>(std::move(fn))) {
+    detail::check(icp_client_subscribe(client, topic_.c_str(), &Subscription::on_event, fn_.get()));
+    client_ = client;
+  }
+  static void on_event(const char*, const std::uint8_t* data, std::size_t len, std::uint64_t dropped, void* user) {
+    try {
+      (*static_cast<Fn*>(user))({data, len}, dropped);
+    } catch (...) {   // nowhere to report it: the event is skipped
+    }
+  }
+
+  icp_client* client_ = nullptr;
+  std::string topic_;
+  std::unique_ptr<Fn> fn_;
+};
+
+inline Subscription Client::subscribe_raw(const std::string& topic, Subscription::Fn fn) const {
+  return Subscription(h_, topic, std::move(fn));
+}
 
 // ---- remote objects (Phase 3, task 6) ---------------------------------------------------------
 //
@@ -1645,6 +1717,16 @@ class Server {
   std::string endpoint() const {
     const char* ep = icp_server_endpoint(s_->h);
     return ep ? ep : "";
+  }
+
+  // Events (Phase 4): sends 'value' to every client subscribed to 'topic'; never waits.
+  //   srv.publish("temp", 21.5);
+  template <typename T>
+  void publish(const std::string& topic, const T& value) const {
+    publish_raw(topic, pack(value));
+  }
+  void publish_raw(const std::string& topic, std::span<const std::uint8_t> data) const {
+    detail::check(icp_server_publish(s_->h, topic.c_str(), data.data(), data.size()));
   }
 
   icp_server* handle() const { return s_->h; }

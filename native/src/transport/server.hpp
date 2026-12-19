@@ -17,6 +17,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <vector>
 
 namespace icp::transport {
 
@@ -48,6 +49,9 @@ class Server : public std::enable_shared_from_this<Server> {
   Endpoint local_endpoint() const;
 
   std::size_t session_count() const;
+
+  // The connections open now (a copy; for publishing events).
+  std::vector<std::shared_ptr<Session>> sessions() const;
 
  private:
   Server(Endpoint endpoint, ServerOptions options, std::shared_ptr<IoRuntime> runtime);

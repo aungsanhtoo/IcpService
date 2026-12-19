@@ -113,6 +113,58 @@ public sealed class IcpClient : IDisposable
             IcpException.Check(Native.icp_client_notify(_handle, method, req, (nuint)request.Length));
     }
 
+    /// <summary>Events (Phase 4): <paramref name="onEvent"/> runs for every event the server
+    /// publishes on <paramref name="topic"/>, on the client's event thread, one at a time, in
+    /// order. Returns once the server confirmed. If the connection closes the client connects
+    /// and subscribes again by itself. Dispose the result to stop; disposing the client stops all.</summary>
+    /// <param name="onError">Called with an exception from <paramref name="onEvent"/>, or with an
+    /// <see cref="IcpException"/> for an event that is not a <typeparamref name="T"/>; the event
+    /// is skipped either way. Null: ignored.</param>
+    /// <exception cref="IcpException"><see cref="IcpStatus.State"/> if already subscribed.</exception>
+    public IcpSubscription Subscribe<T>(string topic, Action<T> onEvent, Action<Exception>? onError = null)
+    {
+        ArgumentNullException.ThrowIfNull(onEvent);
+        return Subscribe<T>(topic, (value, _) => onEvent(value), onError);
+    }
+
+    /// <summary><see cref="Subscribe{T}(string, Action{T}, Action{Exception}?)"/> that is also told
+    /// how many events of the topic were lost before each one (0 normally).</summary>
+    public IcpSubscription Subscribe<T>(string topic, Action<T, ulong> onEvent, Action<Exception>? onError = null)
+    {
+        ArgumentNullException.ThrowIfNull(onEvent);
+        return SubscribeRaw(topic, (data, dropped) =>
+            onEvent(Codec.Unpack<T>(data, $"event '{topic}'"), dropped), onError);
+    }
+
+    /// <summary>The bytes of each event of <paramref name="topic"/>, for your own serialization.</summary>
+    public IcpSubscription SubscribeRaw(string topic, Action<byte[], ulong> onEvent, Action<Exception>? onError = null)
+    {
+        ArgumentNullException.ThrowIfNull(topic);
+        ArgumentNullException.ThrowIfNull(onEvent);
+        return IcpSubscription.Start(_handle, topic, new IcpSubscription.Callback(onEvent, onError));
+    }
+
+    /// <summary>The events of <paramref name="topic"/> as an async stream:
+    /// <c>await foreach (var t in client.Events&lt;double&gt;("temp")) Show(t);</c>
+    /// Leaving the loop (or cancelling) unsubscribes. If the loop falls behind, at most 1000
+    /// events wait and the oldest are dropped. Events that are not a <typeparamref name="T"/> are skipped.</summary>
+    public async IAsyncEnumerable<T> Events<T>(string topic,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        var channel = System.Threading.Channels.Channel.CreateBounded<T>(
+            new System.Threading.Channels.BoundedChannelOptions(1000)
+            {
+                FullMode = System.Threading.Channels.BoundedChannelFullMode.DropOldest,
+                SingleReader = true,
+                SingleWriter = true,
+            });
+        using var subscription = await Task.Run(() => Subscribe<T>(topic, value => channel.Writer.TryWrite(value)),
+                                                cancellationToken).ConfigureAwait(false);
+        while (await channel.Reader.WaitToReadAsync(cancellationToken).ConfigureAwait(false))
+            while (channel.Reader.TryRead(out var value))
+                yield return value;
+    }
+
     /// <summary>Closes the connection once no call is running on it.</summary>
     public void Dispose() => _handle.Dispose();
     private RefSource Source => new(null, this, TimeoutMs);

@@ -151,6 +151,7 @@ std::shared_ptr<Client> Client::connect(const Endpoint& endpoint, ClientOptions 
   if (client->heartbeat_.enabled())
     hello_payload.heartbeat_ms = static_cast<std::uint32_t>(client->heartbeat_.timeout.count());
   hello_payload.client_id = client->options_.client_id;
+  hello_payload.events = client->options_.events;
   hello.payload = protocol::encode_hello(hello_payload);
   client->session_->send(hello);
 
@@ -265,19 +266,44 @@ void Client::on_frame(Frame&& frame) {
       }
       return;
     }
+    case FrameType::Event: {
+      EventHandler handler = event_handler_;
+      lock.unlock();
+      if (handler) handler(std::move(frame.method), std::move(frame.payload), frame.request_id);
+      return;
+    }
     default:
-      return;   // events, heartbeats and calls from the server: later phases
+      return;   // heartbeat replies need nothing; calls from the server: later phases
   }
+}
+
+void Client::set_event_handler(EventHandler handler) {
+  std::lock_guard lock(mutex_);
+  event_handler_ = std::move(handler);
+}
+
+void Client::set_closed_handler(std::function<void()> handler) {
+  {
+    std::lock_guard lock(mutex_);
+    if (!closed_) {
+      closed_handler_ = std::move(handler);
+      return;
+    }
+  }
+  if (handler) handler();
 }
 
 void Client::on_close(const std::string& reason) {
   fail_all("connection closed: " + reason);
   std::shared_ptr<Timer> timer;
+  std::function<void()> closed;
   {
     std::lock_guard lock(mutex_);
     timer = heartbeat_timer_;
+    closed = std::move(closed_handler_);
   }
   cancel(timer);
+  if (closed) closed();
 }
 
 void Client::fail_all(const std::string& reason) {

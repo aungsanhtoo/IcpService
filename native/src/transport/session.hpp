@@ -17,10 +17,14 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace icp::transport {
@@ -41,6 +45,19 @@ class Session : public std::enable_shared_from_this<Session> {
   // (used to deliver an error before disconnecting).
   virtual void send_bytes(Buffer bytes, bool close_after = false) = 0;
 
+  // Events (Phase 4): the most events, and event bytes, a connection holds waiting to be
+  // written. When a new event would exceed either, the oldest waiting event is dropped
+  // (never the one being written); the next event of the same topic then carries the
+  // number dropped in its request_id. A slow subscriber never blocks the publisher.
+  struct EventLimits {
+    std::size_t max_events = 1000;
+    std::size_t max_bytes = 16u * 1024 * 1024;
+  };
+  // Queues an encoded Event frame of 'topic' (request_id 0) under 'limits'.
+  virtual void send_event(const std::string& topic, Buffer bytes, EventLimits limits) = 0;
+  // Events dropped on this connection so far (for tests and diagnostics).
+  std::uint64_t dropped_events() const { return dropped_events_.load(); }
+
   // Encodes and queues a frame. Throws std::invalid_argument for an invalid frame.
   void send(const protocol::Frame& frame, bool close_after = false) {
     send_bytes(std::make_shared<const std::vector<std::uint8_t>>(protocol::encode(frame, max_payload_)),
@@ -58,6 +75,22 @@ class Session : public std::enable_shared_from_this<Session> {
   std::atomic<bool> authenticated{false};
   // The client's "cid" from its handshake (0: none); set before 'authenticated'.
   std::uint64_t client_id = 0;
+  // The client announced "ev" (understands Event frames); set before 'authenticated'.
+  bool events = false;
+
+  // The topics the client subscribed to (Phase 4). Thread-safe.
+  bool subscribe(const std::string& topic) {
+    std::lock_guard lock(topics_mutex_);
+    return topics_.insert(topic).second;
+  }
+  bool unsubscribe(const std::string& topic) {
+    std::lock_guard lock(topics_mutex_);
+    return topics_.erase(topic) > 0;
+  }
+  bool subscribed(const std::string& topic) const {
+    std::lock_guard lock(topics_mutex_);
+    return topics_.count(topic) > 0;
+  }
 
   using Clock = std::chrono::steady_clock;
 
@@ -72,7 +105,11 @@ class Session : public std::enable_shared_from_this<Session> {
   void mark_receive() { last_receive_ = Clock::now().time_since_epoch().count(); }
   void mark_send() { last_send_ = Clock::now().time_since_epoch().count(); }
 
+  std::atomic<std::uint64_t> dropped_events_{0};
+
  private:
+  mutable std::mutex topics_mutex_;
+  std::set<std::string> topics_;
   std::string peer_;
   std::uint32_t max_payload_;
   std::atomic<Clock::rep> last_receive_{Clock::now().time_since_epoch().count()};
@@ -110,6 +147,12 @@ class StreamSession final : public Session {
     });
   }
 
+  void send_event(const std::string& topic, Buffer bytes, EventLimits limits) override {
+    asio::post(stream_.get_executor(), [self = self_ptr(), topic, bytes = std::move(bytes), limits]() mutable {
+      if (!self->closed_) self->queue_event(std::move(topic), std::move(bytes), limits);
+    });
+  }
+
   void close(std::string reason) override {
     asio::post(stream_.get_executor(), [self = self_ptr(), reason = std::move(reason)]() mutable {
       self->do_close(std::move(reason));
@@ -124,7 +167,56 @@ class StreamSession final : public Session {
   struct Pending {
     Buffer bytes;
     bool close_after;
+    std::string topic;   // events only: their topic ("" for other frames)
   };
+
+  // The request_id field of an encoded frame (offset 8, 8 bytes, little-endian): for an
+  // event, the drops it reports.
+  static std::uint64_t dropped_in(const Buffer& bytes) {
+    std::uint64_t id = 0;
+    for (int i = 7; i >= 0; --i) id = (id << 8) | (*bytes)[8 + i];
+    return id;
+  }
+  static Buffer with_dropped(const Buffer& bytes, std::uint64_t dropped) {
+    auto copy = std::make_shared<std::vector<std::uint8_t>>(*bytes);
+    const std::uint64_t id = dropped_in(bytes) + dropped;
+    for (int i = 0; i < 8; ++i) (*copy)[8 + i] = static_cast<std::uint8_t>(id >> (8 * i));
+    return copy;
+  }
+
+  // Strand only. See EventLimits.
+  void queue_event(std::string topic, Buffer bytes, EventLimits limits) {
+    const std::size_t size = bytes->size();
+    while (event_count_ + 1 > limits.max_events || event_bytes_ + size > limits.max_bytes) {
+      // The oldest waiting event; queue_.front() is being written whenever the queue is not empty.
+      auto it = queue_.begin();
+      if (it != queue_.end()) ++it;
+      while (it != queue_.end() && it->topic.empty()) ++it;
+      if (it == queue_.end()) {   // nothing to drop but the new event itself
+        drops_[topic] += 1 + dropped_in(bytes);
+        ++dropped_events_;
+        return;
+      }
+      const std::string dropped_topic = it->topic;
+      const std::uint64_t lost = 1 + dropped_in(it->bytes);   // it carried earlier drops too
+      event_count_ -= 1;
+      event_bytes_ -= it->bytes->size();
+      it = queue_.erase(it);
+      ++dropped_events_;
+      // Tell the next waiting event of that topic, or remember it for the next one queued.
+      while (it != queue_.end() && it->topic != dropped_topic) ++it;
+      if (it != queue_.end()) it->bytes = with_dropped(it->bytes, lost);
+      else drops_[dropped_topic] += lost;
+    }
+    if (const auto d = drops_.find(topic); d != drops_.end()) {
+      bytes = with_dropped(bytes, d->second);
+      drops_.erase(d);
+    }
+    event_count_ += 1;
+    event_bytes_ += size;
+    queue_.push_back({std::move(bytes), false, std::move(topic)});
+    if (queue_.size() == 1) write_next();
+  }
 
   std::shared_ptr<StreamSession> self_ptr() {
     return std::static_pointer_cast<StreamSession>(shared_from_this());
@@ -168,6 +260,10 @@ class StreamSession final : public Session {
       if (ec) return self->do_close("write failed: " + ec.message());
       self->mark_send();
       const bool close_after = self->queue_.front().close_after;
+      if (!self->queue_.front().topic.empty()) {
+        self->event_count_ -= 1;
+        self->event_bytes_ -= self->queue_.front().bytes->size();
+      }
       self->queue_.pop_front();
       if (close_after) return self->do_close("closed by this side after an error reply");
       if (!self->queue_.empty()) self->write_next();
@@ -194,6 +290,9 @@ class StreamSession final : public Session {
   protocol::Header current_;
   std::vector<std::uint8_t> body_;
   std::deque<Pending> queue_;
+  std::size_t event_count_ = 0;   // events in queue_ (strand only)
+  std::size_t event_bytes_ = 0;
+  std::unordered_map<std::string, std::uint64_t> drops_;   // dropped, not yet reported, per topic
   FrameHandler on_frame_;
   CloseHandler on_close_;
   bool closed_ = false;           // strand only

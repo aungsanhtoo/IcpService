@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import collections
 import contextvars
 import ctypes
 import inspect
@@ -652,6 +653,24 @@ class Server:
         finally:
             self._handle.release()
 
+    def publish(self, topic: str, value: Any) -> None:
+        """Send an event to every client subscribed to ``topic`` (``Client.subscribe``):
+        ``server.publish("temp", 21.5)``. Never waits for subscribers; a slow one loses
+        its oldest events and is told how many. IcpError (STATE) if the server is not
+        running, (INVALID_ARG) for a bad topic."""
+        from ._typed import pack
+
+        self.publish_raw(topic, pack(value))
+
+    def publish_raw(self, topic: str, data: bytes | bytearray | memoryview = b"") -> None:
+        """publish() with the event's bytes, for your own serialization."""
+        payload = as_bytes(data)
+        ptr = self._handle.acquire()
+        try:
+            _check(lib().icp_server_publish(ptr, utf8(topic), payload, len(payload)))
+        finally:
+            self._handle.release()
+
     def set_object_grace(self, seconds: float) -> None:
         """How long a client's objects outlive its last connection (default 10 s); 0: they
         are freed when it closes. For connections that close after this call."""
@@ -783,6 +802,85 @@ def _settle(future: Future, ex: BaseException | None, result: Any = None) -> Non
         pass
 
 
+# ---- events (Phase 4) ---------------------------------------------------------------------
+
+_MAX_ASYNC_EVENTS = 1000
+_events_lock = threading.Lock()
+_event_ids = itertools.count(1)
+_event_callbacks: dict[int, Callable[[bytes, int], Any]] = {}   # by the user_data given to the DLL
+
+
+@_native.EVENT_CB
+def _on_event(_topic, data, length, dropped, user_data):
+    # On a client's event thread. An exception propagates to ctypes, which reports it
+    # through sys.unraisablehook; the next event still comes.
+    with _events_lock:
+        fn = _event_callbacks.get(user_data)
+    if fn is not None:
+        fn(ctypes.string_at(data, length) if length else b"", dropped)
+
+
+def _takes_two(callback: Callable[..., Any]) -> bool:
+    """Whether callback accepts (value, dropped)."""
+    try:
+        inspect.signature(callback).bind(None, 0)
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
+def _make_client_destroy(event_keys: set[int]) -> Callable[[int], None]:
+    def destroy(ptr: int) -> None:
+        lib().icp_client_destroy(ptr)   # no event callback runs after it
+        with _events_lock:
+            for key in event_keys:
+                _event_callbacks.pop(key, None)
+            event_keys.clear()
+
+    return destroy
+
+
+class Subscription:
+    """A subscription made with Client.subscribe. close() (or leaving ``with``)
+    unsubscribes; when it returns the callback no longer runs, unless close() is called
+    from that callback. Idempotent; closing the client closes it too."""
+
+    def __init__(self, client: "Client", topic: str, key: int):
+        self._client = client
+        self.topic = topic
+        self._key = key
+        self._closed = False
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        client = self._client
+        try:
+            ptr = client._handle.acquire()
+        except ValueError:   # the client is closed: its destroy unsubscribed
+            return
+        try:
+            status = lib().icp_client_unsubscribe(ptr, utf8(self.topic))
+        finally:
+            client._handle.release()
+        with _events_lock:
+            _event_callbacks.pop(self._key, None)
+            client._event_keys.discard(self._key)
+        if status not in (0, Status.NOT_FOUND):
+            raise _error(status)
+
+    @property
+    def closed(self) -> bool:
+        return self._closed or self._client.closed
+
+    def __enter__(self) -> "Subscription":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+
 class Client:
     """A connection to one server (level 2, icp_client_*). Thread-safe. Most programs use
     call_raw() (or the typed calls) instead, which keep connections in a pool.
@@ -794,7 +892,8 @@ class Client:
     def __init__(self, endpoint: str, token: str | None = None, timeout: float | None = DEFAULT_TIMEOUT):
         out = ctypes.c_void_p()
         _check(lib().icp_client_connect(utf8(endpoint), utf8(token), timeout_ms(timeout), ctypes.byref(out)))
-        self._handle = _Handle(out.value, lib().icp_client_destroy, "client")
+        self._event_keys: set[int] = set()
+        self._handle = _Handle(out.value, _make_client_destroy(self._event_keys), "client")
         self.timeout = timeout
         """Timeout of calls through this client, in seconds (None: no limit)."""
 
@@ -864,6 +963,72 @@ class Client:
                 _check(lib().icp_client_notify(ptr, utf8(method), data, len(data)))
         finally:
             self._handle.release()
+
+    def subscribe(self, topic: str, callback: Callable[..., Any], raw: bool = False) -> "Subscription":
+        """Receive the events the server publishes on ``topic``: ``callback(value)``, or
+        ``callback(value, dropped)`` if it takes two arguments (events of the topic lost
+        before this one, 0 normally). It runs on the client's event thread, one event at a
+        time, in order; an exception in it is reported like any ctypes callback's and the
+        next event still comes. raw: pass the event's bytes instead of the decoded value.
+        Returns once the server confirmed. If the connection closes the client connects and
+        subscribes again by itself. Close the returned Subscription (or use ``with``) to
+        stop; closing the client stops all. IcpError (STATE) if already subscribed."""
+        if raw:
+            decode: Callable[[bytes], Any] = lambda data: data
+        else:
+            from ._typed import unpack as decode
+        fn = (lambda data, dropped: callback(decode(data), dropped)) if _takes_two(callback) \
+            else (lambda data, _dropped: callback(decode(data)))
+        key = next(_event_ids)
+        with _events_lock:
+            _event_callbacks[key] = fn
+        ptr = self._handle.acquire()
+        try:
+            status = lib().icp_client_subscribe(ptr, utf8(topic), _on_event, key)
+            if status == 0:
+                with _events_lock:
+                    self._event_keys.add(key)
+        finally:
+            self._handle.release()
+        if status != 0:
+            with _events_lock:
+                _event_callbacks.pop(key, None)
+            raise _error(status)
+        return Subscription(self, topic, key)
+
+    async def events(self, topic: str, raw: bool = False):
+        """The events of ``topic`` as an async iterator, on the running event loop:
+
+            async for temp in client.events("temp"):
+                show(temp)
+
+        Leaving the loop unsubscribes. If the loop falls behind, at most 1000 events wait
+        and the oldest are dropped."""
+        loop = asyncio.get_running_loop()
+        queue: "collections.deque[Any]" = collections.deque()
+        ready = asyncio.Event()
+
+        def put(value: Any) -> None:   # on the event loop
+            if len(queue) >= _MAX_ASYNC_EVENTS:
+                queue.popleft()
+            queue.append(value)
+            ready.set()
+
+        def on_event(value: Any) -> None:   # on the client's event thread
+            try:
+                loop.call_soon_threadsafe(put, value)
+            except RuntimeError:   # the loop is closed
+                pass
+
+        subscription = await loop.run_in_executor(None, lambda: self.subscribe(topic, on_event, raw))
+        try:
+            while True:
+                while not queue:
+                    ready.clear()
+                    await ready.wait()
+                yield queue.popleft()
+        finally:
+            subscription.close()
 
     def _source(self):
         """Where an icp.Ref in a reply calls: this client (which it keeps alive)."""

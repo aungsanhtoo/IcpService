@@ -79,6 +79,7 @@ add_library(icp_core STATIC
   native/src/rpc/connection_pool.cpp
   native/src/rpc/call_context.cpp
   native/src/rpc/objects.cpp
+  native/src/rpc/subscriptions.cpp
 )
 target_include_directories(icp_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/native/src

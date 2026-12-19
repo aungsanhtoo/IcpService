@@ -1,4 +1,4 @@
-using System.Runtime.InteropServices;
+﻿using System.Runtime.InteropServices;
 
 namespace IcpService;
 
@@ -132,6 +132,22 @@ public sealed class IcpServer : IDisposable
 
     /// <summary>The number of objects the server holds (for leak checks).</summary>
     public int ObjectCount => Native.icp_server_object_count(_handle);
+
+    /// <summary>Events (Phase 4): sends <paramref name="value"/> to every client subscribed to
+    /// <paramref name="topic"/> (<see cref="IcpClient.Subscribe{T}(string, Action{T}, Action{Exception}?)"/>):
+    /// <c>server.Publish("temp", 21.5)</c>. Never waits for subscribers; a slow one loses its
+    /// oldest events and is told how many.</summary>
+    /// <exception cref="IcpException"><see cref="IcpStatus.State"/> if the server is not running,
+    /// <see cref="IcpStatus.InvalidArgument"/> for a bad topic.</exception>
+    public void Publish<T>(string topic, T value) => PublishRaw(topic, Codec.PackValue(value));
+
+    /// <summary><see cref="Publish{T}"/> with the event's bytes, for your own serialization.</summary>
+    public unsafe void PublishRaw(string topic, ReadOnlySpan<byte> data)
+    {
+        ArgumentNullException.ThrowIfNull(topic);
+        fixed (byte* p = data)
+            IcpException.Check(Native.icp_server_publish(_handle, topic, p, (nuint)data.Length));
+    }
 
     /// <summary>Stops the server if needed and releases it. Allowed inside one of its own
     /// handlers: the release then completes after that handler returns.</summary>

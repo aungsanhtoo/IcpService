@@ -7,7 +7,8 @@
 //        4    1 version      1
 //        5    1 type         FrameType
 //        6    2 flags        FrameFlags
-//        8    8 request_id   correlation id chosen by the caller; 0 for events
+//        8    8 request_id   correlation id chosen by the caller; for events: the number
+//                           of earlier events of this topic dropped (Phase 4), else 0
 //       16    2 method_len   length of the method name (0 for responses)
 //       18    4 payload_len  bytes after the method name, context block included
 //       22    n method
@@ -38,7 +39,8 @@ enum class FrameType : std::uint8_t {
   Request = 1,
   Response = 2,
   Error = 3,
-  Event = 4,       // one-way, request_id 0
+  Event = 4,       // one-way. Server to client (Phase 4): method = topic, request_id = events
+                   // of the topic dropped before this one; only to clients that announced "ev"
   Heartbeat = 5,
   Handshake = 6,
   Cancel = 7,      // client to server: stop request 'request_id' (Phase 3); only to servers
@@ -145,6 +147,10 @@ struct Hello {
   // server keeps the remote objects leased to it while it reconnects (Phase 3, task 6).
   // Sent as "cid" only when not 0; 0 = the objects are leased to this connection alone.
   std::uint64_t client_id = 0;
+  // Client only: the client understands Event frames from the server and may subscribe
+  // to topics (Phase 4). Sent as "ev": true only when set; a server sends Event frames
+  // only to clients that announced it.
+  bool events = false;
 
   bool operator==(const Hello&) const = default;
 };

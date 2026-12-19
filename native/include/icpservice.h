@@ -467,6 +467,40 @@ ICP_API int icp_server_set_object_grace(icp_server* server, int grace_ms);
 /* The number of objects the server holds (for leak checks); -1 if server is NULL. */
 ICP_API int icp_server_object_count(const icp_server* server);
 
+/* ---- events (Phase 4) -------------------------------------------------------------
+
+   A server publishes events on a topic; every client handle subscribed to that topic
+   receives them, in the order published. Events are one-way: a client that is not
+   connected misses them. Topics are names like methods: 1 to 255 bytes, no NUL.
+
+   A slow subscriber never blocks the publisher: the server keeps at most 1000 events (or
+   16 MB) waiting for each connection, and the client at most as many waiting for its
+   callbacks. Beyond that the oldest waiting event is dropped, and the next event of the
+   same topic reports how many were dropped before it. */
+
+/* An event of a subscribed topic. Runs on the client handle's event thread, one event at
+   a time, in order. data is valid during the call only. dropped: events of this topic
+   lost before this one (0 normally). It may call icp_client_unsubscribe, but must not
+   wait for other events. */
+typedef void (*icp_event_cb)(const char* topic, const uint8_t* data, size_t len, uint64_t dropped,
+                             void* user_data);
+
+/* Sends data (any bytes; MessagePack in the bindings) to every client subscribed to
+   'topic'. Never waits for subscribers. ICP_ERR_STATE if the server is not running,
+   ICP_ERR_INVALID_ARG for a bad topic or data larger than the payload limit. */
+ICP_API int icp_server_publish(icp_server* server, const char* topic, const uint8_t* data, size_t len);
+
+/* Receives the events of 'topic' from the server 'client' is connected to, calling
+   callback for each. Returns once the server confirmed the subscription. If the
+   connection closes, the client connects again and subscribes again by itself (events
+   published meanwhile are lost). ICP_ERR_STATE if already subscribed to the topic. */
+ICP_API int icp_client_subscribe(icp_client* client, const char* topic, icp_event_cb callback, void* user_data);
+
+/* Stops the events of 'topic'. When it returns the callback no longer runs (unless it is
+   called from that callback). icp_client_destroy unsubscribes from every topic the same
+   way. ICP_ERR_NOT_FOUND if not subscribed. */
+ICP_API int icp_client_unsubscribe(icp_client* client, const char* topic);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

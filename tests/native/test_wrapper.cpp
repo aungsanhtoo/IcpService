@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <chrono>
 #include <cstdio>
 #include <map>
@@ -832,4 +834,54 @@ TEST(Wrapper, RemoteObjects) {
 
   // An object outside a handler's result cannot be exported.
   EXPECT_THROW(icp::pack(icp::Object(std::make_shared<Camera>(0), camera)), icp::error);
+}
+
+TEST(Wrapper, Events) {
+  icp::Server server("tcp://127.0.0.1:0");
+  server.start(2);
+  icp::Client client(server.endpoint());
+
+  std::mutex mutex;
+  std::condition_variable cv;
+  std::vector<double> temps;
+  std::vector<std::vector<int>> lists;
+  std::uint64_t dropped_total = 0;
+  auto wait_until = [&](auto done) {
+    std::unique_lock lock(mutex);
+    return cv.wait_for(lock, 5s, done);
+  };
+
+  icp::Subscription temp = client.subscribe<double>("temp", [&](double t) {
+    std::lock_guard lock(mutex);
+    temps.push_back(t);
+    cv.notify_all();
+  });
+  auto list = client.subscribe<std::vector<int>>("list", [&](std::vector<int> v, std::uint64_t dropped) {
+    std::lock_guard lock(mutex);
+    lists.push_back(std::move(v));
+    dropped_total += dropped;
+    cv.notify_all();
+  });
+  EXPECT_TRUE(temp);
+  EXPECT_EQ(temp.topic(), "temp");
+
+  server.publish("temp", 21.5);
+  server.publish("temp", std::string("not a number"));   // does not unpack as double: skipped
+  server.publish("temp", 22.0);
+  server.publish("list", std::vector<int>{1, 2, 3});
+  ASSERT_TRUE(wait_until([&] { return temps.size() == 2 && lists.size() == 1; }));
+  EXPECT_EQ(temps, (std::vector<double>{21.5, 22.0}));
+  EXPECT_EQ(lists[0], (std::vector<int>{1, 2, 3}));
+  EXPECT_EQ(dropped_total, 0u);
+
+  icp::Subscription moved = std::move(temp);   // moving keeps one subscription
+  EXPECT_FALSE(temp);
+  EXPECT_THROW(client.subscribe<double>("temp", [](double) {}), icp::error);   // already subscribed
+  moved.reset();
+  EXPECT_FALSE(moved);
+  server.publish("temp", 99.0);
+  server.publish("list", std::vector<int>{4});   // marker: after it, a "temp" event would have arrived
+  ASSERT_TRUE(wait_until([&] { return lists.size() == 2; }));
+  EXPECT_EQ(temps.size(), 2u);
+  EXPECT_THROW(server.publish("", 1), icp::error);
 }

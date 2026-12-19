@@ -210,11 +210,18 @@ TEST(FrameErrors, MethodRules) {
 
 TEST(FrameErrors, RequestIdRules) {
   EXPECT_THROW(encode(request(0, "Add", {})), std::invalid_argument);   // id needed for a reply
+  Frame heartbeat;
+  heartbeat.type = FrameType::Heartbeat;
+  heartbeat.request_id = 5;
+  EXPECT_THROW(encode(heartbeat), std::invalid_argument);              // heartbeats have id 0
+  // An event's id is the number of earlier events of its topic that were dropped (Phase 4).
   Frame event;
   event.type = FrameType::Event;
   event.method = "Tick";
   event.request_id = 5;
-  EXPECT_THROW(encode(event), std::invalid_argument);                  // events have id 0
+  Frame out;
+  ASSERT_EQ(decode(encode(event), out), Error::None);
+  EXPECT_EQ(out.request_id, 5u);
 }
 
 TEST(FrameErrors, OversizePayloadIsRejectedFromTheHeaderAlone) {
@@ -272,6 +279,16 @@ TEST(Payloads, HelloRoundTrip) {
   Hello out;
   ASSERT_EQ(decode_hello(encode_hello(h), out), Error::None);
   EXPECT_EQ(out, h);
+}
+
+TEST(Payloads, HelloEventsKey) {
+  Hello h{1, "", "sub"};
+  h.events = true;
+  Hello out;
+  ASSERT_EQ(decode_hello(encode_hello(h), out), Error::None);
+  EXPECT_TRUE(out.events);
+  ASSERT_EQ(decode_hello(encode_hello(Hello{1, "", "old"}), out), Error::None);
+  EXPECT_FALSE(out.events);   // not sent: an older client
 }
 
 TEST(Payloads, ErrorRoundTrip) {
