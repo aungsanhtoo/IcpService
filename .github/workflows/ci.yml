@@ -43,7 +43,7 @@ jobs:
           "VCPKG_BINARY_SOURCES=clear;files,${{ runner.temp }}/vcpkg-cache,readwrite" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Configure
-        run: cmake --preset windows-x64
+        run: cmake --preset windows-x64 2>&1 | Tee-Object configure.log; exit $LASTEXITCODE
 
       - name: Build
         run: cmake --build --preset release
@@ -54,7 +54,7 @@ jobs:
       # The output of failed tests as annotations, readable without signing in to GitHub.
       - name: Report failed tests
         if: failure()
-        run: python tools/ci_failures.py build
+        run: python tools/ci_failures.py build configure.log
 
       # Packages (Phase 4, task 3): the C++ ZIP and the wheel; NuGet is packed in 'packages'.
       - name: Package
@@ -116,7 +116,7 @@ jobs:
           command -v ninja || { sudo apt-get update -q && sudo apt-get install -y -q ninja-build; }
 
       - name: Configure
-        run: cmake --preset ${{ matrix.configure }}
+        run: cmake --preset ${{ matrix.configure }} 2>&1 | tee configure.log; exit ${PIPESTATUS[0]}
 
       - name: Build
         run: cmake --build --preset ${{ matrix.preset }}
@@ -126,7 +126,7 @@ jobs:
 
       - name: Report failed tests
         if: failure()
-        run: python tools/ci_failures.py build-${{ matrix.configure == 'linux-x64' && 'linux' || 'linux-asan' }}
+        run: python tools/ci_failures.py build-${{ matrix.configure == 'linux-x64' && 'linux' || 'linux-asan' }} configure.log
 
       - name: Package
         if: matrix.preset == 'linux-release'
