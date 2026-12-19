@@ -818,7 +818,13 @@ TEST(Wrapper, RemoteObjects) {
     EXPECT_FALSE(passed.bound());
     EXPECT_THROW(passed.call<int>("Grab", 0), icp::error);
     EXPECT_EQ(passed.on(peer).call<int>("Grab", 0), 502);   // 500 + 0 + the second frame
-  }   // destroying the client ends its lease (grace 10 s): revoke instead
+    // A lease nothing releases: a raw reply is not turned into a ref. (A ref still alive here
+    // would send its release just before the client closes, and may or may not get it out.)
+    const icp::bytes kept = client.call_raw("Open", icp::pack(std::vector<int>{7}));
+    EXPECT_EQ(count(), 2);
+    later.release();
+    EXPECT_TRUE(eventually([&] { return count() == 1; }));
+  }   // destroying the client keeps its lease for the grace period (10 s)
   EXPECT_EQ(count(), 1);
   server.stop();   // frees what is left
   EXPECT_EQ(count(), 0);
