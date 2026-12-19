@@ -108,6 +108,16 @@ internal static unsafe partial class Native
                                                        out ClientHandle client);
     [LibraryImport(Lib)] internal static partial int icp_set_tls(nint config);
 
+    // Callers and permissions (Phase 5)
+    [LibraryImport(Lib)]
+    internal static partial int icp_context_caller(nint context, byte* caller, nuint callerSize, byte* origin,
+                                                   nuint originSize);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial int icp_server_allow(ServerHandle server, string method, string? names);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial int icp_allow(string method, string? names);
+    [LibraryImport(Lib)] internal static partial int icp_set_require_tls(int on);
+
     // Typed methods
     [LibraryImport(Lib)] internal static partial int icp_method_signature(MethodDescNative* desc, ulong* hash);
     [LibraryImport(Lib)]

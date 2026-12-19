@@ -151,6 +151,8 @@ struct Globals {
   std::unique_ptr<icp::rpc::WorkerPool> callbacks;  // runs async results, from the first async call
   std::optional<icp::transport::TlsConfig> tls;     // icp_set_tls: for icp_listen on tls://
   std::shared_ptr<icp::transport::TlsContext> client_tls;   // icp_set_tls: for the pool
+  // icp_allow before icp_listen, in order (applied at listen; also kept for a retry).
+  std::vector<std::pair<std::string, std::optional<std::string>>> rules;
 };
 
 // Copies an icp_tls_config. Throws TransportError(ICP_ERR_INVALID_ARG) for a NULL or too
@@ -582,9 +584,11 @@ ICP_API int icp_listen(const char* endpoint, int worker_threads) {
       server->set_tls(*g.tls);
     }
     for (const auto& m : g.pending) server->add(m);
+    for (const auto& [method, names] : g.rules) server->allow(method, names);
     server->start(worker_threads);   // on failure the methods stay pending: listen may be retried
     g.server = std::move(server);
     g.pending.clear();
+    g.rules.clear();
     return int{ICP_OK};
   });
 }
@@ -854,6 +858,63 @@ ICP_API int icp_set_tls(const icp_tls_config* config) {
 }
 
 // ---- events -----------------------------------------------------------------
+
+ICP_API int icp_context_caller(const icp_context* context, char* caller, size_t caller_size, char* origin,
+                               size_t origin_size) {
+  return guarded([&] {
+    if (caller && caller_size) *caller = '\0';
+    if (origin && origin_size) *origin = '\0';
+    if ((caller && !caller_size) || (origin && !origin_size))
+      return fail(ICP_ERR_INVALID_ARG, "icp_context_caller: a buffer size is 0");
+    const auto scope = context ? context->scope : icp::rpc::current_scope();
+    if (!scope) return fail(ICP_ERR_STATE, "icp_context_caller: this thread is not handling a call");
+    auto copy = [](const std::string& text, char* out, std::size_t size) {
+      if (!out) return true;
+      if (text.size() >= size) return false;
+      std::memcpy(out, text.c_str(), text.size() + 1);
+      return true;
+    };
+    if (!copy(scope->caller, caller, caller_size))
+      return fail(ICP_ERR_INVALID_ARG, "icp_context_caller: the caller's name needs " +
+                                           std::to_string(scope->caller.size() + 1) + " bytes");
+    if (!copy(scope->origin, origin, origin_size)) {
+      if (caller) *caller = '\0';
+      return fail(ICP_ERR_INVALID_ARG, "icp_context_caller: the origin needs " +
+                                           std::to_string(scope->origin.size() + 1) + " bytes");
+    }
+    return int{ICP_OK};
+  });
+}
+
+ICP_API int icp_server_allow(icp_server* server, const char* method, const char* names) {
+  return guarded([&] {
+    if (!server) return fail(ICP_ERR_INVALID_ARG, "icp_server_allow: server is NULL");
+    if (!method) return fail(ICP_ERR_INVALID_ARG, "icp_server_allow: method is NULL");
+    server->impl.allow(method, names ? std::optional<std::string>(names) : std::nullopt);
+    return int{ICP_OK};
+  });
+}
+
+ICP_API int icp_allow(const char* method, const char* names) {
+  return guarded([&] {
+    if (!method) return fail(ICP_ERR_INVALID_ARG, "icp_allow: method is NULL");
+    icp::rpc::Server::check_pattern(method);
+    auto rule = names ? std::optional<std::string>(names) : std::nullopt;
+    auto& g = globals();
+    std::lock_guard lock(g.mutex);
+    if (g.shut_down) return fail(ICP_ERR_STATE, "icp_allow: icp_shutdown was called");
+    if (g.server)
+      g.server->allow(method, rule);
+    else
+      g.rules.emplace_back(method, std::move(rule));
+    return int{ICP_OK};
+  });
+}
+
+ICP_API int icp_set_require_tls(int on) {
+  icp::transport::set_require_tls(on != 0);
+  return ICP_OK;
+}
 
 ICP_API int icp_server_publish(icp_server* server, const char* topic, const uint8_t* data, size_t len) {
   return guarded([&] {

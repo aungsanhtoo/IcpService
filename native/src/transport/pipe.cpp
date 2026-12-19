@@ -14,6 +14,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <exception>
 #include <cstdio>
 #include <vector>
 
@@ -108,6 +109,33 @@ std::string pid_text(HANDLE pipe) {
 }
 
 }  // namespace
+
+std::string pipe_client_account(void* pipe) {
+  if (!ImpersonateNamedPipeClient(pipe)) return {};
+  HANDLE raw = nullptr;
+  const BOOL opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &raw);
+  // A thread left impersonating would run everything after it as the client.
+  if (!RevertToSelf()) std::terminate();
+  if (!opened) return {};
+  UniqueHandle token(raw);
+  DWORD size = 0;
+  GetTokenInformation(token.get(), TokenUser, nullptr, 0, &size);
+  std::vector<std::uint8_t> buffer(size);
+  if (!size || !GetTokenInformation(token.get(), TokenUser, buffer.data(), size, &size)) return {};
+  PSID sid = reinterpret_cast<TOKEN_USER*>(buffer.data())->User.Sid;
+  wchar_t name[256];
+  wchar_t domain[256];
+  DWORD name_size = 256;
+  DWORD domain_size = 256;
+  SID_NAME_USE use;
+  if (LookupAccountSidW(nullptr, sid, name, &name_size, domain, &domain_size, &use))
+    return domain_size ? narrow(domain) + "\\" + narrow(name) : narrow(name);
+  LPWSTR text = nullptr;   // an account this PC cannot name (a deleted user): its SID
+  if (!ConvertSidToStringSidW(sid, &text)) return {};
+  std::string result = narrow(text);
+  LocalFree(text);
+  return result;
+}
 
 std::wstring pipe_path(const std::string& name) {
   const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name.data(), static_cast<int>(name.size()),

@@ -8,6 +8,7 @@
 #include "rpc/objects.hpp"
 #include "rpc/worker_pool.hpp"
 #include "transport/errors.hpp"
+#include "transport/log.hpp"
 #include "transport/server.hpp"
 #ifdef _WIN32
 #include "transport/pipe.hpp"
@@ -15,6 +16,7 @@
 
 #include <atomic>
 #include <cstdio>
+#include <map>
 #include <shared_mutex>
 #include <unordered_map>
 
@@ -227,6 +229,49 @@ struct Server::Core : std::enable_shared_from_this<Server::Core> {
   std::shared_mutex methods_mutex;
   std::unordered_map<std::string, std::shared_ptr<const Method>> methods;
 
+  // Permissions (Phase 5), under methods_mutex: pattern -> who may call. A pattern ending
+  // in '*' is a prefix ("*" alone: every method).
+  struct Rule {
+    bool any = false;                  // "*": any verified caller
+    std::vector<std::string> names;    // lower case
+  };
+  std::map<std::string, Rule> rules;
+
+  static std::string lower(std::string text) {
+    for (char& c : text)
+      if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    return text;
+  }
+
+  // Empty if 'caller' may call 'method'; else why not. Exact rules first, then the longest
+  // matching prefix.
+  std::string denied(const std::string& method, const std::string& caller) {
+    std::shared_lock lock(methods_mutex);
+    if (rules.empty()) return {};
+    const Rule* rule = nullptr;
+    if (const auto it = rules.find(method); it != rules.end()) {
+      rule = &it->second;
+    } else {
+      std::size_t best = 0;
+      for (const auto& [pattern, r] : rules) {
+        if (pattern.back() != '*') continue;
+        const std::size_t n = pattern.size() - 1;
+        if (method.compare(0, n, pattern, 0, n) == 0 && (!rule || n >= best)) {
+          rule = &r;
+          best = n;
+        }
+      }
+    }
+    if (!rule) return {};
+    if (caller.empty())
+      return "'" + method + "' needs a verified caller (tls:// or pipe://); this connection has none";
+    if (rule->any) return {};
+    const std::string name = lower(caller);
+    for (const auto& n : rule->names)
+      if (n == name) return {};
+    return "caller '" + caller + "' may not call '" + method + "'";
+  }
+
   // Set by start before the transport runs; not changed while it runs.
   std::unique_ptr<WorkerPool> pool;
   std::shared_ptr<transport::Server> transport;
@@ -384,6 +429,13 @@ struct Server::Core : std::enable_shared_from_this<Server::Core> {
       if (reply_wanted) send_error(session, frame.request_id, ICP_ERR_NOT_FOUND, "unknown method '" + frame.method + "'");
       return;
     }
+    if (!object_call) {
+      if (auto why = denied(frame.method, session->identity); !why.empty()) {
+        transport::audit(ICP_LOG_WARN, "denied", session->peer(), session->identity, frame.method, why);
+        if (reply_wanted) send_error(session, frame.request_id, ICP_ERR_AUTH, std::move(why));
+        return;
+      }
+    }
     const std::uint64_t id = frame.request_id;
     const std::size_t bytes = frame.payload.size();
     if (!admit(bytes)) {
@@ -394,7 +446,7 @@ struct Server::Core : std::enable_shared_from_this<Server::Core> {
         ++dropped;
       return;
     }
-    auto scope = scope_for_request(frame.context, method->name);
+    auto scope = scope_for_request(frame.context, method->name, session->identity);
     if (reply_wanted) track(session, id, scope);
     auto request = std::make_shared<const Frame>(std::move(frame));
     // 'this' is safe in the job: jobs run only while the pool exists, and the pool is
@@ -539,6 +591,43 @@ void Server::set_tls(const transport::TlsConfig& config) {
   std::lock_guard lock(mutex_);
   if (state_ != State::Created) throw TransportError(ICP_ERR_STATE, "set TLS before starting the server");
   tls_ = std::move(tls);
+}
+
+void Server::allow(const std::string& pattern, const std::optional<std::string>& names) {
+  check_pattern(pattern);
+  std::optional<Core::Rule> rule;
+  if (names) {
+    rule.emplace();
+    std::size_t start = 0;
+    while (start <= names->size()) {
+      const std::size_t end = std::min(names->find(',', start), names->size());
+      std::string name = names->substr(start, end - start);
+      const auto first = name.find_first_not_of(" \t");
+      name = first == std::string::npos ? std::string() : name.substr(first, name.find_last_not_of(" \t") - first + 1);
+      if (name == "*")
+        rule->any = true;
+      else if (!name.empty())
+        rule->names.push_back(Core::lower(std::move(name)));
+      start = end + 1;
+    }
+  }
+  std::unique_lock lock(core_->methods_mutex);
+  if (rule)
+    core_->rules[pattern] = std::move(*rule);
+  else
+    core_->rules.erase(pattern);
+}
+
+void Server::check_pattern(const std::string& pattern) {
+  if (pattern.empty()) throw TransportError(ICP_ERR_INVALID_ARG, "method pattern is empty");
+  if (pattern.size() > protocol::kMaxMethodLength + 1)
+    throw TransportError(ICP_ERR_INVALID_ARG, "method pattern is longer than " +
+                                                  std::to_string(protocol::kMaxMethodLength) + " bytes");
+  if (pattern.find('*') < pattern.size() - 1)
+    throw TransportError(ICP_ERR_INVALID_ARG,
+                         "'*' may only end a method pattern ('Motion.*'), not appear inside: '" + pattern + "'");
+  if (pattern[0] == '#')
+    throw TransportError(ICP_ERR_INVALID_ARG, "remote objects and events have no permissions in 1.1: '" + pattern + "'");
 }
 
 std::uint64_t export_object(icp_reply& reply, void* object, icp_object_handler handler, icp_object_free on_free) {

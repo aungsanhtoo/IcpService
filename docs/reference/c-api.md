@@ -699,6 +699,92 @@ peers, for connections opened after the call (each server is checked against the
 endpoint), and a later `icp_listen` on a `tls://` endpoint (admitting the clients named in
 `peers`, or any certificate of the CA). `NULL` removes it.
 
+## Callers and permissions
+
+Since version 1.1 a handler can ask who called, and a server can limit who may call a method.
+
+**The caller's name** is verified by the connection: the name in the caller's certificate over
+`tls://` (its first DNS name, else IP address, else common name), the caller's Windows account
+over `pipe://` (`PC1\alice`, read once per connection), and empty over `tcp://`, which has no
+verified callers. Each request also carries its chain's **origin**, the first caller of the
+chain, as the servers in between report it. It is for logs and diagnostics: it is only as
+trustworthy as those servers, so permissions never use it.
+
+**Permissions** are rules on method names. A method without a rule stays open to every client
+that connects (with the right token, certificate or pipe access), as in 1.0. A caller that a rule
+does not admit gets `ICP_ERR_AUTH`, for example "caller 'pc-b' may not call 'Move'", and the
+handler does not run; a notification to such a method is dropped. Remote objects and event
+topics have no rules in 1.1.
+
+**The audit log** goes to the logger (`icp_set_logger`), one line per event, with fields left out
+when empty:
+
+```text
+audit: connect peer=tls://10.0.0.5:51234 caller=pc-b
+audit: denied peer=tls://10.0.0.5:51234 caller=pc-b method=Move reason="caller 'pc-b' may not call 'Move'"
+audit: refused peer=tls://10.0.0.9:40112 reason="TLS handshake failed: ..."
+audit: disconnect peer=tls://10.0.0.5:51234 caller=pc-b
+```
+
+Refusals (`refused`) and denied calls (`denied`) are logged at `ICP_LOG_WARN`, connects and
+disconnects at `ICP_LOG_INFO`. A value with spaces or quotes is quoted. Payloads are never
+logged.
+
+### icp_context_caller
+
+```c
+int icp_context_caller(const icp_context* context, char* caller, size_t caller_size, char* origin,
+                       size_t origin_size);
+```
+
+Copies the verified name of the direct caller of `context` (or of the call this thread is
+handling, when `context` is `NULL`) into `caller`, and the chain's origin into `origin`. Either
+output may be `NULL`. A name that does not fit gives `ICP_ERR_INVALID_ARG` and an empty string,
+never a shortened name; 512 bytes hold any name. Fails with `ICP_ERR_STATE` when `context` is
+`NULL` and the thread is not handling a call. A context made outside any chain
+(`icp_context_create`) has an empty caller.
+
+### icp_server_allow
+
+```c
+int icp_server_allow(icp_server* server, const char* method, const char* names);
+```
+
+Sets who may call the methods matching `method`:
+
+| `method` | Matches |
+|---|---|
+| `"Move"` | that method |
+| `"Motion.*"` | every method starting with `Motion.` |
+| `"*"` | every method without a more specific rule |
+
+An exact name comes first, then the longest prefix, so `"*"` with a list of names makes every
+other method closed by default. `names` is a comma-separated list of verified caller names,
+compared without case (`"pc-a, pc-b"`, `"PC1\alice"`); `"*"` admits any caller with a verified
+name (any certificate of the CA, any pipe client), `""` admits nobody, and `NULL` removes the
+rule. May be called at any time, before or after start; it applies to requests that arrive
+afterwards. Fails with `ICP_ERR_INVALID_ARG` for an empty pattern, a `*` that does not end it,
+a pattern starting with `#`, or one longer than 1024 bytes.
+
+### icp_allow
+
+```c
+int icp_allow(const char* method, const char* names);
+```
+
+`icp_server_allow` for the default server (`icp_listen`), before or after it starts.
+
+### icp_set_require_tls
+
+```c
+int icp_set_require_tls(int on);
+```
+
+Non-zero: plain `tcp://` to or on an address that is not loopback is refused in this process with
+`ICP_ERR_INVALID_ARG`: servers at start, clients and one-line calls at connect. `tls://`,
+`pipe://` and `tcp://` on `127.0.0.1` or `::1` are not affected. Without it, such a server logs a
+warning. Applies to servers started and connections opened afterwards.
+
 ## Events
 
 ### icp_server_publish

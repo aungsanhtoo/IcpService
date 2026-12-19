@@ -2,9 +2,17 @@
 
 #include "endpoint.hpp"
 
+#include <atomic>
 #include <charconv>
 
 namespace icp::transport {
+
+namespace {
+std::atomic<bool> g_require_tls{false};
+}  // namespace
+
+void set_require_tls(bool on) { g_require_tls = on; }
+bool require_tls() { return g_require_tls.load(); }
 
 namespace {
 

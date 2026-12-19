@@ -25,6 +25,7 @@ public sealed unsafe class IcpChain
         _handle = handle;
         TraceId = Info(handle, out int hop, out _);
         Hop = hop;
+        (Caller, Origin) = Names(handle);
     }
 
     /// <summary>The chain of the running handler, or null outside handlers.</summary>
@@ -42,6 +43,15 @@ public sealed unsafe class IcpChain
 
     /// <summary>Depth: 0 in the handler of a call from outside any handler, 1 one call deeper ...</summary>
     public int Hop { get; }
+
+    /// <summary>The verified name of the caller of the request this chain belongs to (Phase 5):
+    /// the name in its certificate over <c>tls://</c>, its Windows account over <c>pipe://</c>
+    /// (<c>PC1\alice</c>), "" over <c>tcp://</c> or outside a request.</summary>
+    public string Caller { get; }
+
+    /// <summary>The first caller of the chain, as the callers in between report it: for logs and
+    /// diagnostics, never for decisions (only as trustworthy as those servers).</summary>
+    public string Origin { get; }
 
     /// <summary>Time left before the chain's deadline; null without a deadline.</summary>
     public TimeSpan? Remaining
@@ -95,6 +105,23 @@ public sealed unsafe class IcpChain
         hop = h;
         remainingMs = left;
         return Marshal.PtrToStringUTF8((nint)trace) ?? "";
+    }
+
+    private static (string, string) Names(ContextHandle handle)
+    {
+        byte* caller = stackalloc byte[512];
+        byte* origin = stackalloc byte[512];
+        bool added = false;
+        try
+        {
+            handle.DangerousAddRef(ref added);
+            IcpException.Check(Native.icp_context_caller(handle.DangerousGetHandle(), caller, 512, origin, 512));
+        }
+        finally
+        {
+            if (added) handle.DangerousRelease();
+        }
+        return (Marshal.PtrToStringUTF8((nint)caller) ?? "", Marshal.PtrToStringUTF8((nint)origin) ?? "");
     }
 
     /// <summary>Handler entry: the request's chain becomes the chain of the handler's code.

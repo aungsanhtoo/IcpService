@@ -21,4 +21,11 @@ bool log_enabled(int level);
 // the receiver runs on the calling thread, outside any lock of the library.
 void log(int level, const std::string& message);
 
+// An audit line (Phase 5): "audit: <event> peer=<peer> caller=<caller> method=<method>
+// reason="<reason>"", fields left out when empty; a value with spaces or quotes is quoted
+// (" and \ escaped). Refusals and denied calls at ICP_LOG_WARN, connects and disconnects
+// at ICP_LOG_INFO. Built only when that level is logged.
+void audit(int level, const char* event, const std::string& peer, const std::string& caller,
+           const std::string& method = {}, const std::string& reason = {});
+
 }  // namespace icp::transport

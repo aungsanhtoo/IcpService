@@ -19,6 +19,7 @@ add_executable(icp_native_tests
   test_objects.cpp
   test_events.cpp
   test_tls.cpp
+  test_permissions.cpp
   test_header_c.c
   crash_handler_win.cpp
 )

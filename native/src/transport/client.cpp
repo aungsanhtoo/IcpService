@@ -85,6 +85,12 @@ tcp::socket connect_socket(const Endpoint& endpoint, const std::string& target,
                                         tcp::resolver::numeric_service, ec);
   if (ec || results.empty())
     throw TransportError(ICP_ERR_INVALID_ARG, "cannot resolve '" + endpoint.host + "': " + ec.message());
+  if (!endpoint.tls && require_tls())
+    for (const auto& r : results)
+      if (!r.endpoint().address().is_loopback())
+        throw TransportError(ICP_ERR_INVALID_ARG, "cannot connect to " + target +
+                                                      ": plain tcp:// to a network address is refused by "
+                                                      "icp_set_require_tls; use tls://");
 
   auto socket = std::make_shared<tcp::socket>(asio::make_strand(runtime.context()));
   auto connected = std::make_shared<std::promise<std::error_code>>();

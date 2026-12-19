@@ -160,6 +160,17 @@ class Server {
   // server that is not tls://, or a file that cannot be used.
   void set_tls(const transport::TlsConfig& config);
 
+  // Phase 5: who may call the methods matching 'pattern' (see icp_server_allow): a method
+  // name, a prefix ending in '*' ("Motion.*"), or "*" for every method without a more
+  // specific rule. 'names' is a comma-separated list of verified caller names (compared
+  // without case), "*" for any caller with a verified name, "" for no caller; nullopt
+  // removes the rule. Methods without a rule are open to every connected client. Allowed
+  // at any time; applies to requests that arrive afterwards. Throws TransportError
+  // (ICP_ERR_INVALID_ARG) for an invalid pattern.
+  void allow(const std::string& pattern, const std::optional<std::string>& names);
+  // The checks of allow on a pattern alone (throws as allow does).
+  static void check_pattern(const std::string& pattern);
+
   // Remote objects (Phase 3, task 6): see objects.hpp.
   bool revoke(std::uint64_t id);   // false: no such object
   void set_object_grace(std::chrono::milliseconds grace);

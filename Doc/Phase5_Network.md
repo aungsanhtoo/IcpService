@@ -52,6 +52,25 @@ wrapper methods for object grace, revoke and count).
 6. **Keys in PEM files in 1.1.** The Windows certificate store (non-exportable keys) is
    optional: OpenSSL cannot use those keys directly, so it needs its own work.
 
+## Decisions before task 2 (approved by the project owner, 19 December 2026)
+
+1. **The caller's name**: `icp_context_caller` gives a handler the verified name of its direct
+   caller: the certificate's name over `tls://`, the Windows account over `pipe://` (read once
+   per connection by impersonating the client at identification level), empty over `tcp://`.
+   The protocol's `origin` (reserved since Phase 3) carries the first caller of a chain; it is
+   only as trustworthy as the servers in between, so permissions never use it.
+2. **Per-method permissions**: `icp_server_allow(server, method, names)` and `icp_allow` for the
+   default server. `names` lists callers, or `"*"` for any caller with a verified name; the
+   method may end in `*` (`"Motion.*"`), and the rule `"*"` covers every method without a more
+   specific rule (default-deny). Methods without a rule stay open to anyone who can connect, as
+   in 1.0. A denied call fails with `ICP_ERR_AUTH`. No rules for remote objects or event topics
+   in 1.1.
+3. **`icp_set_require_tls`**: the setting promised by decision 5 before task 1; process-wide, it
+   refuses `tcp://` on a network address for servers and clients.
+4. **The audit log goes through the logger** (`icp_set_logger`, in every language) in a fixed
+   format, `audit: <event> peer=... caller=... method=...`: refusals and denied calls at WARN,
+   connects and disconnects at INFO; never payloads. No separate audit callback.
+
 ## Decisions
 
 ### Task 1: TLS
@@ -94,3 +113,30 @@ wrapper methods for object grace, revoke and count).
    because the tests need it), run once per test run by the ctest fixture `tls.pki` into
    `build/test-pki`; native, wrapper, Python and C# tests use them. Without the Python package
    `cryptography` the fixture is not registered and the TLS tests skip.
+
+### Task 2: caller identity and permissions
+
+1. **API**: `icp_context_caller` (caller and origin of a context), `icp_server_allow`,
+   `icp_allow` (the default server; rules set before `icp_listen` are kept until it starts) and
+   `icp_set_require_tls`: 52 functions in all. C++ `CallChain::caller()`/`origin()`,
+   `Server::allow`, `icp::allow`, `icp::set_require_tls`; C# `IcpChain.Caller`/`Origin`,
+   `IcpServer.Allow`, `Icp.Allow`, `Icp.SetRequireTls`; Python `Chain.caller`/`origin`,
+   `Server.allow`, `icp.allow`, `icp.set_require_tls`.
+2. **A name is never cut**: `icp_context_caller` returns `ICP_ERR_INVALID_ARG` and an empty
+   string when a buffer is too small (unlike `icp_context_info`, which shortens a trace ID), since
+   a shortened name ("pc-admin" to "pc-a") could pass a check in the application.
+3. **The Windows account** is read when the pipe client's handshake arrives, by impersonating
+   it at identification level (its connect already asks for SECURITY_IDENTIFICATION, so a
+   server can identify but never act as it), on the I/O thread, then reverting at once (a
+   failed revert ends the process rather than run on as the client). A name the PC cannot
+   resolve is given as its SID.
+4. **The origin** is the caller's own report when it sends one, else the server sets it to the
+   verified caller, so the first server of a chain fills it in and later servers pass it on.
+5. **Rules may change while the server runs** (unlike TLS and pipe access), so a running
+   service can close a method at once; they apply to requests that arrive afterwards. A rule
+   check happens on the I/O thread before the request waits for a worker, so a denied call
+   never takes a worker or a queue slot.
+6. **Plain `tcp://` callers have no name**: a rule, even `"*"`, refuses them with "needs a
+   verified caller (tls:// or pipe://)". Tokens do not name a caller.
+7. **The audit format** replaces task 1's free-text refusal messages; the reasons are unchanged.
+   Connects and disconnects are logged only after a successful handshake.

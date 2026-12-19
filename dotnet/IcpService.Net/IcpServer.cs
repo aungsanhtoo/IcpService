@@ -146,6 +146,19 @@ public sealed class IcpServer : IDisposable
         IcpException.Check(tls.WithNative(config => Native.icp_server_set_tls(_handle, config)));
     }
 
+    /// <summary>Who may call the methods matching <paramref name="method"/> (Phase 5): a method name,
+    /// a prefix ending in <c>*</c> (<c>"Motion.*"</c>), or <c>"*"</c> for every method without a
+    /// more specific rule. <paramref name="names"/> lists verified caller names, comma-separated and
+    /// compared without case (<c>"pc-a, pc-b"</c>); <c>"*"</c> admits any verified caller, <c>""</c>
+    /// nobody, and null removes the rule. Methods without a rule are open to every connected client.
+    /// Callers a rule does not admit get <see cref="IcpStatus.Auth"/>. Allowed at any time.</summary>
+    /// <exception cref="IcpException"><see cref="IcpStatus.InvalidArgument"/> for an invalid pattern.</exception>
+    public void Allow(string method, string? names)
+    {
+        ArgumentNullException.ThrowIfNull(method);
+        IcpException.Check(Native.icp_server_allow(_handle, method, names));
+    }
+
     /// <summary>How long a client's objects outlive its last connection (default 10 s).</summary>
     public TimeSpan ObjectGrace
     {

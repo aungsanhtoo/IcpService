@@ -79,11 +79,16 @@ class Session : public std::enable_shared_from_this<Session> {
   // The client announced "ev" (understands Event frames); set before 'authenticated'.
   bool events = false;
 
-  // TLS (Phase 5), set before start(): the identity of the peer's certificate (see
-  // certificate_identity), and on a server why this peer is refused ("" if it is not):
-  // its handshake is then answered with ICP_ERR_AUTH and this text.
+  // The peer's verified name (Phase 5): the identity of its certificate over TLS (see
+  // certificate_identity), the client's Windows account over a pipe (set by the server at
+  // the handshake, through 'identify'), "" over plain TCP. On a server, 'refusal' says why
+  // this peer is refused ("" if it is not): its handshake is then answered with
+  // ICP_ERR_AUTH and this text. Set on the session's strand before 'authenticated'.
   std::string identity;
   std::string refusal;
+  // Pipes: reads the client's account; called once, on the strand, after the first read
+  // (impersonating a pipe client needs data read from it).
+  std::function<std::string()> identify;
   // The connection ended with a TLS error (a certificate the peer refused, ...): a client
   // reports ICP_ERR_AUTH for it during the handshake.
   bool tls_failed() const { return tls_failed_.load(); }
@@ -146,6 +151,9 @@ class StreamSession final : public Session {
  public:
   StreamSession(Stream stream, std::string peer, std::uint32_t max_payload)
       : Session(std::move(peer), max_payload), stream_(std::move(stream)) {}
+
+  // The underlying stream: use it only on the session's strand.
+  Stream& stream() { return stream_; }
 
   void start(FrameHandler on_frame, CloseHandler on_close) override {
     asio::post(stream_.get_executor(), [self = self_ptr(), f = std::move(on_frame), c = std::move(on_close)]() mutable {

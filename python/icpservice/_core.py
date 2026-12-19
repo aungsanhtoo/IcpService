@@ -452,6 +452,12 @@ class Chain:
     """Depth: 0 in the handler of a call from outside any handler, 1 one call deeper ..."""
     remaining: float | None
     """Seconds left before the chain's deadline when this was read; None: no deadline."""
+    caller: str = ""
+    """The verified name of the caller of the request (Phase 5): the name in its certificate
+    over tls://, its Windows account over pipe:// ("PC1\\alice"), "" over tcp://."""
+    origin: str = ""
+    """The first caller of the chain, as the callers in between report it: for logs and
+    diagnostics, never for decisions (only as trustworthy as those servers)."""
     _ref: "_ChainRef" = field(repr=False, compare=False, default=None)  # type: ignore[assignment]
 
     @property
@@ -478,8 +484,11 @@ def current_chain() -> Chain | None:
     trace = ctypes.create_string_buffer(128)
     remaining, hop = ctypes.c_int(), ctypes.c_int()
     _check(lib().icp_context_info(ref.ptr, trace, len(trace), ctypes.byref(remaining), ctypes.byref(hop)))
+    caller, origin = ctypes.create_string_buffer(512), ctypes.create_string_buffer(512)
+    _check(lib().icp_context_caller(ref.ptr, caller, len(caller), origin, len(origin)))
     return Chain(trace.value.decode("utf-8", "replace"), hop.value,
-                 None if remaining.value < 0 else remaining.value / 1000, ref)
+                 None if remaining.value < 0 else remaining.value / 1000,
+                 caller.value.decode("utf-8", "replace"), origin.value.decode("utf-8", "replace"), ref)
 
 
 # ---- handle lifetime ---------------------------------------------------------------------
@@ -693,6 +702,19 @@ class Server:
         ptr = self._handle.acquire()
         try:
             _check(lib().icp_server_set_tls(ptr, ctypes.byref(tls._native())))
+        finally:
+            self._handle.release()
+
+    def allow(self, method: str, names: str | None) -> None:
+        """Who may call the methods matching 'method' (Phase 5): a method name, a prefix ending
+        in '*' ("Motion.*"), or "*" for every method without a more specific rule. 'names' lists
+        verified caller names, comma-separated and compared without case ("pc-a, pc-b"); "*"
+        admits any verified caller, "" nobody, None removes the rule. Methods without a rule are
+        open to every connected client; callers a rule does not admit get IcpError (AUTH).
+        Allowed at any time. IcpError (INVALID_ARG) for an invalid pattern."""
+        ptr = self._handle.acquire()
+        try:
+            _check(lib().icp_server_allow(ptr, utf8(method), utf8(names)))
         finally:
             self._handle.release()
 
@@ -935,6 +957,18 @@ def set_tls(tls: Tls | None) -> None:
     against the host of its endpoint) and a later listen() on a tls:// endpoint (admitting the
     clients in tls.peers). None removes it."""
     _check(lib().icp_set_tls(None if tls is None else ctypes.byref(tls._native())))
+
+
+def allow(method: str, names: str | None) -> None:
+    """Server.allow for the default server, before or after listen()."""
+    _check(lib().icp_allow(utf8(method), utf8(names)))
+
+
+def set_require_tls(on: bool) -> None:
+    """True: plain tcp:// to or on an address that is not loopback is refused in this process
+    with IcpError (INVALID_ARG), for servers at start and clients at connect. tls://, pipe://
+    and loopback are not affected."""
+    _check(lib().icp_set_require_tls(1 if on else 0))
 
 
 class Client:

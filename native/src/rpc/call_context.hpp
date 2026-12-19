@@ -58,7 +58,11 @@ struct CallScope : transport::CancelTarget, std::enable_shared_from_this<CallSco
   std::string trace;
   std::optional<Clock::time_point> deadline;   // unset: no deadline
   std::uint32_t hop = 0;                       // the request's hop (see 'root')
-  std::string origin;                          // original caller identity (Phase 5)
+  // Phase 5: the verified name of the direct caller of the request (see Session::identity;
+  // "" over plain TCP), and the first caller of the chain as the callers say (informational:
+  // only as trustworthy as the servers in between; never used for permissions).
+  std::string caller;
+  std::string origin;
   std::string method;                          // the method being handled
   // Made by the application outside any chain (icp_context_create): its calls start a
   // chain at hop 0 instead of hop + 1.
@@ -137,9 +141,10 @@ class ScopeGuard {
 };
 
 // Server side: the scope of a request, from its context block (or a new trace when the
-// caller sent none).
+// caller sent none) and the verified name of the caller (the origin when the caller sent
+// none, at the start of a chain).
 std::shared_ptr<CallScope> scope_for_request(const std::optional<protocol::Context>& context,
-                                             const std::string& method);
+                                             const std::string& method, const std::string& caller = {});
 
 // Why a request must not run: its hop is above the limit, or its deadline has passed.
 // Returns ICP_OK, or the status and text of the error to reply.

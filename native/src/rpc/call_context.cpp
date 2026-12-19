@@ -167,6 +167,7 @@ std::shared_ptr<CallScope> new_context(std::chrono::milliseconds timeout) {
   const auto current = t_current;
   if (current) {
     scope->trace = current->trace;
+    scope->caller = current->caller;
     scope->origin = current->origin;
     scope->hop = current->hop;
     scope->root = current->root;
@@ -195,15 +196,17 @@ std::shared_ptr<CallScope> current_scope() { return t_current; }
 void set_current_scope(std::shared_ptr<CallScope> scope) { t_current = std::move(scope); }
 
 std::shared_ptr<CallScope> scope_for_request(const std::optional<protocol::Context>& context,
-                                             const std::string& method) {
+                                             const std::string& method, const std::string& caller) {
   auto scope = std::make_shared<CallScope>();
   scope->method = method;
+  scope->caller = caller;
   if (context) {
     scope->trace = context->trace;
     scope->hop = context->hop;
     scope->origin = context->origin;
     if (context->dl_ms) scope->deadline = CallScope::Clock::now() + std::chrono::milliseconds(*context->dl_ms);
   }
+  if (scope->origin.empty()) scope->origin = caller;
   if (scope->trace.empty()) scope->trace = new_trace_id();   // caller sent none (an older one)
   return scope;
 }

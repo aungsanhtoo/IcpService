@@ -40,11 +40,15 @@ dotnet pack dotnet/IcpService.Net -c Release -o build/packages -p:IcpNativeWinX6
 
 ## Logging
 
-Since 1.1 the library logs, as warnings:
-- refused clients: a wrong token, a TLS handshake that failed, a certificate not on the
-  server's allowlist;
-- connections closed because they sent no handshake in time;
-- a `tcp://` server that accepts connections from the network without encryption.
+Since 1.1 the library logs:
+- an audit line for every refused client (a wrong token, a TLS handshake that failed, a
+  certificate not on the server's allowlist, no handshake in time) and every call a permission
+  rule denied, as warnings; and for every connect and disconnect, at the info level. Each line
+  names the peer's address and its verified name:
+  `audit: denied peer=tls://10.0.0.5:51234 caller=pc-b method=Move reason="..."` (the format
+  is in the [C API reference](../reference/c-api.md#callers-and-permissions));
+- a warning for a `tcp://` server that accepts connections from the network without
+  encryption (`icp_set_require_tls` makes that an error instead).
 
 Payloads are never logged. (In 1.0, setting a logger was accepted, but nothing was logged.)
 Route the messages into your own log:

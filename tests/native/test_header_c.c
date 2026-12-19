@@ -46,6 +46,10 @@ size_t icp_test_c_export_count(void) {
   (icp_any_fn)&icp_server_set_tls,
   (icp_any_fn)&icp_client_connect_tls,
   (icp_any_fn)&icp_set_tls,
+  (icp_any_fn)&icp_context_caller,
+  (icp_any_fn)&icp_server_allow,
+  (icp_any_fn)&icp_allow,
+  (icp_any_fn)&icp_set_require_tls,
   };
   size_t count = 0;
   for (size_t i = 0; i < sizeof exports / sizeof exports[0]; ++i)

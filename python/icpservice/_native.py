@@ -135,6 +135,11 @@ _SIGNATURES = {
     "icp_server_set_tls": ([c_void_p, POINTER(TlsConfig)], c_int),
     "icp_client_connect_tls": ([c_char_p, POINTER(TlsConfig), c_char_p, c_int, POINTER(c_void_p)], c_int),
     "icp_set_tls": ([POINTER(TlsConfig)], c_int),
+    # callers and permissions
+    "icp_context_caller": ([c_void_p, c_char_p, c_size_t, c_char_p, c_size_t], c_int),
+    "icp_server_allow": ([c_void_p, c_char_p, c_char_p], c_int),
+    "icp_allow": ([c_char_p, c_char_p], c_int),
+    "icp_set_require_tls": ([c_int], c_int),
     # typed methods
     "icp_method_signature": ([POINTER(MethodDesc), POINTER(c_uint64)], c_int),
     "icp_server_register_typed": ([c_void_p, POINTER(MethodDesc), HANDLER, c_void_p], c_int),

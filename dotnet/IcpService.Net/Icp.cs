@@ -274,6 +274,19 @@ public static unsafe class Icp
     public static void SetTls(IcpTls? tls) =>
         IcpException.Check(tls is null ? Native.icp_set_tls(0) : tls.WithNative(Native.icp_set_tls));
 
+    /// <summary><see cref="IcpServer.Allow"/> for the default server, before or after
+    /// <see cref="Listen"/>.</summary>
+    public static void Allow(string method, string? names)
+    {
+        ArgumentNullException.ThrowIfNull(method);
+        IcpException.Check(Native.icp_allow(method, names));
+    }
+
+    /// <summary>True: plain <c>tcp://</c> to or on an address that is not loopback is refused in this
+    /// process with <see cref="IcpStatus.InvalidArgument"/>, for servers at start and clients at
+    /// connect. <c>tls://</c>, <c>pipe://</c> and loopback are not affected.</summary>
+    public static void SetRequireTls(bool on) => IcpException.Check(Native.icp_set_require_tls(on ? 1 : 0));
+
     // ---- Logging -------------------------------------------------------------------
 
     private static volatile Action<IcpLogLevel, string>? s_logger;

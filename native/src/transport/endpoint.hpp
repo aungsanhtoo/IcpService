@@ -11,6 +11,11 @@
 
 namespace icp::transport {
 
+// icp_set_require_tls (Phase 5): when set, plain tcp:// on an address that is not loopback is
+// refused, for servers (at start) and clients (at connect). Process-wide; thread-safe.
+void set_require_tls(bool on);
+bool require_tls();
+
 struct Endpoint {
   enum class Kind { Tcp, Pipe };
 

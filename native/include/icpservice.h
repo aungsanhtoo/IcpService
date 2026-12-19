@@ -556,6 +556,49 @@ ICP_API int icp_client_connect_tls(const char* endpoint, const icp_tls_config* c
    in 'peers', or any certificate of the CA). NULL removes it. */
 ICP_API int icp_set_tls(const icp_tls_config* config);
 
+/* ---- callers and permissions (Phase 5) ------------------------------------------
+
+   A handler can ask who called: the verified name of its direct caller is the name in
+   the caller's certificate over tls:// (its first DNS name, else IP address, else common
+   name), the caller's Windows account over pipe:// ("PC1\alice"), and empty over tcp://,
+   which has no verified callers.
+   A server can limit who may call a method. A method without a rule stays open to every
+   client that connects (with the right token, certificate or pipe access), as in 1.0; a
+   caller a rule does not admit gets ICP_ERR_AUTH, and the handler does not run.
+   Refused connections, denied calls, connects and disconnects are logged as audit lines
+   (icp_set_logger): "audit: denied peer=10.0.0.5:51234 caller=pc-b method=Move
+   reason="..."", refusals and denials at ICP_LOG_WARN, the rest at ICP_LOG_INFO. Payloads
+   are never logged. */
+
+/* The verified name of the direct caller of 'context', or of the call this thread is
+   handling when context is NULL, copied into caller; and the first caller of its call
+   chain into origin, as the callers in between report it (for logs and diagnostics: only
+   as trustworthy as those servers, so never base a decision on it). Either output may be
+   NULL; a name that does not fit (512 bytes hold any) gives ICP_ERR_INVALID_ARG and an
+   empty string, never a shortened name. ICP_ERR_STATE when context is NULL and the
+   thread is not handling a call. */
+ICP_API int icp_context_caller(const icp_context* context, char* caller, size_t caller_size, char* origin,
+                               size_t origin_size);
+
+/* Who may call the methods matching 'method': a method name, a prefix ending in '*'
+   ("Motion.*"), or "*" for every method without a more specific rule (an exact name comes
+   first, then the longest prefix). 'names' is a comma-separated list of verified caller
+   names, compared without case ("pc-a, pc-b", "PC1\alice"); "*" admits any caller with a
+   verified name (any certificate of the CA, any pipe client), "" admits nobody; NULL
+   removes the rule. May be called at any time; applies to requests that arrive
+   afterwards. Remote objects and event topics have no rules in 1.1. */
+ICP_API int icp_server_allow(icp_server* server, const char* method, const char* names);
+
+/* icp_server_allow for the default server (icp_listen), before or after it starts. */
+ICP_API int icp_allow(const char* method, const char* names);
+
+/* Non-zero: plain tcp:// to or on an address that is not loopback is refused, process-
+   wide, with ICP_ERR_INVALID_ARG: servers at start, clients and one-line calls at connect.
+   tls://, pipe:// and tcp:// on 127.0.0.1 or ::1 are not affected. Without it such a server
+   logs a warning (ICP_LOG_WARN). Applies to servers started and connections opened
+   afterwards. */
+ICP_API int icp_set_require_tls(int on);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

@@ -128,6 +128,10 @@ void Server::start(RequestHandler handler, ClosedHandler on_closed) {
 
   auto& acceptor = impl_->acceptor;
   const tcp::endpoint bind_to = results.begin()->endpoint();
+  if (!endpoint_.tls && require_tls() && !bind_to.address().is_loopback())
+    throw TransportError(ICP_ERR_INVALID_ARG, "cannot listen on " + endpoint_.to_string() +
+                                                  ": plain tcp:// on a network address is refused by "
+                                                  "icp_set_require_tls; use tls://, or 127.0.0.1 for this PC only");
   acceptor.open(bind_to.protocol(), ec);
 #ifdef _WIN32
   // Keep other processes from binding the same port (no SO_REUSEADDR hijacking).
@@ -192,8 +196,9 @@ void Server::start_tls(tcp::socket socket, std::string peer) {
       auto self = weak.lock();
       if (!self) return;
       if (ec) {
-        log(ICP_LOG_WARN, "refused " + peer + ": TLS handshake failed: " +
-                          (ec == asio::error::operation_aborted ? std::string("timed out") : ec.message()));
+        audit(ICP_LOG_WARN, "refused", peer, {}, {},
+              "TLS handshake failed: " +
+                  (ec == asio::error::operation_aborted ? std::string("timed out") : ec.message()));
         std::error_code ignored;
         stream->lowest_layer().close(ignored);
         return;
@@ -221,8 +226,11 @@ void Server::accept_next_pipe() {
     if (!self) return;
     if (ec == asio::error::operation_aborted || !self->impl_->pipe->is_open()) return;
     if (!ec) {
-      self->on_session(std::make_shared<StreamSession<PipeStream>>(std::move(*stream), std::move(peer),
-                                                                   self->options_.max_payload));
+      auto session = std::make_shared<StreamSession<PipeStream>>(std::move(*stream), std::move(peer),
+                                                                 self->options_.max_payload);
+      // The handle stays open while the session reads, which is when 'identify' runs.
+      session->identify = [handle = session->stream().native_handle()] { return pipe_client_account(handle); };
+      self->on_session(std::move(session));
       return self->accept_next_pipe();
     }
     // A client that left during connect, or no new instance could be created: try again
@@ -250,7 +258,7 @@ void Server::on_session(std::shared_ptr<Session> session) {
   timer->async_wait([timer, weak = std::weak_ptr<Session>(session)](std::error_code ec) {
     if (ec) return;
     if (auto s = weak.lock(); s && !s->authenticated) {
-      log(ICP_LOG_WARN, "closed " + s->peer() + ": no handshake in time");
+      audit(ICP_LOG_WARN, "refused", s->peer(), s->identity, {}, "no handshake in time");
       s->close("handshake timeout");
     }
   });
@@ -266,6 +274,7 @@ void Server::on_session(std::shared_ptr<Session> session) {
             std::lock_guard lock(self->mutex_);
             self->sessions_.erase(s);
           }
+          if (s->authenticated) audit(ICP_LOG_INFO, "disconnect", s->peer(), s->identity);
           if (self->on_closed_) self->on_closed_(s);
         }
       });
@@ -282,19 +291,23 @@ void Server::on_frame(const std::shared_ptr<Session>& session, Frame&& frame) {
       return session->send(error_frame(0, ICP_ERR_PROTOCOL,
                                        "unsupported protocol version " + std::to_string(hello.version)),
                            true);
+    if (session->identify) {
+      session->identity = session->identify();
+      session->identify = nullptr;
+    }
     if (!session->refusal.empty()) {
-      log(ICP_LOG_WARN, "refused " + session->peer() + ": " + session->refusal);
+      audit(ICP_LOG_WARN, "refused", session->peer(), session->identity, {}, session->refusal);
       return session->send(error_frame(0, ICP_ERR_AUTH, session->refusal), true);
     }
     if (!token_equal(hello.token, options_.auth_token)) {
-      log(ICP_LOG_WARN, "refused " + session->peer() + (session->identity.empty() ? "" : " (" + session->identity + ")") +
-                        ": invalid auth token");
+      audit(ICP_LOG_WARN, "refused", session->peer(), session->identity, {}, "invalid auth token");
       return session->send(error_frame(0, ICP_ERR_AUTH, "invalid auth token"), true);
     }
 
     session->client_id = hello.client_id;
     session->events = hello.events;
     session->authenticated = true;
+    audit(ICP_LOG_INFO, "connect", session->peer(), session->identity);
     if (hello.heartbeat_ms > 0)
       watch_silence(std::make_shared<asio::steady_timer>(session->executor()), session,
                     std::chrono::milliseconds(hello.heartbeat_ms));

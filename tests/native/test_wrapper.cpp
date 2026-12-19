@@ -933,3 +933,41 @@ TEST(Wrapper, Tls) {
   EXPECT_EQ(icp::call<int>(endpoint, "Add", 20, 22), 42);
   icp::clear_tls();
 }
+
+// Phase 5, task 2: CallChain::caller/origin, Server::allow, icp::allow, set_require_tls.
+TEST(Wrapper, CallerAndPermissions) {
+  const std::string pki = ICP_TEST_PKI;
+  if (!std::ifstream(pki + "/ca.pem")) GTEST_SKIP() << "no test certificates in " << pki;
+  auto tls = [&](const std::string& name) { return icp::Tls{pki + "/ca.pem", pki + "/" + name + ".pem", pki + "/" + name + ".key"}; };
+
+  icp::Server server("tls://127.0.0.1:0");
+  server.set_tls(tls("server"));
+  server.on("Whoami", [] {
+    const auto chain = icp::CallChain::current();
+    return chain.caller() + "|" + chain.origin();
+  });
+  server.on("Move", [](int x) { return x; });
+  server.allow("Move", "pc-a");
+  server.start(1);
+  const std::string endpoint = server.endpoint();
+
+  icp::Client a(endpoint, tls("pc-a"));
+  icp::Client b(endpoint, tls("pc-b"));
+  EXPECT_EQ(a.call<std::string>("Whoami"), "pc-a|pc-a");
+  EXPECT_EQ(b.call<std::string>("Whoami"), "pc-b|pc-b");
+  EXPECT_EQ(a.call<int>("Move", 7), 7);
+  try {
+    b.call<int>("Move", 7);
+    FAIL() << "pc-b may not call Move";
+  } catch (const icp::error& e) {
+    EXPECT_EQ(e.status(), ICP_ERR_AUTH);
+    EXPECT_NE(std::string(e.what()).find("may not call 'Move'"), std::string::npos) << e.what();
+  }
+  server.allow("Move", std::nullopt);
+  EXPECT_EQ(b.call<int>("Move", 8), 8);
+
+  EXPECT_THROW(icp::allow("Mo*ve", "pc-a"), icp::error);
+  icp::set_require_tls(true);
+  EXPECT_THROW(icp::Client("tcp://192.0.2.1:9"), icp::error);
+  icp::set_require_tls(false);
+}

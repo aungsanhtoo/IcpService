@@ -1759,6 +1759,13 @@ class Server {
     detail::check(icp_server_set_tls(s_->h, &c));
   }
 
+  // Who may call the methods matching 'method' ("Move", "Motion.*", "*"): verified caller
+  // names, comma-separated ("pc-a, pc-b"), "*" for any verified caller, "" for nobody;
+  // nullopt removes the rule (icp_server_allow; Phase 5). Any time.
+  void allow(const std::string& method, const std::optional<std::string>& names) {
+    detail::check(icp_server_allow(s_->h, method.c_str(), names ? names->c_str() : nullptr));
+  }
+
   void start(int worker_threads = 0) { detail::check(icp_server_start(s_->h, worker_threads)); }
   void stop() { detail::check(icp_server_stop(s_->h)); }
 
@@ -1875,6 +1882,14 @@ inline void set_tls(const Tls& tls) {
 }
 inline void clear_tls() { detail::check(icp_set_tls(nullptr)); }
 
+// Server::allow for the default server (icp_allow), before or after listen().
+inline void allow(const std::string& method, const std::optional<std::string>& names) {
+  detail::check(icp_allow(method.c_str(), names ? names->c_str() : nullptr));
+}
+
+// Refuses plain tcp:// to or on network addresses in this process (icp_set_require_tls).
+inline void set_require_tls(bool on) { detail::check(icp_set_require_tls(on ? 1 : 0)); }
+
 // Routes the library's log (refused connections, servers without encryption on the
 // network, ...) to 'logger', which runs on library threads; nullptr switches it off
 // (icp_set_logger). The function must stay valid until it is replaced.
@@ -1974,6 +1989,11 @@ class CallChain {
     if (ms < 0) return std::nullopt;
     return std::chrono::milliseconds(ms);
   }
+  // The verified name of the caller of the request this chain belongs to: certificate name
+  // over tls://, Windows account over pipe://, "" over tcp:// (or when empty).
+  std::string caller() const { return names().first; }
+  // The first caller of the chain, as the callers in between report it: for logs only.
+  std::string origin() const { return names().second; }
 
  private:
   friend class ChainScope;
@@ -1989,6 +2009,13 @@ class CallChain {
     detail::check(icp_context_info(h_.get(), trace, sizeof trace, &i.remaining_ms, &i.hop));
     i.trace = trace;
     return i;
+  }
+  std::pair<std::string, std::string> names() const {
+    if (!h_) return {};
+    char caller[512];
+    char origin[512];
+    detail::check(icp_context_caller(h_.get(), caller, sizeof caller, origin, sizeof origin));
+    return {caller, origin};
   }
   std::shared_ptr<icp_context> h_;
 };

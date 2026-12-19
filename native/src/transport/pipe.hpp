@@ -86,6 +86,11 @@ class PipeListener : public std::enable_shared_from_this<PipeListener> {
   bool open_ = false;
 };
 
+// The Windows account of the client of a server pipe ("PC1\alice", "NT AUTHORITY\SYSTEM"),
+// or "" if it cannot be read. Impersonates the client at identification level for a moment:
+// call it on the pipe's strand after data was read from it.
+std::string pipe_client_account(void* pipe);
+
 // Opens a pipe as a client, on a new strand. Waits while every instance is busy, until
 // the deadline (none: no limit). Throws TransportError: ICP_ERR_DISCONNECTED (no server),
 // ICP_ERR_AUTH (access denied), ICP_ERR_TIMEOUT.
