@@ -186,3 +186,30 @@ Recorded per task as the work goes on, as in Phases 1–3.
    into a clean folder and a small program (`tests/packages`) starts a server, calls `Add` and
    receives an event: the wheel with pip in a new virtual environment, the NuGet package from a
    local folder with `dotnet run`, the C++ package with `find_package` and a new CMake project.
+
+### Task 4: documentation
+
+1. **Where**: the user documentation is in `docs/` (the design documents stay in `Doc/`): a user
+   guide in nine pages (`docs/guide`: getting started, concepts, errors, threading, call chains,
+   remote objects, events, security, deployment), the C API reference
+   (`docs/reference/c-api.md`, every function with its signature, behaviour and errors), and the
+   README rewritten for users (what it is, an example across languages, packages, links), with
+   building from source moved to its end.
+2. **The guide's code runs as tests.** Every example in the guide comes from three example
+   programs (`docs/examples/python/guide.py`, `docs/examples/cpp/guide.cpp`,
+   `docs/examples/dotnet/Program.cs`), one region per topic, each checking its own result;
+   ctest runs them (`docs.examples.python`, `.cpp`, `.dotnet`). `tools/doc_examples.py --check`
+   (ctest `docs.check`) fails if a code block in the guide differs from its region, so the guide
+   cannot drift from code that works; `--write` copies the regions in.
+3. **Every C function is documented**: `docs.check` also fails when a function declared with
+   `ICP_API` in `icpservice.h` has no section in the reference, or the reference has a section
+   for a function that does not exist.
+4. **Binding features** are shown side by side in tables (Python, C++, C#) on each page, with
+   the full examples for the main features in all three languages. Gaps found while writing: the
+   C++ wrapper has no methods for the object grace period, revoke and the object count; the guide
+   shows the C functions with `server.handle()` (as the Inspect demo does). The one-line default
+   server takes no token and cannot publish events; the guide says so.
+5. **Not in 1.0, said plainly**: traffic is not encrypted (the token travels in the clear),
+   peer configuration (`icp_configure`) returns `ICP_ERR_STATE`; both come with the network
+   release. The manual check of pipe access with a second Windows account (task 2) is left for
+   the release checklist of M4.

@@ -213,6 +213,28 @@ if(ICP_BUILD_TESTS)
     message(WARNING "dotnet not found: .NET tests are skipped")
   endif()
 
+  # User guide (Phase 4, task 4): its examples run as tests, and the guide must show their
+  # code as it is (tools/doc_examples.py), with every C function in the C API reference.
+  add_executable(guide_examples_cpp docs/examples/cpp/guide.cpp)
+  target_link_libraries(guide_examples_cpp PRIVATE icpservice)
+  icp_warnings(guide_examples_cpp)
+  add_test(NAME docs.examples.cpp COMMAND guide_examples_cpp)
+  if(Python3_FOUND)
+    add_test(NAME docs.check
+      COMMAND ${Python3_EXECUTABLE} -I tools/doc_examples.py --check
+      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    add_test(NAME docs.examples.python
+      COMMAND ${Python3_EXECUTABLE} docs/examples/python/guide.py
+      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(docs.examples.python PROPERTIES ENVIRONMENT
+      "ICPSERVICE_DLL=$<TARGET_FILE:icpservice>;PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/python")
+  endif()
+  if(DOTNET_EXECUTABLE)
+    add_test(NAME docs.examples.dotnet
+      COMMAND ${DOTNET_EXECUTABLE} run --project ${CMAKE_CURRENT_SOURCE_DIR}/docs/examples/dotnet -c $<CONFIG>)
+    set_tests_properties(docs.examples.dotnet PROPERTIES ENVIRONMENT "ICPSERVICE_DLL=$<TARGET_FILE:icpservice>")
+  endif()
+
   # Language matrix (Phase 2 exit criterion): every sample server called by every sample
   # client, each pair in two processes: interop.<server>.<client>, and over named pipes
   # on Windows as interop.<server>.<client>.pipe.
