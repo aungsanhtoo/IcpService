@@ -64,6 +64,7 @@ struct Result {
 std::string g_peer;
 Signal* g_saw_cancel = nullptr;   // set by the handlers below when they see the cancel
 Signal* g_started = nullptr;      // set when a handler starts
+std::atomic<int> g_slow_started{0};   // Slow handlers that have started
 std::atomic<int> g_runs{0};
 
 // Waits up to 5 s for its context to be cancelled; reports whether it was.
@@ -93,6 +94,7 @@ int count_handler(const uint8_t*, size_t, icp_reply* reply, void*) {
 }
 
 int slow_handler(const uint8_t* req, size_t len, icp_reply* reply, void*) {
+  ++g_slow_started;
   std::this_thread::sleep_for(std::chrono::milliseconds(len ? req[0] * 10 : 0));
   return icp_reply_set(reply, nullptr, 0);
 }
@@ -430,7 +432,10 @@ TEST_F(Cancel, DeadlineCancelsADeferredHandler) {
   Result r;
   const auto start = Clock::now();
   icp_call(g_peer.c_str(), "Defer", nullptr, 0, 300, Result::cb, &r);
-  EXPECT_EQ(r.status, ICP_ERR_TIMEOUT);
+  // The caller's timer and the server's deadline end at about the same time: either the
+  // call times out here, or the handler's "cancelled" reply arrives first (busy machines).
+  EXPECT_TRUE(r.status == ICP_ERR_TIMEOUT || (r.status == ICP_ERR_REMOTE && r.error == "cancelled"))
+      << r.status << " " << r.error;
   ASSERT_TRUE(callback_.wait(3s));
   EXPECT_EQ(callback_.value, 1);
   EXPECT_LT(Clock::now() - start, 2s);
@@ -464,8 +469,11 @@ TEST_F(Cancel, RequestCancelledWhileQueuedNeverRuns) {
   const std::string peer = icp_server_endpoint(single);
   Result busy;
   const uint8_t half_second = 50;
+  g_slow_started = 0;
   ASSERT_EQ(icp_call_async(peer.c_str(), "Slow", &half_second, 1, 5000, Result::cb, &busy), ICP_OK);
-  std::this_thread::sleep_for(100ms);   // Slow holds the only worker
+  // Slow holds the only worker (waiting for it, not a fixed time: busy CI machines)
+  for (int i = 0; i < 1000 && g_slow_started == 0; ++i) std::this_thread::sleep_for(5ms);
+  ASSERT_EQ(g_slow_started.load(), 1);
   icp_context* ctx = icp_context_create(-1);
   Result r;
   call_in(ctx, peer, "Count", r);

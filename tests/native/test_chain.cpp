@@ -108,6 +108,7 @@ struct Seen {
 std::string g_peer;          // endpoint of the test server
 Seen* g_seen = nullptr;      // set by tests that need it
 std::atomic<int> g_runs{0};  // handler runs counted by some tests
+std::atomic<int> g_slow_started{0};   // Slow handlers that have started
 
 // Hop: req = number of further hops. Replies "info;info;..." from this hop down.
 int hop_handler(const uint8_t* req, size_t len, icp_reply* reply, void*) {
@@ -124,6 +125,7 @@ int hop_handler(const uint8_t* req, size_t len, icp_reply* reply, void*) {
 int info_handler(const uint8_t*, size_t, icp_reply* reply, void*) { return reply_text(reply, info_text()); }
 
 int slow_handler(const uint8_t* req, size_t len, icp_reply* reply, void*) {
+  ++g_slow_started;
   std::this_thread::sleep_for(std::chrono::milliseconds(len ? req[0] * 10 : 0));
   return reply_text(reply, "slow");
 }
@@ -422,12 +424,15 @@ TEST_F(Chain, ServerSkipsARequestWhoseDeadlinePassed) {
   ASSERT_EQ(icp_server_register(single, "Count", count_handler, nullptr), ICP_OK);
   ASSERT_EQ(icp_server_start(single, 1), ICP_OK);
   const std::string peer = icp_server_endpoint(single);
+  g_slow_started = 0;
   std::thread busy([&] {
     const uint8_t half_second = 50;
     Result r;
     icp_call(peer.c_str(), "Slow", &half_second, 1, 5000, collect, &r);
   });
-  std::this_thread::sleep_for(100ms);   // Slow holds the only worker
+  // Slow holds the only worker (waiting for it, not a fixed time: busy CI machines)
+  for (int i = 0; i < 1000 && g_slow_started == 0; ++i) std::this_thread::sleep_for(5ms);
+  ASSERT_EQ(g_slow_started.load(), 1);
   const Result r = call(peer, "Count", "", 150);
   EXPECT_EQ(r.status, ICP_ERR_TIMEOUT);
   busy.join();

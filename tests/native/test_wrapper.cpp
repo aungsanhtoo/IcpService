@@ -555,6 +555,8 @@ TEST(Wrapper, AsyncHandlerErrors) {
     EXPECT_NE(std::string(ex.what()).find("did not finish"), std::string::npos) << ex.what();
   }
   EXPECT_EQ(client.call<int>("Twice"), 1);
+  // The caller has the first reply; the handler's second respond() may not have run yet.
+  for (int i = 0; i < 400 && second_status == 0; ++i) std::this_thread::sleep_for(5ms);
   EXPECT_EQ(second_status.load(), ICP_ERR_STATE);
   EXPECT_THROW(client.call<int>("Throws", std::string("x")), icp::remote_error);   // argument error, at once
 }
