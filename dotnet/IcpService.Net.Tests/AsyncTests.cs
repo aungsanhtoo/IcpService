@@ -25,6 +25,22 @@ public class AsyncTests
         var server = new IcpServer("tcp://127.0.0.1:0");
         server.Register("Add", (int a, int b) => a + b);
         server.Register("Sleep", (int ms) => { Thread.Sleep(ms); return ms; });
+        int overlapRunning = 0;
+        server.Register("Overlap", () =>   // 1 if another Overlap call ran beside this one (waits up to 5 s)
+        {
+            Interlocked.Increment(ref overlapRunning);
+            try
+            {
+                var until = Environment.TickCount64 + 5000;
+                while (Volatile.Read(ref overlapRunning) < 2 && Environment.TickCount64 < until) Thread.Sleep(5);
+                return Volatile.Read(ref overlapRunning) >= 2 ? 1 : 0;
+            }
+            finally
+            {
+                Thread.Sleep(50);   // let the other call see this one too
+                Interlocked.Decrement(ref overlapRunning);
+            }
+        });
         server.Register("Fail", (int x) => x > 0 ? throw new InvalidOperationException("sensor 3 is offline") : x);
         server.Register<IDevice>(new Device());
         server.Start(workerThreads: 4);
@@ -49,12 +65,13 @@ public class AsyncTests
     {
         using var server = StartServer();
         using var client = IcpClient.Connect(server.Endpoint!);
-        var watch = Stopwatch.StartNew();
-        var a = client.CallAsync<int>("Sleep", 200);
-        var b = client.CallAsync<int>("Sleep", 200);
-        Assert.True(watch.ElapsedMilliseconds < 100, "CallAsync must return before the reply");
-        Assert.Equal(400, (await a) + (await b));
-        Assert.True(watch.ElapsedMilliseconds < 380, $"took {watch.ElapsedMilliseconds} ms");
+        // Checked on the server, not with a stopwatch: on a busy machine (CI) the thread pool
+        // can delay the awaits by a second. Each Overlap call waits until the other one runs
+        // beside it, so the calls only finish (with 1) if the client sent both at once.
+        var a = client.CallAsync<int>("Overlap");
+        Assert.False(a.IsCompleted, "CallAsync must return before the reply");   // a waits for b
+        var b = client.CallAsync<int>("Overlap");
+        Assert.Equal((1, 1), (await a, await b));
     }
 
     [Fact]
@@ -132,9 +149,14 @@ public class AsyncTests
     public async Task AsyncHandlersFreeTheWorker()
     {
         using var server = new IcpServer("tcp://127.0.0.1:0");
-        server.Register("SlowAdd", async (int a, int b) =>
+        int running = 0, mostRunning = 0;
+        server.Register("SlowAdd", async (int a, int b) =>   // waits (up to 5 s) until all four run at once
         {
-            await Task.Delay(200);
+            int now = Interlocked.Increment(ref running);
+            InterlockedMax(ref mostRunning, now);
+            var until = Environment.TickCount64 + 5000;
+            while (Volatile.Read(ref mostRunning) < 4 && Environment.TickCount64 < until) await Task.Delay(5);
+            Interlocked.Decrement(ref running);
             return a + b;
         });
         server.Register("Ping", async () => await Task.Yield());
@@ -148,14 +170,14 @@ public class AsyncTests
             await Task.Delay(1);
             return request.ToArray().Reverse().ToArray();
         });
-        server.Start(workerThreads: 1);   // four 200 ms calls overlap only if the worker is free
+        server.Start(workerThreads: 1);   // four calls run at once only if the worker is free
         using var client = IcpClient.Connect(server.Endpoint!);
 
-        var watch = Stopwatch.StartNew();
+        // Checked on the server, not with a stopwatch (busy CI machines delay the awaits).
         var sums = Enumerable.Range(0, 4).Select(i => client.CallAsync<int>("SlowAdd", i, 10)).ToArray();
         int[] results = await Task.WhenAll(sums);
         Assert.Equal(new[] { 10, 11, 12, 13 }, results);
-        Assert.True(watch.ElapsedMilliseconds < 600, $"took {watch.ElapsedMilliseconds} ms");
+        Assert.Equal(4, Volatile.Read(ref mostRunning));
 
         client.Call("Ping");
         var ex = Assert.Throws<IcpRemoteException>(() => client.Call<int>("Fails", 1));
@@ -194,5 +216,14 @@ public class AsyncTests
         b.Start(workerThreads: 1);
         (aEndpoint, bEndpoint) = (a.Endpoint, b.Endpoint);
         Assert.Equal(110, await Icp.CallAsync<int>(aEndpoint!, "Outer", 5));
+    }
+
+    private static void InterlockedMax(ref int target, int value)
+    {
+        int current;
+        while (value > (current = Volatile.Read(ref target)) &&
+               Interlocked.CompareExchange(ref target, value, current) != current)
+        {
+        }
     }
 }
