@@ -1,5 +1,8 @@
 # Phase 1 benchmark: IcpService with the M0 harness
 
+Later measurements: the binding overhead in `Doc/Phase2_M2_Report.md`, and the p99 latency of
+a call chain through four processes (Phase 3, M3) in `samples/inspect.md`.
+
 Date: 13 December 2026. Same machine as the M0 evaluation (Windows 11 Home, Visual Studio 2026,
 MSVC 14.52, .NET SDK 10.0.402, Python 3.13.16). IcpService Release build of this repository.
 Packages: `msgpack` 1.2.4 (pip), `MessagePack` 3.1.12 (NuGet).

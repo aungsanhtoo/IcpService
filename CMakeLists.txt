@@ -104,6 +104,7 @@ endif()
 
 # ---- samples ---------------------------------------------------------------
 if(ICP_BUILD_SAMPLES)
+  add_subdirectory(samples/cpp/inspect)   # process D of the Inspect demo (no generated code)
   if(Python3_FOUND)
     add_subdirectory(samples/cpp/measure)
   else()
@@ -203,5 +204,23 @@ if(ICP_BUILD_TESTS)
         endforeach()
       endforeach()
     endforeach()
+
+    # The Inspect demo (Phase 3, task 7; samples/inspect.md): A (C# UI) -> B (C# service) ->
+    # C (Python AI) -> D (C++ motion), with a scenario per feature of call chaining.
+    if(DOTNET_EXECUTABLE)
+      set(inspect_sample ${CMAKE_CURRENT_SOURCE_DIR}/samples/dotnet/inspect)
+      set(inspect_dll ${inspect_sample}/bin/$<CONFIG>/net10.0/InspectSample.dll)
+      add_test(NAME dotnet.inspect.build
+        COMMAND ${DOTNET_EXECUTABLE} build ${inspect_sample} -c $<CONFIG> --nologo -v q)
+      set_tests_properties(dotnet.inspect.build PROPERTIES FIXTURES_SETUP inspect_sample)
+      add_test(NAME demo.inspect
+        COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/samples/run_inspect.py
+                --motion $<TARGET_FILE:inspect_motion>
+                --ai ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/samples/python/inspect/ai.py
+                --service ${DOTNET_EXECUTABLE} ${inspect_dll} service
+                --ui ${DOTNET_EXECUTABLE} ${inspect_dll} ui --bench 100)
+      set_tests_properties(demo.inspect PROPERTIES TIMEOUT 300 FIXTURES_REQUIRED inspect_sample ENVIRONMENT
+        "ICPSERVICE_DLL=$<TARGET_FILE:icpservice>;PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/python;PYTHONIOENCODING=utf-8")
+    endif()
   endif()
 endif()

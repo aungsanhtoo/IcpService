@@ -493,3 +493,52 @@ object methods; typed methods (`icp.method`, interfaces) do not declare referenc
   methods refused, a `CancellationToken` parameter on an object method, and `Dispose`
   hidden. An `IcpException` thrown while encoding (an `IcpObject` outside a result) now
   reaches the caller unwrapped instead of as `MessagePackSerializationException`.
+
+## Tests and demo: decisions from task 7
+
+1. **One demo covers the cross-language tests.** The Inspect demo
+   ([`samples/inspect.md`](../samples/inspect.md)) runs the chain of the development plan
+   through four processes: A (C# UI) → B (C# service) → C (Python AI) → D (C++ motion). A
+   checks one scenario per feature: one trace at hops 0, 1, 2; the error origin ("Inspect ←
+   Detect: model not loaded"); a call back into the caller while B, with a single worker,
+   waits; a deadline that stops D's move two languages away; a cancel that ends C's asyncio
+   task; a loop stopped by the hop limit; and a C++ remote object called from C#. ctest runs
+   it as `demo.inspect` (Windows and Linux; not under the sanitizers, which cannot load the
+   library into .NET and Python).
+2. **Plain functions, no definition file.** The generator has no asynchronous methods, and
+   B's handler must be asynchronous for the call back to work with one worker. Typed calls
+   across languages are covered by the M2 matrix. Asynchronous methods in the generator are
+   an open point.
+3. **The chain is linear**, as drawn in the plan: C calls D after detecting, so the chain
+   passes C# → Python → C++ and D runs at hop 2.
+4. **A deadline reaches the caller in one of three forms.** Every hop has the same
+   deadline, and whoever notices first ends the chain: the caller's own timer
+   (`ICP_ERR_TIMEOUT`); a deeper call that times out, whose handler then fails
+   (`ICP_ERR_REMOTE`, "… no reply to 'MarkDefects' … within 495 ms"); or a deeper handler that
+   the deadline cancels (`ICP_ERR_REMOTE`, "… the handler was cancelled"). The library works
+   correctly in all three, and the demo accepts all three. But a caller that tests for
+   `ICP_ERR_TIMEOUT` misses two of them. **To decide before the API freeze (task 8):** pass
+   on the status of a timeout or cancel along the chain (for example in the error reply's
+   `"chain"` data), so that a caller always sees `ICP_ERR_TIMEOUT` when its deadline passed.
+5. **p99 latency (M3).** Measured with `--bench 5000` on the development PC, TCP loopback:
+
+   | Step | p50 (µs) | p99 (µs) |
+   |---|---|---|
+   | A → D, C++ handler | 265–347 | 684–933 |
+   | A → B, C# handler | 256–288 | 664–680 |
+   | A → C, Python handler | 426–440 | 985–1077 |
+   | A → C, Python `async def` handler | 783–973 | 1623–1900 |
+   | A → B → C, Inspect of a clean board | 1074–1318 | 2299–3021 |
+   | **A → B → C → D, Inspect with 2 defects** | **1936–2084** | **4837–4925** |
+
+   The ranges are two runs; the PC was not quiet. A Python `async def` handler costs about
+   0.4–0.5 ms more than a plain one, the hand-off to the asyncio loop and back. A shorter GIL
+   switch interval (0.5 ms instead of 5 ms) made no measurable difference. Reducing the
+   Python async overhead is an open point; the numbers should be measured again on a quiet
+   machine for the Phase 3 report.
+
+### Tests
+
+- `demo.inspect` (8 scenarios, plus 100 calls per latency row), built by the fixture
+  `dotnet.inspect.build`. It passed 20 times in a row with 10 of 12 CPU cores kept busy;
+  the first stress runs found the three forms of a deadline error (item 4).
