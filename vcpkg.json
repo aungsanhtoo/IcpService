@@ -5,6 +5,7 @@
   "dependencies": [
     "asio",
     "msgpack",
+    "openssl",
     "gtest"
   ],
   "builtin-baseline": "d07e37a8b507a250a09696253b41e1a82df0240e"

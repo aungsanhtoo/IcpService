@@ -1,4 +1,4 @@
-﻿using System.Runtime.InteropServices;
+using System.Runtime.InteropServices;
 
 namespace IcpService;
 
@@ -134,6 +134,17 @@ public sealed class IcpServer : IDisposable
     /// once started.</exception>
     public void SetPipeAccess(string? accounts) =>
         IcpException.Check(Native.icp_server_set_pipe_access(_handle, accounts));
+
+    /// <summary>Before <see cref="Start"/>, for a <c>tls://</c> server: its certificate, and which
+    /// clients it admits (<see cref="IcpTls.Peers"/>; null: any certificate of the CA). Reads the
+    /// files now.</summary>
+    /// <exception cref="IcpException"><see cref="IcpStatus.InvalidArgument"/> for a server that is
+    /// not <c>tls://</c> or a file that cannot be used; <see cref="IcpStatus.State"/> once started.</exception>
+    public void SetTls(IcpTls tls)
+    {
+        ArgumentNullException.ThrowIfNull(tls);
+        IcpException.Check(tls.WithNative(config => Native.icp_server_set_tls(_handle, config)));
+    }
 
     /// <summary>How long a client's objects outlive its last connection (default 10 s).</summary>
     public TimeSpan ObjectGrace

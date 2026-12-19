@@ -20,11 +20,18 @@ jobs:
           python-version: "3.13"
 
       - name: Python packages
-        run: python -m pip install --disable-pip-version-check "msgpack>=1.0,<2"
+        run: python -m pip install --disable-pip-version-check "msgpack>=1.0,<2" "cryptography>=42"
 
       - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: "10.0.x"
+
+      # Built vcpkg packages, kept between runs: OpenSSL takes minutes to build.
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/vcpkg-cache
+          key: vcpkg-windows-${{ hashFiles('vcpkg.json', 'cmake/triplets/**') }}
+          restore-keys: vcpkg-windows-
 
       - name: Prepare vcpkg
         shell: pwsh
@@ -32,6 +39,8 @@ jobs:
           # The runner image ships a vcpkg clone; fetch so the builtin-baseline commit is present.
           git -C "$env:VCPKG_INSTALLATION_ROOT" fetch --quiet origin
           "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          New-Item -ItemType Directory -Force "${{ runner.temp }}/vcpkg-cache" | Out-Null
+          "VCPKG_BINARY_SOURCES=clear;files,${{ runner.temp }}/vcpkg-cache,readwrite" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Configure
         run: cmake --preset windows-x64
@@ -85,17 +94,25 @@ jobs:
           python-version: "3.13"
 
       - name: Python packages
-        run: python -m pip install --disable-pip-version-check "msgpack>=1.0,<2"
+        run: python -m pip install --disable-pip-version-check "msgpack>=1.0,<2" "cryptography>=42"
 
       - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: "10.0.x"
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/vcpkg-cache
+          key: vcpkg-${{ matrix.configure }}-${{ hashFiles('vcpkg.json') }}
+          restore-keys: vcpkg-${{ matrix.configure }}-
 
       - name: Prepare vcpkg and Ninja
         run: |
           # The runner image ships a vcpkg clone; fetch so the builtin-baseline commit is present.
           git -C "$VCPKG_INSTALLATION_ROOT" fetch --quiet origin
           echo "VCPKG_ROOT=$VCPKG_INSTALLATION_ROOT" >> "$GITHUB_ENV"
+          mkdir -p "${{ runner.temp }}/vcpkg-cache"
+          echo "VCPKG_BINARY_SOURCES=clear;files,${{ runner.temp }}/vcpkg-cache,readwrite" >> "$GITHUB_ENV"
           command -v ninja || { sudo apt-get update -q && sudo apt-get install -y -q ninja-build; }
 
       - name: Configure

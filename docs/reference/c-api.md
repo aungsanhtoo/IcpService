@@ -88,6 +88,7 @@ A server listens on one endpoint and runs a handler for each request. These are 
 |---|---|
 | `tcp://127.0.0.1:5555` | TCP on this PC only. Use `0.0.0.0` or an address to accept other PCs, with a token |
 | `tcp://127.0.0.1:0` | A free port, chosen at start: read it with `icp_server_endpoint` |
+| `tls://pc-b:5555` | TCP with TLS 1.3 and certificates on both sides (1.1): set them with `icp_server_set_tls` |
 | `pipe://Name` | Windows named pipe `\\.\pipe\Name`: this PC only, the server's own user and SYSTEM (more with `icp_server_set_pipe_access`). `ICP_ERR_INVALID_ARG` on other systems |
 
 ### icp_server_create
@@ -634,6 +635,69 @@ int icp_server_object_count(const icp_server* server);
 ```
 
 The number of objects the server holds, for leak checks; -1 when `server` is `NULL`.
+
+## TLS
+
+`tls://host:port` endpoints (version 1.1) are TCP with TLS 1.3: encrypted, and both sides prove
+who they are with a certificate signed by a private CA (`tools/icpcert.py` makes them). There is
+no fallback to plain TCP or older TLS versions. Each side checks the other's certificate: signed
+by the CA, not expired, not on the revocation list when one is given, and its name:
+
+- **A server** admits clients whose certificate carries one of `peers` (`NULL`: any certificate
+  of the CA). Others get `ICP_ERR_AUTH`.
+- **A client** accepts a server whose certificate carries one of `peers` (`NULL`: the host of the
+  endpoint, a DNS name or IP address). Otherwise the connect fails with `ICP_ERR_AUTH`.
+
+A certificate's names are its DNS names and IP addresses (subject alternative names), or its
+common name when it has no DNS names. The files are read when the configuration is set; set it
+again to take a renewed certificate or a new revocation list for later connections. An auth
+token, if set, is still required on top.
+
+```c
+typedef struct icp_tls_config {
+  uint32_t    struct_size;    /* sizeof(icp_tls_config) */
+  const char* ca_file;        /* PEM: the CA certificate(s) that sign the peers (required) */
+  const char* cert_file;      /* PEM: this side's certificate, then intermediates (required) */
+  const char* key_file;       /* PEM: its private key (required) */
+  const char* key_password;   /* the key's password, or NULL */
+  const char* crl_file;       /* PEM: revocation list(s) of the CA, or NULL */
+  const char* peers;          /* peer names separated by ';', or NULL */
+} icp_tls_config;
+```
+
+### icp_server_set_tls
+
+```c
+int icp_server_set_tls(icp_server* server, const icp_tls_config* config);
+```
+
+Before `icp_server_start`: makes a `tls://` server use `config`, which is copied. Starting a
+`tls://` server without it fails with `ICP_ERR_INVALID_ARG`. Fails with `ICP_ERR_INVALID_ARG`
+for a server that is not `tls://` or a file that cannot be used (the message names it), and with
+`ICP_ERR_STATE` once the server has started.
+
+### icp_client_connect_tls
+
+```c
+int icp_client_connect_tls(const char* endpoint, const icp_tls_config* config, const char* auth_token,
+                           int timeout_ms, icp_client** out);
+```
+
+`icp_client_connect` for a `tls://` endpoint, with this side's certificate in `config`. It is
+copied and used again for reconnects. Fails with `ICP_ERR_AUTH` when the server's certificate is
+not accepted or the server refuses this one; `icp_client_connect` on a `tls://` endpoint fails
+with `ICP_ERR_INVALID_ARG`.
+
+### icp_set_tls
+
+```c
+int icp_set_tls(const icp_tls_config* config);
+```
+
+The process's certificate for the one-line calls: `icp_call` and `icp_call_async` to `tls://`
+peers, for connections opened after the call (each server is checked against the host of its
+endpoint), and a later `icp_listen` on a `tls://` endpoint (admitting the clients named in
+`peers`, or any certificate of the CA). `NULL` removes it.
 
 ## Events
 

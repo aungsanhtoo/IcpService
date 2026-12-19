@@ -43,6 +43,9 @@ size_t icp_test_c_export_count(void) {
   (icp_any_fn)&icp_client_subscribe,
   (icp_any_fn)&icp_client_unsubscribe,
   (icp_any_fn)&icp_server_set_pipe_access,
+  (icp_any_fn)&icp_server_set_tls,
+  (icp_any_fn)&icp_client_connect_tls,
+  (icp_any_fn)&icp_set_tls,
   };
   size_t count = 0;
   for (size_t i = 0; i < sizeof exports / sizeof exports[0]; ++i)
@@ -53,4 +56,5 @@ size_t icp_test_c_export_count(void) {
 /* Layout facts for x64 (8-byte pointers, 4-byte enums). */
 size_t icp_test_c_param_desc_size(void) { return sizeof(icp_param_desc); }
 size_t icp_test_c_method_desc_size(void) { return sizeof(icp_method_desc); }
+size_t icp_test_c_tls_config_size(void) { return sizeof(icp_tls_config); }
 int icp_test_c_status_internal(void) { return ICP_ERR_INTERNAL; }

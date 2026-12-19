@@ -40,12 +40,18 @@ dotnet pack dotnet/IcpService.Net -c Release -o build/packages -p:IcpNativeWinX6
 
 ## Logging
 
-The library logs connection problems, refused clients and dropped requests. Route its messages
-into your own log:
+Since 1.1 the library logs, as warnings:
+- refused clients: a wrong token, a TLS handshake that failed, a certificate not on the
+  server's allowlist;
+- connections closed because they sent no handshake in time;
+- a `tcp://` server that accepts connections from the network without encryption.
+
+Payloads are never logged. (In 1.0, setting a logger was accepted, but nothing was logged.)
+Route the messages into your own log:
 
 | Python | C++ | C# |
 |---|---|---|
-| `icp.set_logger(fn, icp.LogLevel.INFO)` | `icp_set_logger(cb, ICP_LOG_INFO, user)` | `Icp.SetLogger((level, text) => ..., IcpLogLevel.Info)` |
+| `icp.set_logger(fn, icp.LogLevel.INFO)` | `icp::set_logger(fn, ICP_LOG_INFO)` | `Icp.SetLogger((level, text) => ..., IcpLogLevel.Info)` |
 
 ## Heartbeats
 

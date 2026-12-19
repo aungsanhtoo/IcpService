@@ -37,6 +37,20 @@ class ParamDesc(ctypes.Structure):
     ]
 
 
+class TlsConfig(ctypes.Structure):
+    """icp_tls_config (Phase 5)."""
+
+    _fields_ = [
+        ("struct_size", c_uint32),
+        ("ca_file", c_char_p),
+        ("cert_file", c_char_p),
+        ("key_file", c_char_p),
+        ("key_password", c_char_p),
+        ("crl_file", c_char_p),
+        ("peers", c_char_p),
+    ]
+
+
 class MethodDesc(ctypes.Structure):
     """icp_method_desc."""
 
@@ -117,6 +131,10 @@ _SIGNATURES = {
     "icp_client_unsubscribe": ([c_void_p, c_char_p], c_int),
     # pipe access
     "icp_server_set_pipe_access": ([c_void_p, c_char_p], c_int),
+    # TLS
+    "icp_server_set_tls": ([c_void_p, POINTER(TlsConfig)], c_int),
+    "icp_client_connect_tls": ([c_char_p, POINTER(TlsConfig), c_char_p, c_int, POINTER(c_void_p)], c_int),
+    "icp_set_tls": ([POINTER(TlsConfig)], c_int),
     # typed methods
     "icp_method_signature": ([POINTER(MethodDesc), POINTER(c_uint64)], c_int),
     "icp_server_register_typed": ([c_void_p, POINTER(MethodDesc), HANDLER, c_void_p], c_int),

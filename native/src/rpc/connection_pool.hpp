@@ -58,6 +58,9 @@ class ConnectionPool {
   // Number of peers with an open connection.
   std::size_t open_count() const;
 
+  // The TLS context of connections to tls:// peers opened from now on (nullptr: none).
+  void set_tls(std::shared_ptr<transport::TlsContext> tls);
+
  private:
   struct Slot {
     std::mutex mutex;   // held while connecting

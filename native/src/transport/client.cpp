@@ -8,6 +8,7 @@
 #include <asio/connect.hpp>
 #include <asio/ip/tcp.hpp>
 #include <asio/post.hpp>
+#include <asio/ssl/stream.hpp>
 #include <asio/strand.hpp>
 
 namespace icp::transport {
@@ -76,9 +77,8 @@ Heartbeat default_heartbeat() {
 namespace {
 
 // Opens a TCP connection within the deadline. Throws TransportError.
-std::shared_ptr<Session> connect_tcp(const Endpoint& endpoint, const std::string& target,
-                                     std::optional<Clock::time_point> deadline, IoRuntime& runtime,
-                                     std::uint32_t max_payload) {
+tcp::socket connect_socket(const Endpoint& endpoint, const std::string& target,
+                           std::optional<Clock::time_point> deadline, IoRuntime& runtime) {
   std::error_code ec;
   tcp::resolver resolver(runtime.context());
   const auto results = resolver.resolve(endpoint.host, std::to_string(endpoint.port),
@@ -105,7 +105,55 @@ std::shared_ptr<Session> connect_tcp(const Endpoint& endpoint, const std::string
   if (const auto e = connected_future.get())
     throw TransportError(ICP_ERR_DISCONNECTED, "cannot connect to " + target + ": " + e.message());
   socket->set_option(tcp::no_delay(true), ec);
-  return std::make_shared<StreamSession<tcp::socket>>(std::move(*socket), target, max_payload);
+  return std::move(*socket);
+}
+
+// Runs the TLS handshake on a connected socket within the deadline and checks the server's
+// name. Throws TransportError: ICP_ERR_AUTH when the server's certificate is not accepted.
+std::shared_ptr<Session> connect_tls(tcp::socket socket, const Endpoint& endpoint, const std::string& target,
+                                     std::optional<Clock::time_point> deadline, TlsContext& tls,
+                                     std::uint32_t max_payload) {
+  using TlsStream = asio::ssl::stream<tcp::socket>;
+  auto stream = std::make_shared<TlsStream>(std::move(socket), tls.context());
+  // Server Name Indication, for servers that pick a certificate by name.
+  if (!endpoint.host.empty() && endpoint.host.find_first_not_of("0123456789.:") != std::string::npos)
+    SSL_set_tlsext_host_name(stream->native_handle(), endpoint.host.c_str());
+
+  auto done = std::make_shared<std::promise<std::error_code>>();
+  auto future = done->get_future();
+  asio::post(stream->get_executor(), [stream, done] {
+    stream->async_handshake(asio::ssl::stream_base::client, [stream, done](std::error_code e) { done->set_value(e); });
+  });
+  if (!wait_until(future, deadline)) {
+    asio::post(stream->get_executor(), [stream] {
+      std::error_code ignored;
+      stream->lowest_layer().close(ignored);
+    });
+    future.wait();
+    throw TransportError(ICP_ERR_TIMEOUT, "TLS handshake with " + target + " timed out");
+  }
+  if (const auto e = future.get()) {
+    std::error_code ignored;
+    stream->lowest_layer().close(ignored);
+    throw TransportError(is_tls_error(e) ? ICP_ERR_AUTH : ICP_ERR_DISCONNECTED,
+                         "TLS handshake with " + target + " failed: " + e.message());
+  }
+  X509* cert = SSL_get1_peer_certificate(stream->native_handle());
+  const std::vector<std::string> expected = tls.peers().empty() ? std::vector<std::string>{endpoint.host} : tls.peers();
+  const bool accepted = certificate_matches(cert, expected);
+  const std::string identity = certificate_identity(cert);
+  X509_free(cert);
+  if (!accepted) {
+    std::error_code ignored;
+    stream->lowest_layer().close(ignored);
+    std::string names;
+    for (const auto& n : expected) names += (names.empty() ? "'" : ", '") + n + "'";
+    throw TransportError(ICP_ERR_AUTH, "TLS: the certificate of " + target + " ('" + identity +
+                                           "') is not issued to " + names);
+  }
+  auto session = std::make_shared<StreamSession<TlsStream>>(std::move(*stream), target, max_payload);
+  session->identity = identity;
+  return session;
 }
 
 }  // namespace
@@ -125,8 +173,14 @@ std::shared_ptr<Client> Client::connect(const Endpoint& endpoint, ClientOptions 
 #else
     throw TransportError(ICP_ERR_INVALID_ARG, "named pipes are only available on Windows: " + target);
 #endif
+  } else if (endpoint.tls) {
+    if (!options.tls)
+      throw TransportError(ICP_ERR_INVALID_ARG, "connecting to a tls:// endpoint needs a TLS configuration: " + target);
+    session = connect_tls(connect_socket(endpoint, target, deadline, *runtime), endpoint, target, deadline,
+                          *options.tls, options.max_payload);
   } else {
-    session = connect_tcp(endpoint, target, deadline, *runtime, options.max_payload);
+    session = std::make_shared<StreamSession<tcp::socket>>(connect_socket(endpoint, target, deadline, *runtime),
+                                                           target, options.max_payload);
   }
 
   auto client = std::shared_ptr<Client>(new Client(runtime, std::move(options), target));
@@ -326,7 +380,10 @@ void Client::fail_all(const std::string& reason) {
       // A completion reports its own errors; the others must still run.
     }
   }
-  if (handshake) handshake->set_value(error_result(ICP_ERR_DISCONNECTED, reason));
+  // A TLS error before the handshake reply: the server refused this side's certificate
+  // (TLS 1.3 servers check it after the client has finished its part of the handshake).
+  if (handshake)
+    handshake->set_value(error_result(session_ && session_->tls_failed() ? ICP_ERR_AUTH : ICP_ERR_DISCONNECTED, reason));
 }
 
 bool Client::start(std::uint64_t id, std::string_view method, std::span<const std::uint8_t> request,

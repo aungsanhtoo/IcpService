@@ -4,7 +4,7 @@
 // Implemented: basics, server, reply, client and typed methods (Phase 1, task 4), and
 // the one-line calls with the connection pool and the default server (task 5), and
 // asynchronous calls (Phase 3, task 1), deferred replies (task 2) and heartbeats (task 3).
-// icp_set_logger is accepted but does nothing yet; icp_configure comes in Phase 5.
+// icp_configure comes later in Phase 5 (task 4).
 
 #include "icpservice.h"
 
@@ -19,6 +19,8 @@
 #include "transport/client.hpp"
 #include "transport/endpoint.hpp"
 #include "transport/errors.hpp"
+#include "transport/log.hpp"
+#include "transport/tls.hpp"
 
 #include <algorithm>
 #include <climits>
@@ -147,7 +149,29 @@ struct Globals {
   std::vector<icp::rpc::Method> pending;            // icp_serve before icp_listen
   std::unique_ptr<icp::rpc::Server> server;         // the default server, from icp_listen
   std::unique_ptr<icp::rpc::WorkerPool> callbacks;  // runs async results, from the first async call
+  std::optional<icp::transport::TlsConfig> tls;     // icp_set_tls: for icp_listen on tls://
+  std::shared_ptr<icp::transport::TlsContext> client_tls;   // icp_set_tls: for the pool
 };
+
+// Copies an icp_tls_config. Throws TransportError(ICP_ERR_INVALID_ARG) for a NULL or too
+// small struct (struct_size must cover every field of version 1.1).
+icp::transport::TlsConfig tls_config(const char* function, const icp_tls_config* config) {
+  using icp::transport::TransportError;
+  if (!config) throw TransportError(ICP_ERR_INVALID_ARG, std::string(function) + ": config is NULL");
+  if (config->struct_size < sizeof(icp_tls_config))
+    throw TransportError(ICP_ERR_INVALID_ARG, std::string(function) + ": config->struct_size is " +
+                                                  std::to_string(config->struct_size) + ", expected " +
+                                                  std::to_string(sizeof(icp_tls_config)));
+  auto text = [](const char* p) { return p ? std::string(p) : std::string(); };
+  icp::transport::TlsConfig c;
+  c.ca_file = text(config->ca_file);
+  c.cert_file = text(config->cert_file);
+  c.key_file = text(config->key_file);
+  c.key_password = text(config->key_password);
+  c.crl_file = text(config->crl_file);
+  c.peers = icp::transport::split_names(text(config->peers));
+  return c;
+}
 
 Globals& globals() {
   static Globals* g = new Globals();
@@ -272,7 +296,9 @@ ICP_API const char* icp_version(void) { return ICP_VERSION_STRING; }
 
 ICP_API const char* icp_last_error(void) { return g_last_error.c_str(); }
 
-ICP_API void icp_set_logger(icp_log_cb, int, void*) {}
+ICP_API void icp_set_logger(icp_log_cb cb, int min_level, void* user_data) {
+  icp::transport::set_logger(cb, min_level, user_data);
+}
 
 ICP_API void icp_buffer_free(uint8_t* buf) { std::free(buf); }
 
@@ -490,7 +516,10 @@ ICP_API int icp_call(const char* peer, const char* method, const uint8_t* req, s
       auto& g = globals();
       std::lock_guard lock(g.mutex);
       if (g.shut_down) return fail(ICP_ERR_STATE, "icp_call: icp_shutdown was called");
-      if (!g.pool) g.pool = std::make_unique<icp::rpc::ConnectionPool>();
+      if (!g.pool) {
+        g.pool = std::make_unique<icp::rpc::ConnectionPool>();
+        g.pool->set_tls(g.client_tls);
+      }
       pool = g.pool.get();   // never destroyed: safe to use outside the lock
     }
     const auto call = icp::rpc::prepare_call(method, std::chrono::milliseconds(timeout_ms));
@@ -520,7 +549,10 @@ ICP_API int icp_call_async(const char* peer, const char* method, const uint8_t* 
       auto& g = globals();
       std::lock_guard lock(g.mutex);
       if (g.shut_down || !callbacks) return fail(ICP_ERR_STATE, "icp_call_async: icp_shutdown was called");
-      if (!g.pool) g.pool = std::make_unique<icp::rpc::ConnectionPool>();
+      if (!g.pool) {
+        g.pool = std::make_unique<icp::rpc::ConnectionPool>();
+        g.pool->set_tls(g.client_tls);
+      }
       pool = g.pool.get();   // never destroyed
     }
     return pool_call_async("icp_call_async", *pool, nullptr, nullptr, endpoint, method, req, req_len, timeout_ms,
@@ -545,6 +577,10 @@ ICP_API int icp_listen(const char* endpoint, int worker_threads) {
 
     // Methods may be added while the default server runs (icp_serve after icp_listen).
     auto server = std::make_unique<icp::rpc::Server>(*ep, icp::rpc::ServerOptions{"", true});
+    if (ep->tls) {
+      if (!g.tls) return fail(ICP_ERR_INVALID_ARG, "icp_listen: a tls:// endpoint needs icp_set_tls first");
+      server->set_tls(*g.tls);
+    }
     for (const auto& m : g.pending) server->add(m);
     server->start(worker_threads);   // on failure the methods stay pending: listen may be retried
     g.server = std::move(server);
@@ -761,6 +797,58 @@ ICP_API int icp_server_set_pipe_access(icp_server* server, const char* accounts)
   return guarded([&] {
     if (!server) return fail(ICP_ERR_INVALID_ARG, "icp_server_set_pipe_access: server is NULL");
     server->impl.set_pipe_access(accounts ? accounts : "");
+    return int{ICP_OK};
+  });
+}
+
+// ---- TLS --------------------------------------------------------------------
+
+ICP_API int icp_server_set_tls(icp_server* server, const icp_tls_config* config) {
+  return guarded([&] {
+    if (!server) return fail(ICP_ERR_INVALID_ARG, "icp_server_set_tls: server is NULL");
+    server->impl.set_tls(tls_config("icp_server_set_tls", config));
+    return int{ICP_OK};
+  });
+}
+
+ICP_API int icp_client_connect_tls(const char* endpoint, const icp_tls_config* config, const char* auth_token,
+                                   int timeout_ms, icp_client** out) {
+  return guarded([&] {
+    if (!out) return fail(ICP_ERR_INVALID_ARG, "icp_client_connect_tls: out is NULL");
+    *out = nullptr;
+    const auto ep = parse(endpoint);
+    if (!ep->tls) return fail(ICP_ERR_INVALID_ARG, "icp_client_connect_tls: the endpoint must be tls://");
+    icp::transport::ClientOptions options;
+    options.auth_token = auth_token ? auth_token : "";
+    options.tls = icp::transport::TlsContext::create(tls_config("icp_client_connect_tls", config),
+                                                     icp::transport::TlsContext::Role::Client);
+    auto client = std::make_unique<icp_client>();
+    client->state = std::make_shared<icp_client::State>(*ep, std::move(options));
+    client->connect_timeout = std::chrono::milliseconds(timeout_ms);
+    client->state->pool.get(client->state->endpoint, client->connect_timeout);   // fails like a connect
+    *out = client.release();
+    return int{ICP_OK};
+  });
+}
+
+ICP_API int icp_set_tls(const icp_tls_config* config) {
+  return guarded([&] {
+    std::optional<icp::transport::TlsConfig> tls;
+    std::shared_ptr<icp::transport::TlsContext> client_tls;
+    if (config) {
+      tls = tls_config("icp_set_tls", config);
+      // The pool checks each server against the host of its endpoint, so its 'peers' stay empty.
+      auto client_config = *tls;
+      client_config.peers.clear();
+      client_tls = icp::transport::TlsContext::create(client_config, icp::transport::TlsContext::Role::Client);
+      (void)icp::transport::TlsContext::create(*tls, icp::transport::TlsContext::Role::Server);   // check it now
+    }
+    auto& g = globals();
+    std::lock_guard lock(g.mutex);
+    if (g.shut_down) return fail(ICP_ERR_STATE, "icp_set_tls: icp_shutdown was called");
+    g.tls = std::move(tls);
+    g.client_tls = client_tls;
+    if (g.pool) g.pool->set_tls(std::move(client_tls));
     return int{ICP_OK};
   });
 }

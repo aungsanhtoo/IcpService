@@ -12,6 +12,7 @@ import contextvars
 import ctypes
 import inspect
 import itertools
+import os
 import threading
 import weakref
 from concurrent.futures import Future, InvalidStateError
@@ -20,7 +21,7 @@ from enum import IntEnum
 from typing import Any, Callable, Sequence, Union
 
 from . import _native
-from ._native import as_bytes, last_error, lib, timeout_ms, utf8
+from ._native import TlsConfig, as_bytes, last_error, lib, timeout_ms, utf8
 
 DEFAULT_TIMEOUT = 5.0
 """Default timeout of calls and connecting, in seconds."""
@@ -684,6 +685,17 @@ class Server:
         finally:
             self._handle.release()
 
+    def set_tls(self, tls: Tls) -> None:
+        """Before start(), for a tls:// server: its certificate, and which clients it admits
+        (tls.peers; None: any certificate of the CA). Reads the files now. IcpError
+        (INVALID_ARG) for a server that is not tls:// or a file that cannot be used; (STATE)
+        once started."""
+        ptr = self._handle.acquire()
+        try:
+            _check(lib().icp_server_set_tls(ptr, ctypes.byref(tls._native())))
+        finally:
+            self._handle.release()
+
     def set_object_grace(self, seconds: float) -> None:
         """How long a client's objects outlive its last connection (default 10 s); 0: they
         are freed when it closes. For connections that close after this call."""
@@ -894,17 +906,56 @@ class Subscription:
         self.close()
 
 
+@dataclass(frozen=True)
+class Tls:
+    """The certificate of this side of a tls:// connection (TLS 1.3, mutual; Phase 5): PEM
+    files of the CA, this side's certificate and its key, made by tools/icpcert.py.
+
+    ``peers``: names, as a list or separated by ';'. A server admits only these clients (None:
+    any certificate of the CA); a client accepts only a server with one of these names (None:
+    the host of the endpoint). ``crl``: the CA's revocation list, if any."""
+
+    ca: str | os.PathLike
+    cert: str | os.PathLike
+    key: str | os.PathLike
+    password: str | None = None
+    crl: str | os.PathLike | None = None
+    peers: str | Sequence[str] | None = None
+
+    def _native(self) -> TlsConfig:
+        def path(p):
+            return None if p is None else os.fsencode(p)
+        peers = self.peers if self.peers is None or isinstance(self.peers, str) else ";".join(self.peers)
+        return TlsConfig(ctypes.sizeof(TlsConfig), path(self.ca), path(self.cert), path(self.key),
+                         utf8(self.password), path(self.crl), utf8(peers))
+
+
+def set_tls(tls: Tls | None) -> None:
+    """The process's certificate for one-line calls to tls:// peers (each server is checked
+    against the host of its endpoint) and a later listen() on a tls:// endpoint (admitting the
+    clients in tls.peers). None removes it."""
+    _check(lib().icp_set_tls(None if tls is None else ctypes.byref(tls._native())))
+
+
 class Client:
     """A connection to one server (level 2, icp_client_*). Thread-safe. Most programs use
     call_raw() (or the typed calls) instead, which keep connections in a pool.
 
         with Client("tcp://127.0.0.1:5555") as client:
             reply = client.call_raw("Echo", b"hello")
+
+    For a tls:// endpoint pass this side's certificate: ``Client("tls://pc-b:5555", tls=Tls(...))``.
+    IcpError (AUTH) when the server's certificate is not accepted or it refuses this one.
     """
 
-    def __init__(self, endpoint: str, token: str | None = None, timeout: float | None = DEFAULT_TIMEOUT):
+    def __init__(self, endpoint: str, token: str | None = None, timeout: float | None = DEFAULT_TIMEOUT,
+                 *, tls: Tls | None = None):
         out = ctypes.c_void_p()
-        _check(lib().icp_client_connect(utf8(endpoint), utf8(token), timeout_ms(timeout), ctypes.byref(out)))
+        if tls is not None:
+            _check(lib().icp_client_connect_tls(utf8(endpoint), ctypes.byref(tls._native()), utf8(token),
+                                                timeout_ms(timeout), ctypes.byref(out)))
+        else:
+            _check(lib().icp_client_connect(utf8(endpoint), utf8(token), timeout_ms(timeout), ctypes.byref(out)))
         self._event_keys: set[int] = set()
         self._handle = _Handle(out.value, _make_client_destroy(self._event_keys), "client")
         self.timeout = timeout

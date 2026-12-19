@@ -10,6 +10,7 @@
 #include "transport/errors.hpp"
 #include "transport/io_runtime.hpp"
 #include "transport/session.hpp"
+#include "transport/tls.hpp"
 
 #include <asio/steady_timer.hpp>
 
@@ -53,6 +54,7 @@ struct ClientOptions {
   std::optional<Heartbeat> heartbeat;                        // unset: default_heartbeat()
   std::uint64_t client_id = 0;                               // "cid" in the handshake; 0: not sent
   bool events = true;                                        // "ev": accepts Event frames (Phase 4)
+  std::shared_ptr<TlsContext> tls;                           // tls:// only, required there (Phase 5)
 };
 
 class Client : public std::enable_shared_from_this<Client> {

@@ -101,6 +101,13 @@ internal static unsafe partial class Native
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial int icp_server_set_pipe_access(ServerHandle server, string? accounts);
 
+    // TLS (Phase 5)
+    [LibraryImport(Lib)] internal static partial int icp_server_set_tls(ServerHandle server, nint config);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial int icp_client_connect_tls(string endpoint, nint config, string? authToken, int timeoutMs,
+                                                       out ClientHandle client);
+    [LibraryImport(Lib)] internal static partial int icp_set_tls(nint config);
+
     // Typed methods
     [LibraryImport(Lib)] internal static partial int icp_method_signature(MethodDescNative* desc, ulong* hash);
     [LibraryImport(Lib)]
@@ -123,6 +130,13 @@ internal static unsafe partial class Native
     {
         public uint StructSize; public byte* Method; public uint Version;
         public ParamDescNative* Params; public nuint ParamCount; public ParamDescNative Result;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct TlsConfigNative
+    {
+        public uint StructSize; public byte* CaFile; public byte* CertFile; public byte* KeyFile;
+        public byte* KeyPassword; public byte* CrlFile; public byte* Peers;
     }
 
     internal static string LastError() => Marshal.PtrToStringUTF8(icp_last_error()) ?? "";

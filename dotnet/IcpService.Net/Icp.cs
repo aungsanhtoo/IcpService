@@ -268,6 +268,12 @@ public static unsafe class Icp
     public static void SetHeartbeat(int intervalMs, int timeoutMs) =>
         IcpException.Check(Native.icp_set_heartbeat(intervalMs, timeoutMs));
 
+    /// <summary>The process's certificate for one-line calls to <c>tls://</c> peers (each server is
+    /// checked against the host of its endpoint) and a later <see cref="Listen"/> on a <c>tls://</c>
+    /// endpoint (admitting the clients in <see cref="IcpTls.Peers"/>). Null removes it.</summary>
+    public static void SetTls(IcpTls? tls) =>
+        IcpException.Check(tls is null ? Native.icp_set_tls(0) : tls.WithNative(Native.icp_set_tls));
+
     // ---- Logging -------------------------------------------------------------------
 
     private static volatile Action<IcpLogLevel, string>? s_logger;

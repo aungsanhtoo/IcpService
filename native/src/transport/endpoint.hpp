@@ -1,5 +1,6 @@
 // endpoint.hpp - endpoint strings (Analysis Report Section 6.1).
 //   tcp://127.0.0.1:5555     tcp://pc-b:5555     tcp://[::1]:5555
+//   tls://pc-b:5555          TCP with TLS 1.3 (Phase 5); otherwise like tcp://
 //   pipe://IcpService.Name   -> \\.\pipe\IcpService.Name (Windows, task 7)
 #pragma once
 
@@ -17,6 +18,7 @@ struct Endpoint {
   std::string host;          // Tcp: name, IPv4 or IPv6 address (without brackets)
   std::uint16_t port = 0;    // Tcp: 0 lets the server choose a free port
   std::string pipe_name;     // Pipe: name without the \\.\pipe\ prefix
+  bool tls = false;          // Tcp: tls:// (encrypted, mutual certificates)
 
   std::string to_string() const;
   bool operator==(const Endpoint&) const = default;

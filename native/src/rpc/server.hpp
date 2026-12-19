@@ -11,6 +11,7 @@
 #include "rpc/signature.hpp"
 #include "transport/endpoint.hpp"
 #include "transport/io_runtime.hpp"
+#include "transport/tls.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -154,6 +155,11 @@ class Server {
   // server, off Windows, or an unknown account or invalid SDDL.
   void set_pipe_access(const std::string& accounts);
 
+  // Phase 5: the TLS configuration of a tls:// server (see icp_server_set_tls); reads the
+  // files now. Throws TransportError: ICP_ERR_STATE once started; ICP_ERR_INVALID_ARG for a
+  // server that is not tls://, or a file that cannot be used.
+  void set_tls(const transport::TlsConfig& config);
+
   // Remote objects (Phase 3, task 6): see objects.hpp.
   bool revoke(std::uint64_t id);   // false: no such object
   void set_object_grace(std::chrono::milliseconds grace);
@@ -165,6 +171,7 @@ class Server {
   transport::Endpoint endpoint_;
   ServerOptions options_;
   std::string pipe_access_;   // resolved (transport::resolve_pipe_access)
+  std::shared_ptr<transport::TlsContext> tls_;
   std::shared_ptr<transport::IoRuntime> runtime_;
   std::shared_ptr<Core> core_;   // shared with the transport callbacks
   std::string endpoint_text_;

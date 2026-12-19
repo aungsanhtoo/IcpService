@@ -478,6 +478,7 @@ void Server::start(int worker_threads) {
   transport::ServerOptions transport_options;
   transport_options.auth_token = options_.auth_token;
   transport_options.pipe_access = pipe_access_;
+  transport_options.tls = tls_;
   core_->transport = transport::Server::create(endpoint_, std::move(transport_options), runtime_);
   try {
     std::weak_ptr<Core> weak = core_;
@@ -531,6 +532,14 @@ void Server::set_pipe_access(const std::string& accounts) {
 #endif
 }
 std::size_t Server::object_count() const { return core_->objects->count(); }
+
+void Server::set_tls(const transport::TlsConfig& config) {
+  if (!endpoint_.tls) throw TransportError(ICP_ERR_INVALID_ARG, "TLS applies to tls:// servers only");
+  auto tls = transport::TlsContext::create(config, transport::TlsContext::Role::Server);
+  std::lock_guard lock(mutex_);
+  if (state_ != State::Created) throw TransportError(ICP_ERR_STATE, "set TLS before starting the server");
+  tls_ = std::move(tls);
+}
 
 std::uint64_t export_object(icp_reply& reply, void* object, icp_object_handler handler, icp_object_free on_free) {
   if (!reply.objects || !reply.session || !*reply.session)

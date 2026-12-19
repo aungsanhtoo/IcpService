@@ -31,6 +31,35 @@ public sealed class IcpClient : IDisposable
         return new IcpClient(handle);
     }
 
+    /// <summary>Connects to a <c>tls://</c> endpoint with this side's certificate.</summary>
+    /// <param name="endpoint">For example <c>tls://motion-pc:5555</c>.</param>
+    /// <param name="tls">This side's certificate; it is used again for reconnects.</param>
+    /// <param name="authToken">The server's token, or null.</param>
+    /// <param name="timeoutMs">Time allowed to connect; negative waits without limit.</param>
+    /// <exception cref="IcpException"><see cref="IcpStatus.Auth"/> when the server's certificate
+    /// is not accepted or the server refuses this one; <see cref="IcpStatus.InvalidArgument"/> for
+    /// a file that cannot be used.</exception>
+    public static IcpClient Connect(string endpoint, IcpTls tls, string? authToken = null,
+                                    int timeoutMs = DefaultTimeoutMs)
+    {
+        ArgumentNullException.ThrowIfNull(endpoint);
+        ArgumentNullException.ThrowIfNull(tls);
+        ClientHandle? handle = null;
+        int status = tls.WithNative(config =>
+        {
+            int rc = Native.icp_client_connect_tls(endpoint, config, authToken, timeoutMs, out var h);
+            handle = h;
+            return rc;
+        });
+        if (status != 0)
+        {
+            var error = IcpException.From(status);
+            handle?.Dispose();
+            throw error;
+        }
+        return new IcpClient(handle!);
+    }
+
     /// <summary>Timeout of <see cref="Call{T}"/> and <see cref="Call"/>, in milliseconds
     /// (negative: no limit).</summary>
     public int TimeoutMs { get; set; } = DefaultTimeoutMs;

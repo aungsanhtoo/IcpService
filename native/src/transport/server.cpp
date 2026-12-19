@@ -2,9 +2,11 @@
 
 #include "server.hpp"
 
+#include "transport/log.hpp"
 #include "transport/pipe.hpp"
 
 #include <asio/ip/tcp.hpp>
+#include <asio/ssl/stream.hpp>
 #include <asio/steady_timer.hpp>
 #include <asio/strand.hpp>
 
@@ -112,6 +114,11 @@ void Server::start(RequestHandler handler, ClosedHandler on_closed) {
   }
 #endif
 
+  if (endpoint_.tls && !options_.tls)
+    throw TransportError(ICP_ERR_INVALID_ARG, "a tls:// server needs a TLS configuration: " + endpoint_.to_string());
+  if (!endpoint_.tls && options_.tls)
+    throw TransportError(ICP_ERR_INVALID_ARG, "a TLS configuration needs a tls:// endpoint, not " + endpoint_.to_string());
+
   std::error_code ec;
   tcp::resolver resolver(runtime_->context());
   const auto results = resolver.resolve(endpoint_.host, std::to_string(endpoint_.port),
@@ -138,6 +145,9 @@ void Server::start(RequestHandler handler, ClosedHandler on_closed) {
   const auto local = acceptor.local_endpoint(ec);
   endpoint_.host = local.address().to_string();
   endpoint_.port = local.port();
+  if (!endpoint_.tls && !local.address().is_loopback())
+    log(ICP_LOG_WARN, "server " + endpoint_.to_string() + " accepts connections from the network without "
+                      "encryption; use tls:// between PCs");
 
   asio::post(acceptor.get_executor(), [self = shared_from_this()] { self->accept_next(); });
 }
@@ -152,11 +162,54 @@ void Server::accept_next() {
       std::error_code ignored;
       socket.set_option(tcp::no_delay(true), ignored);
       const auto remote = socket.remote_endpoint(ignored);
-      const std::string peer = "tcp://" + remote.address().to_string() + ":" + std::to_string(remote.port());
-      self->on_session(std::make_shared<StreamSession<tcp::socket>>(std::move(socket), peer,
-                                                                    self->options_.max_payload));
+      const std::string peer = Endpoint{Endpoint::Kind::Tcp, remote.address().to_string(), remote.port(), {},
+                                        self->endpoint_.tls}.to_string();
+      if (self->endpoint_.tls)
+        self->start_tls(std::move(socket), peer);
+      else
+        self->on_session(std::make_shared<StreamSession<tcp::socket>>(std::move(socket), peer,
+                                                                      self->options_.max_payload));
     }
     self->accept_next();   // keep accepting after a failed accept too
+  });
+}
+
+void Server::start_tls(tcp::socket socket, std::string peer) {
+  using TlsStream = asio::ssl::stream<tcp::socket>;
+  auto stream = std::make_shared<TlsStream>(std::move(socket), options_.tls->context());
+  // On the connection's strand: the handshake and its timer must not race.
+  asio::post(stream->get_executor(), [weak = weak_from_this(), stream, peer = std::move(peer),
+                                      tls = options_.tls, limit = options_.handshake_timeout]() mutable {
+    auto timer = std::make_shared<asio::steady_timer>(stream->get_executor(), limit);
+    timer->async_wait([stream](std::error_code ec) {
+      if (ec) return;   // the handshake finished first
+      std::error_code ignored;
+      stream->lowest_layer().close(ignored);
+    });
+    stream->async_handshake(asio::ssl::stream_base::server,
+                            [weak, stream, timer, peer = std::move(peer), tls](std::error_code ec) mutable {
+      timer->cancel();
+      auto self = weak.lock();
+      if (!self) return;
+      if (ec) {
+        log(ICP_LOG_WARN, "refused " + peer + ": TLS handshake failed: " +
+                          (ec == asio::error::operation_aborted ? std::string("timed out") : ec.message()));
+        std::error_code ignored;
+        stream->lowest_layer().close(ignored);
+        return;
+      }
+      X509* cert = SSL_get1_peer_certificate(stream->native_handle());
+      const std::string identity = certificate_identity(cert);
+      const bool allowed = tls->peers().empty() || certificate_matches(cert, tls->peers());
+      X509_free(cert);
+      auto session = std::make_shared<StreamSession<TlsStream>>(std::move(*stream), peer, self->options_.max_payload);
+      session->identity = identity;
+      if (!allowed) {
+        // Answered with ICP_ERR_AUTH at the handshake, so the client learns why.
+        session->refusal = "certificate '" + identity + "' is not allowed by this server";
+      }
+      self->on_session(std::move(session));
+    });
   });
 }
 
@@ -196,7 +249,10 @@ void Server::on_session(std::shared_ptr<Session> session) {
   auto timer = std::make_shared<asio::steady_timer>(session->executor(), options_.handshake_timeout);
   timer->async_wait([timer, weak = std::weak_ptr<Session>(session)](std::error_code ec) {
     if (ec) return;
-    if (auto s = weak.lock(); s && !s->authenticated) s->close("handshake timeout");
+    if (auto s = weak.lock(); s && !s->authenticated) {
+      log(ICP_LOG_WARN, "closed " + s->peer() + ": no handshake in time");
+      s->close("handshake timeout");
+    }
   });
 
   std::weak_ptr<Server> weak = weak_from_this();
@@ -226,8 +282,15 @@ void Server::on_frame(const std::shared_ptr<Session>& session, Frame&& frame) {
       return session->send(error_frame(0, ICP_ERR_PROTOCOL,
                                        "unsupported protocol version " + std::to_string(hello.version)),
                            true);
-    if (!token_equal(hello.token, options_.auth_token))
+    if (!session->refusal.empty()) {
+      log(ICP_LOG_WARN, "refused " + session->peer() + ": " + session->refusal);
+      return session->send(error_frame(0, ICP_ERR_AUTH, session->refusal), true);
+    }
+    if (!token_equal(hello.token, options_.auth_token)) {
+      log(ICP_LOG_WARN, "refused " + session->peer() + (session->identity.empty() ? "" : " (" + session->identity + ")") +
+                        ": invalid auth token");
       return session->send(error_frame(0, ICP_ERR_AUTH, "invalid auth token"), true);
+    }
 
     session->client_id = hello.client_id;
     session->events = hello.events;

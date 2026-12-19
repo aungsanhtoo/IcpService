@@ -3,7 +3,7 @@
 // All work of a session runs on its strand (the executor of its stream), so reads,
 // writes and close never race. send() and close() may be called from any thread.
 // Session is the interface used by servers and clients; StreamSession implements it
-// for any Asio stream (TCP socket, Windows named pipe).
+// for any Asio stream (TCP socket, TLS stream, Windows named pipe).
 #pragma once
 
 #include "protocol/frame.hpp"
@@ -12,6 +12,7 @@
 #include <asio/post.hpp>
 #include <asio/read.hpp>
 #include <asio/socket_base.hpp>
+#include <asio/ssl/error.hpp>
 #include <asio/write.hpp>
 
 #include <array>
@@ -78,6 +79,15 @@ class Session : public std::enable_shared_from_this<Session> {
   // The client announced "ev" (understands Event frames); set before 'authenticated'.
   bool events = false;
 
+  // TLS (Phase 5), set before start(): the identity of the peer's certificate (see
+  // certificate_identity), and on a server why this peer is refused ("" if it is not):
+  // its handshake is then answered with ICP_ERR_AUTH and this text.
+  std::string identity;
+  std::string refusal;
+  // The connection ended with a TLS error (a certificate the peer refused, ...): a client
+  // reports ICP_ERR_AUTH for it during the handshake.
+  bool tls_failed() const { return tls_failed_.load(); }
+
   // The topics the client subscribed to (Phase 4). Thread-safe.
   bool subscribe(const std::string& topic) {
     std::lock_guard lock(topics_mutex_);
@@ -106,6 +116,7 @@ class Session : public std::enable_shared_from_this<Session> {
   void mark_send() { last_send_ = Clock::now().time_since_epoch().count(); }
 
   std::atomic<std::uint64_t> dropped_events_{0};
+  std::atomic<bool> tls_failed_{false};
 
  private:
   mutable std::mutex topics_mutex_;
@@ -122,7 +133,12 @@ inline bool is_end_of_stream(const std::error_code& ec) {
   constexpr int kErrorBrokenPipe = 109;   // ERROR_BROKEN_PIPE: the other end closed the pipe
   if (ec.value() == kErrorBrokenPipe && ec.category() == asio::error::get_system_category()) return true;
 #endif
-  return ec == asio::error::eof;
+  return ec == asio::error::eof || ec == asio::ssl::error::stream_truncated;
+}
+
+// A TLS error from OpenSSL (an alert from the peer, a certificate that does not verify).
+inline bool is_tls_error(const std::error_code& ec) {
+  return ec.category() == asio::error::get_ssl_category() && ec != asio::ssl::error::stream_truncated;
 }
 
 template <typename Stream>
@@ -224,7 +240,7 @@ class StreamSession final : public Session {
 
   void read_header() {
     asio::async_read(stream_, asio::buffer(header_), [self = self_ptr()](std::error_code ec, std::size_t) {
-      if (ec) return self->do_close(is_end_of_stream(ec) ? "peer closed the connection" : ec.message());
+      if (ec) return self->fail(ec, is_end_of_stream(ec) ? "peer closed the connection" : ec.message());
       if (const auto e = protocol::decode_header(self->header_, self->current_, self->max_payload());
           e != protocol::Error::None)
         return self->do_close(std::string("protocol error: ") + protocol::to_string(e));
@@ -236,7 +252,7 @@ class StreamSession final : public Session {
 
   void read_body() {
     asio::async_read(stream_, asio::buffer(body_), [self = self_ptr()](std::error_code ec, std::size_t) {
-      if (ec) return self->do_close(ec.message());
+      if (ec) return self->fail(ec, ec.message());
       self->on_body();
     });
   }
@@ -257,7 +273,7 @@ class StreamSession final : public Session {
     Buffer bytes = queue_.front().bytes;
     asio::async_write(stream_, asio::buffer(*bytes), [self = self_ptr(), bytes](std::error_code ec, std::size_t) {
       if (self->closed_) return;   // closed meanwhile: queue already cleared
-      if (ec) return self->do_close("write failed: " + ec.message());
+      if (ec) return self->fail(ec, "write failed: " + ec.message());
       self->mark_send();
       const bool close_after = self->queue_.front().close_after;
       if (!self->queue_.front().topic.empty()) {
@@ -270,16 +286,31 @@ class StreamSession final : public Session {
     });
   }
 
+  void fail(const std::error_code& ec, std::string reason) {
+    if (is_tls_error(ec)) {
+      tls_failed_ = true;
+      reason = "TLS: " + reason;
+    }
+    do_close(std::move(reason));
+  }
+
   void do_close(std::string reason) {
     if (closed_) return;
     closed_ = true;
     open_ = false;
     std::error_code ignored;
     // Sockets: shut down first so the peer sees a normal end of stream. Closing with a
-    // read still pending makes Windows send a reset instead.
-    if constexpr (requires { stream_.shutdown(asio::socket_base::shutdown_both, ignored); })
-      stream_.shutdown(asio::socket_base::shutdown_both, ignored);
-    stream_.close(ignored);
+    // read still pending makes Windows send a reset instead. A TLS stream closes its
+    // socket the same way (without a close_notify: the peer sees a truncated stream,
+    // which counts as a normal end, see is_end_of_stream).
+    if constexpr (requires { stream_.close(ignored); }) {
+      if constexpr (requires { stream_.shutdown(asio::socket_base::shutdown_both, ignored); })
+        stream_.shutdown(asio::socket_base::shutdown_both, ignored);
+      stream_.close(ignored);
+    } else {
+      stream_.lowest_layer().shutdown(asio::socket_base::shutdown_both, ignored);
+      stream_.lowest_layer().close(ignored);
+    }
     queue_.clear();
     on_frame_ = nullptr;
     if (auto cb = std::move(on_close_)) cb(shared_from_this(), reason);

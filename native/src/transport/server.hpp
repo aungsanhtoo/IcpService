@@ -10,6 +10,9 @@
 #include "transport/errors.hpp"
 #include "transport/io_runtime.hpp"
 #include "transport/session.hpp"
+#include "transport/tls.hpp"
+
+#include <asio/ip/tcp.hpp>
 
 #include <chrono>
 #include <functional>
@@ -26,6 +29,7 @@ struct ServerOptions {
   std::uint32_t max_payload = protocol::kDefaultMaxPayload;
   std::chrono::milliseconds handshake_timeout{5000};
   std::string pipe_access;                                    // pipe://: from resolve_pipe_access
+  std::shared_ptr<TlsContext> tls;                            // tls:// only, required there
 };
 
 class Server : public std::enable_shared_from_this<Server> {
@@ -60,6 +64,7 @@ class Server : public std::enable_shared_from_this<Server> {
   struct Impl;
   void accept_next();
   void accept_next_pipe();
+  void start_tls(asio::ip::tcp::socket socket, std::string peer);
   void on_session(std::shared_ptr<Session> session);
   void on_frame(const std::shared_ptr<Session>& session, protocol::Frame&& frame);
 

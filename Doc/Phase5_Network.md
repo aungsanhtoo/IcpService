@@ -54,4 +54,43 @@ wrapper methods for object grace, revoke and count).
 
 ## Decisions
 
-(recorded per task as the tasks are done)
+### Task 1: TLS
+
+1. **API**: `icp_tls_config` (struct with `struct_size`; CA, certificate, key, key password,
+   revocation list, peer names) and three functions: `icp_server_set_tls` (before start, like
+   `icp_server_set_pipe_access`), `icp_client_connect_tls` (the client connects at once, so it
+   takes the configuration), and `icp_set_tls`, the process's certificate for the one-line calls
+   and a later `icp_listen` on `tls://`. 48 functions in all.
+2. **One field `peers` for both roles**: on a server it is the allowlist of client names, on a
+   client the names the server must carry (default: the host of the endpoint, as browsers do).
+   `icp_set_tls` uses it as the default server's allowlist only; the pool checks each server
+   against its endpoint's host.
+3. **Names**: a certificate's DNS and IP subject alternative names, or its common name when it
+   has no DNS names (`X509_check_host` / `X509_check_ip_asc`); its identity, kept on the session
+   for task 2, is the first of them.
+4. **Refusals reach the caller as `ICP_ERR_AUTH`** with a reason: a server certificate that does
+   not verify or does not carry the expected name fails the TLS connect; a client certificate the
+   server rejects ends the connection with a TLS alert, which the client turns into
+   `ICP_ERR_AUTH` (TLS 1.3 servers check it after the client has finished its part of the
+   handshake); a certificate not on the allowlist completes TLS, and the server answers the
+   protocol handshake with `ICP_ERR_AUTH` and "certificate 'pc-b' is not allowed by this
+   server", so the client learns why. A token, if set, is still checked on top.
+5. **Files are read when the configuration is set** (as pipe access resolves names at once):
+   errors name the file and the problem (missing, not PEM, wrong password, key not belonging to
+   the certificate). A renewed certificate or a new revocation list takes effect for servers set
+   up, and clients connected, afterwards; reloading a running server is not in 1.1.
+6. **OpenSSL 3.5 from vcpkg, linked statically** (overlay triplet `cmake/triplets/x64-windows.cmake`;
+   Linux is static by default), so no OpenSSL DLLs ship; on Linux its symbols are kept out of the
+   library's exports (`--exclude-libs,ALL`, `-Bsymbolic`), so a process that also loads the
+   system's libssl (Python's `ssl` module) never mixes the two. CI keeps built vcpkg packages
+   in a cache (`VCPKG_BINARY_SOURCES` with `actions/cache`).
+7. **Closing**: a session closes the TCP socket without a TLS close_notify; the peer's
+   "stream truncated" counts as a normal end of the stream.
+8. **The log works now.** `icp_set_logger` was accepted but did nothing in 1.0, although the
+   guide said it logged; it now logs refused clients (token, TLS, allowlist), handshake
+   timeouts, and the warning of decision 5 above for plain `tcp://` on a network address. The
+   guide's deployment page is corrected. Task 2 adds the audit of denied calls.
+9. **Test certificates** come from `tools/icpcert.py test-pki` (task 3's tool, written now
+   because the tests need it), run once per test run by the ctest fixture `tls.pki` into
+   `build/test-pki`; native, wrapper, Python and C# tests use them. Without the Python package
+   `cryptography` the fixture is not registered and the TLS tests skip.

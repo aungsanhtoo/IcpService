@@ -55,6 +55,7 @@ include(cmake/IcpGenerate.cmake)
 
 find_package(asio CONFIG REQUIRED)
 find_package(msgpack-cxx CONFIG REQUIRED)
+find_package(OpenSSL 3 REQUIRED)   # tls:// (Phase 5); static, see cmake/triplets
 find_package(Threads REQUIRED)
 
 # Settings shared by every target that uses Asio (on Windows: Windows 10 or later).
@@ -69,6 +70,8 @@ endif()
 add_library(icp_core STATIC
   native/src/protocol/frame.cpp
   native/src/transport/endpoint.cpp
+  native/src/transport/log.cpp
+  native/src/transport/tls.cpp
   native/src/transport/io_runtime.cpp
   native/src/transport/server.cpp
   native/src/transport/client.cpp
@@ -87,7 +90,7 @@ target_include_directories(icp_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/native/include
 )
 target_compile_definitions(icp_core PUBLIC ${ICP_ASIO_DEFINITIONS})
-target_link_libraries(icp_core PUBLIC asio::asio msgpack-cxx Threads::Threads)
+target_link_libraries(icp_core PUBLIC asio::asio msgpack-cxx Threads::Threads OpenSSL::SSL OpenSSL::Crypto)
 set_target_properties(icp_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 icp_warnings(icp_core)
 
@@ -103,6 +106,12 @@ target_compile_definitions(icpservice PRIVATE
   ICP_BUILD ICP_VERSION_STRING="${ICP_VERSION}" ${ICP_ASIO_DEFINITIONS}
 )
 target_link_libraries(icpservice PRIVATE icp_core)
+if(UNIX)
+  # OpenSSL is linked in statically: keep its symbols out of the library's exports, and bind
+  # the library's own calls to its own copy, so a process that also loads the system's
+  # libssl (Python's ssl module, for one) never mixes the two.
+  target_link_options(icpservice PRIVATE "LINKER:--exclude-libs,ALL" "LINKER:-Bsymbolic")
+endif()
 # icp.hpp, the header-only C++ wrapper, packs values with msgpack-cxx (header-only). The
 # installed package carries msgpack-cxx's headers in its include folder, with its settings.
 target_link_libraries(icpservice INTERFACE $<BUILD_INTERFACE:msgpack-cxx>)
@@ -179,6 +188,23 @@ endif()
 # ---- tests -----------------------------------------------------------------
 if(ICP_BUILD_TESTS)
   enable_testing()
+  # Test certificates for tls:// (Phase 5): made once per test run by tools/icpcert.py, which
+  # needs the Python package 'cryptography'. Without it the TLS tests skip.
+  set(ICP_TEST_PKI "${CMAKE_BINARY_DIR}/test-pki")
+  set(ICP_HAVE_CRYPTOGRAPHY OFF)
+  if(Python3_FOUND)
+    execute_process(COMMAND ${Python3_EXECUTABLE} -I -c "import cryptography"
+                    RESULT_VARIABLE icp_crypto_rc OUTPUT_QUIET ERROR_QUIET)
+    if(icp_crypto_rc EQUAL 0)
+      set(ICP_HAVE_CRYPTOGRAPHY ON)
+      add_test(NAME tls.pki
+        COMMAND ${Python3_EXECUTABLE} -I tools/icpcert.py test-pki "${ICP_TEST_PKI}"
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+      set_tests_properties(tls.pki PROPERTIES FIXTURES_SETUP test_pki)
+    else()
+      message(STATUS "Python package 'cryptography' not found: the TLS tests will skip")
+    endif()
+  endif()
   add_subdirectory(tests/native)
 
   # Python binding test (ctypes): loads the freshly built DLL.
@@ -191,8 +217,8 @@ if(ICP_BUILD_TESTS)
     add_test(NAME python.binding
       COMMAND ${Python3_EXECUTABLE} -I -m unittest discover -s tests -t . -v
       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/python)
-    set_tests_properties(python.binding PROPERTIES ENVIRONMENT
-      "ICPSERVICE_DLL=$<TARGET_FILE:icpservice>;ICP_EXPECTED_VERSION=${ICP_VERSION}")
+    set_tests_properties(python.binding PROPERTIES FIXTURES_REQUIRED test_pki ENVIRONMENT
+      "ICPSERVICE_DLL=$<TARGET_FILE:icpservice>;ICP_EXPECTED_VERSION=${ICP_VERSION};ICP_TEST_PKI=${ICP_TEST_PKI}")
     # The committed Python sample code must match its definition file.
     add_test(NAME tools.icpgen.samples
       COMMAND ${Python3_EXECUTABLE} -I tools/icpgen.py idl/device.toml
@@ -208,8 +234,8 @@ if(ICP_BUILD_TESTS)
     add_test(NAME dotnet.binding
       COMMAND ${DOTNET_EXECUTABLE} test ${CMAKE_CURRENT_SOURCE_DIR}/dotnet/IcpService.Net.Tests
               -c $<CONFIG> --nologo)
-    set_tests_properties(dotnet.binding PROPERTIES ENVIRONMENT
-      "ICPSERVICE_DLL=$<TARGET_FILE:icpservice>;ICP_EXPECTED_VERSION=${ICP_VERSION}")
+    set_tests_properties(dotnet.binding PROPERTIES FIXTURES_REQUIRED test_pki ENVIRONMENT
+      "ICPSERVICE_DLL=$<TARGET_FILE:icpservice>;ICP_EXPECTED_VERSION=${ICP_VERSION};ICP_TEST_PKI=${ICP_TEST_PKI}")
   else()
     message(WARNING "dotnet not found: .NET tests are skipped")
   endif()

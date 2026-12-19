@@ -10,11 +10,12 @@ extern "C" {
 size_t icp_test_c_export_count(void);
 size_t icp_test_c_param_desc_size(void);
 size_t icp_test_c_method_desc_size(void);
+size_t icp_test_c_tls_config_size(void);
 int icp_test_c_status_internal(void);
 }
 
 TEST(CApi, HeaderCompilesAsC) {
-  EXPECT_EQ(icp_test_c_export_count(), 45u);
+  EXPECT_EQ(icp_test_c_export_count(), 48u);
   EXPECT_EQ(icp_test_c_status_internal(), ICP_ERR_INTERNAL);
 }
 
@@ -22,6 +23,8 @@ TEST(CApi, StructLayoutIsTheSameInCAndCpp) {
   // The bindings mirror these structs; C and C++ must agree, and the sizes are fixed for x64.
   EXPECT_EQ(icp_test_c_param_desc_size(), sizeof(icp_param_desc));
   EXPECT_EQ(icp_test_c_method_desc_size(), sizeof(icp_method_desc));
+  EXPECT_EQ(icp_test_c_tls_config_size(), sizeof(icp_tls_config));
+  EXPECT_EQ(sizeof(icp_tls_config), 56u);   // C# and Python declare the same layout
   static_assert(sizeof(void*) == 8, "x64 only");
   EXPECT_EQ(sizeof(icp_param_desc), 48u);
   EXPECT_EQ(sizeof(icp_method_desc), 88u);

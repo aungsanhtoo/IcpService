@@ -12,6 +12,7 @@
 #include <random>
 #include <chrono>
 #include <cstdio>
+#include <fstream>
 #include <map>
 #include <sstream>
 #include <stdexcept>
@@ -904,4 +905,31 @@ TEST(Wrapper, PipeAccess) {
   icp::Client client(endpoint);
   EXPECT_EQ(client.call<int>("Add", 2, 3), 5);
 #endif
+}
+
+// Phase 5, task 1: icp::Tls, Server::set_tls, Client with a certificate, set_tls.
+TEST(Wrapper, Tls) {
+  const std::string pki = ICP_TEST_PKI;
+  if (!std::ifstream(pki + "/ca.pem")) GTEST_SKIP() << "no test certificates in " << pki;
+  auto tls = [&](const std::string& name) { return icp::Tls{pki + "/ca.pem", pki + "/" + name + ".pem", pki + "/" + name + ".key"}; };
+
+  icp::Server server("tls://127.0.0.1:0");
+  icp::Tls server_tls = tls("server");
+  server_tls.peers = "pc-a";
+  server.set_tls(server_tls);
+  server.on("Add", [](int a, int b) { return a + b; });
+  server.start(1);
+  const std::string endpoint = server.endpoint();
+
+  icp::Client client(endpoint, tls("pc-a"));
+  EXPECT_EQ(client.call<int>("Add", 2, 3), 5);
+  try {
+    icp::Client refused(endpoint, tls("pc-b"));
+    FAIL() << "pc-b is not on the allowlist";
+  } catch (const icp::error& e) {
+    EXPECT_EQ(e.status(), ICP_ERR_AUTH);
+  }
+  icp::set_tls(tls("pc-a"));
+  EXPECT_EQ(icp::call<int>(endpoint, "Add", 20, 22), 42);
+  icp::clear_tls();
 }

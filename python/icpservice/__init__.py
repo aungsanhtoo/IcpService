@@ -97,6 +97,7 @@ from ._core import (
     Server,
     Status,
     Subscription,
+    Tls,
     Type,
     call_raw,
     call_raw_async,
@@ -108,6 +109,7 @@ from ._core import (
     set_event_loop,
     set_heartbeat,
     set_logger,
+    set_tls,
     shutdown,
 )
 from ._objects import Object, Ref
@@ -121,7 +123,7 @@ __all__ = [
     "DEFAULT_TIMEOUT", "Client", "InOut", "Method", "Out", "Peer", "acall", "call", "call_async", "call_raw_async", "f64", "i32", "i64", "interface", "method", "proxy",
     "pack", "serve", "struct", "u64", "unpack", "Direction", "Handler", "IcpError", "LogLevel", "MethodDescription",
     "Param", "PassMode", "RemoteError", "Server", "Status", "Type", "call_raw", "configure", "last_error",
-    "Chain", "current_chain", "Object", "Ref", "Subscription",
+    "Chain", "current_chain", "Object", "Ref", "Subscription", "Tls", "set_tls",
     "library_path", "listen", "listen_endpoint", "serve_raw", "set_event_loop", "set_heartbeat", "set_logger", "shutdown",
     "version",
 ]

@@ -23,6 +23,11 @@ ConnectionPool::ConnectionPool(transport::ClientOptions options, std::shared_ptr
 
 ConnectionPool::~ConnectionPool() { close_all(); }
 
+void ConnectionPool::set_tls(std::shared_ptr<transport::TlsContext> tls) {
+  std::lock_guard lock(mutex_);
+  options_.tls = std::move(tls);
+}
+
 std::shared_ptr<Client> ConnectionPool::get(const transport::Endpoint& peer, std::chrono::milliseconds timeout) {
   std::shared_ptr<Slot> slot;
   {
@@ -35,7 +40,12 @@ std::shared_ptr<Client> ConnectionPool::get(const transport::Endpoint& peer, std
   std::lock_guard lock(slot->mutex);
   if (slot->client && slot->client->is_open()) return slot->client;
   slot->client.reset();   // closed by the server or the network: replace it
-  slot->client = Client::connect(peer, options_, timeout, runtime_);
+  transport::ClientOptions options;
+  {
+    std::lock_guard pool_lock(mutex_);
+    options = options_;
+  }
+  slot->client = Client::connect(peer, std::move(options), timeout, runtime_);
   return slot->client;
 }
 

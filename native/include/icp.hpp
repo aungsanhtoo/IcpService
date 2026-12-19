@@ -618,6 +618,34 @@ class AsyncDynamicHandler<F, Ret(First, A...)> final : public Handler {
 
 }  // namespace detail
 
+// The certificate of this side of a tls:// connection (Phase 5; see icp_tls_config): PEM
+// files of the CA, this side's certificate and key, and optionally the key's password, the
+// CA's revocation list, and the peers' names, separated by ';'. A server admits only clients
+// named in 'peers' (empty: any certificate of the CA); a client accepts only a server named
+// in 'peers' (empty: the host of the endpoint). tools/icpcert.py makes the files.
+struct Tls {
+  std::string ca;
+  std::string cert;
+  std::string key;
+  std::string password = {};
+  std::string crl = {};
+  std::string peers = {};
+
+  // The C struct; valid while this object lives.
+  icp_tls_config c_config() const {
+    auto opt = [](const std::string& s) { return s.empty() ? nullptr : s.c_str(); };
+    icp_tls_config c{};
+    c.struct_size = sizeof(icp_tls_config);
+    c.ca_file = ca.c_str();
+    c.cert_file = cert.c_str();
+    c.key_file = key.c_str();
+    c.key_password = opt(password);
+    c.crl_file = opt(crl);
+    c.peers = opt(peers);
+    return c;
+  }
+};
+
 class Client;
 class Subscription;
 
@@ -861,6 +889,13 @@ class Client {
   explicit Client(const std::string& endpoint, const std::string& token = {},
                   int connect_timeout_ms = kDefaultConnectTimeoutMs) {
     detail::check(icp_client_connect(endpoint.c_str(), token.c_str(), connect_timeout_ms, &h_));
+  }
+  // A tls:// endpoint, with this side's certificate (Phase 5). Throws icp::error with
+  // status AUTH when the server's certificate is not accepted or it refuses this one.
+  Client(const std::string& endpoint, const Tls& tls, const std::string& token = {},
+         int connect_timeout_ms = kDefaultConnectTimeoutMs) {
+    const icp_tls_config c = tls.c_config();
+    detail::check(icp_client_connect_tls(endpoint.c_str(), &c, token.c_str(), connect_timeout_ms, &h_));
   }
   ~Client() { icp_client_destroy(h_); }
 
@@ -1717,6 +1752,13 @@ class Server {
     detail::check(icp_server_set_pipe_access(s_->h, accounts.c_str()));
   }
 
+  // Before start, for a tls:// server: its certificate, and which clients it admits
+  // (tls.peers; empty: any certificate of the CA). Reads the files now (icp_server_set_tls).
+  void set_tls(const Tls& tls) {
+    const icp_tls_config c = tls.c_config();
+    detail::check(icp_server_set_tls(s_->h, &c));
+  }
+
   void start(int worker_threads = 0) { detail::check(icp_server_start(s_->h, worker_threads)); }
   void stop() { detail::check(icp_server_stop(s_->h)); }
 
@@ -1824,6 +1866,30 @@ inline std::string listen_endpoint() {
 // Defaults 1000 and 3000; set_heartbeat(0, 0) turns heartbeats off. Throws icp::error
 // for other values unless 0 < interval_ms < timeout_ms.
 inline void set_heartbeat(int interval_ms, int timeout_ms) { detail::check(icp_set_heartbeat(interval_ms, timeout_ms)); }
+
+// The process's certificate for the one-line calls to tls:// peers and a later listen() on a
+// tls:// endpoint (icp_set_tls; Phase 5). clear_tls() removes it.
+inline void set_tls(const Tls& tls) {
+  const icp_tls_config c = tls.c_config();
+  detail::check(icp_set_tls(&c));
+}
+inline void clear_tls() { detail::check(icp_set_tls(nullptr)); }
+
+// Routes the library's log (refused connections, servers without encryption on the
+// network, ...) to 'logger', which runs on library threads; nullptr switches it off
+// (icp_set_logger). The function must stay valid until it is replaced.
+using Logger = void (*)(int level, const char* message);
+namespace detail {
+inline std::atomic<Logger> g_logger{nullptr};
+}
+inline void set_logger(Logger logger, int min_level = ICP_LOG_INFO) {
+  detail::g_logger = logger;
+  if (!logger) return icp_set_logger(nullptr, min_level, nullptr);
+  icp_set_logger([](int level, const char* message, void*) {
+                   if (Logger l = detail::g_logger.load()) l(level, message);
+                 },
+                 min_level, nullptr);
+}
 
 // ---- call chaining (Phase 3) ---------------------------------------------------
 //

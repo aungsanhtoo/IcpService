@@ -18,7 +18,7 @@ std::optional<Endpoint> fail(std::string* error, std::string message) {
 std::string Endpoint::to_string() const {
   if (kind == Kind::Pipe) return "pipe://" + pipe_name;
   const bool v6 = host.find(':') != std::string::npos;
-  return "tcp://" + (v6 ? "[" + host + "]" : host) + ":" + std::to_string(port);
+  return (tls ? "tls://" : "tcp://") + (v6 ? "[" + host + "]" : host) + ":" + std::to_string(port);
 }
 
 std::optional<Endpoint> parse_endpoint(std::string_view text, std::string* error) {
@@ -37,10 +37,12 @@ std::optional<Endpoint> parse_endpoint(std::string_view text, std::string* error
     return ep;
   }
 
-  if (!text.starts_with(tcp))
-    return fail(error, "endpoint must start with tcp:// or pipe://, got '" + std::string(text) + "'");
+  constexpr std::string_view tls = "tls://";
+  const bool is_tls = text.starts_with(tls);
+  if (!text.starts_with(tcp) && !is_tls)
+    return fail(error, "endpoint must start with tcp://, tls:// or pipe://, got '" + std::string(text) + "'");
 
-  std::string_view rest = text.substr(tcp.size());
+  std::string_view rest = text.substr(tcp.size());   // "tls://" has the same length
   std::string_view host;
   std::string_view port;
   if (rest.starts_with('[')) {                        // [IPv6]:port
@@ -67,6 +69,7 @@ std::optional<Endpoint> parse_endpoint(std::string_view text, std::string* error
   Endpoint ep;
   ep.host = std::string(host);
   ep.port = static_cast<std::uint16_t>(value);
+  ep.tls = is_tls;
   return ep;
 }
 
