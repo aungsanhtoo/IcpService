@@ -206,7 +206,7 @@ jobs:
         run: |
           cd "$RUNNER_TEMP"
           if [ "$RUNNER_OS" = Windows ]; then
-            unzip -q packages/IcpService-*-win-x64.zip -d cpp; EXE=cpp_build/Release/package_check.exe
+            python -m zipfile -e packages/IcpService-*-win-x64.zip cpp; EXE=cpp_build/Release/package_check.exe   # no unzip in Git Bash
           else
             mkdir cpp && tar -xzf packages/IcpService-*-linux-x64.tar.gz -C cpp; EXE=cpp_build/package_check
           fi
