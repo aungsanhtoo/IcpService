@@ -213,3 +213,12 @@ Recorded per task as the work goes on, as in Phases 1–3.
    peer configuration (`icp_configure`) returns `ICP_ERR_STATE`; both come with the network
    release. The manual check of pipe access with a second Windows account (task 2) is left for
    the release checklist of M4.
+
+### Task 5: M4
+
+1. **Version 1.0.0**: the pre-release suffix is dropped (`ICP_VERSION_SUFFIX` empty); NuGet,
+   Python and `vcpkg.json` say `1.0.0`. Started by the project owner on 19 December 2026.
+2. **Report**: [`Phase4_M4_Report.md`](Phase4_M4_Report.md), with the release checklist. The
+   manual pipe check with a second Windows account and the license are the owner's steps; they
+   do not hold back the tag, because nothing is published before the license is chosen.
+

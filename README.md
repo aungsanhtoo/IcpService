@@ -65,10 +65,10 @@ These are for Windows x64 and Linux x64. Until the packages are published, take 
 
 ## Status
 
-Version 1.0 (local use: one PC and a trusted local network) is in its last phase. The C API is
-frozen: from 1.0 on, functions are only appended. The network release (TLS, peer configuration)
-follows. Design, plan and decisions are in [`Doc/`](Doc/), most recently
-[`Doc/Phase4_Production.md`](Doc/Phase4_Production.md).
+Version 1.0.0, for local use: one PC and a trusted local network. The C API is stable: within
+1.x, functions are only appended. The network release (TLS, peer configuration) follows. Design,
+plan and decisions are in [`Doc/`](Doc/), most recently the
+[M4 report](Doc/Phase4_M4_Report.md).
 
 ## Building from source
 

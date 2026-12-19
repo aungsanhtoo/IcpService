@@ -2,9 +2,10 @@ cmake_minimum_required(VERSION 3.25)
 
 project(IcpService VERSION 1.0.0 LANGUAGES C CXX)
 
-# The version the library reports (icp_version): PROJECT_VERSION plus a pre-release suffix.
-# v1.0-rc: the C API is frozen; functions are only appended from now on.
-set(ICP_VERSION_SUFFIX "-rc.1")
+# The version the library reports (icp_version): PROJECT_VERSION plus a pre-release suffix
+# ("-rc.1" for a release candidate, empty for a release).
+# 1.0.0: the C API is stable; within 1.x functions are only appended.
+set(ICP_VERSION_SUFFIX "")
 set(ICP_VERSION "${PROJECT_VERSION}${ICP_VERSION_SUFFIX}")
 
 # C is used only to check that icpservice.h compiles as plain C.
