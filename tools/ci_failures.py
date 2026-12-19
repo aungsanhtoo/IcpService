@@ -5,7 +5,9 @@
 Run by CI after a failed test step. Annotations can be read without signing in to GitHub
 (the check run's annotations in the REST API), unlike the job log, so a failure on a CI
 machine can be diagnosed from anywhere. Reads <build>/Testing/Temporary/LastTestsFailed.log
-and LastTest.log; prints at most the last 60 lines of each failed test's output.
+and LastTest.log. GitHub keeps about 4 KB of an annotation, so each failed test's output is
+cut to the part that explains the failure (from the first failure marker of GoogleTest,
+xUnit or unittest on; else the last lines) and sent in up to 5 annotations of 3500 characters.
 """
 from __future__ import annotations
 
@@ -13,8 +15,11 @@ import re
 import sys
 from pathlib import Path
 
-MAX_LINES = 60
-MAX_CHARS = 6000
+MAX_LINES = 80
+CHUNK = 3500
+MAX_CHUNKS = 5
+# First line of a failure report: unittest, GoogleTest, xUnit, Python tracebacks.
+MARKER = re.compile(r"^(={20,}|(FAIL|ERROR): |\[  FAILED  \]|.*\[FAIL\]|.*: Failure$|Traceback )", re.M)
 
 
 def escape(text: str) -> str:
@@ -46,9 +51,16 @@ def main() -> int:
     log = (temp / "LastTest.log").read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
     found = outputs(log)
     for name in failed:
-        lines = found.get(name, "(no output in LastTest.log)").rstrip().splitlines()[-MAX_LINES:]
-        text = "\n".join(lines)[-MAX_CHARS:]
-        print(f"::error title=ctest {name} failed::{escape(text)}")
+        output = found.get(name, "(no output in LastTest.log)").rstrip()
+        marker = MARKER.search(output)
+        if marker:
+            text = output[marker.start():]
+        else:
+            text = "\n".join(output.splitlines()[-MAX_LINES:])
+        chunks = [text[i:i + CHUNK] for i in range(0, len(text), CHUNK)][:MAX_CHUNKS]
+        for number, chunk in enumerate(chunks, 1):
+            part = f" ({number}/{len(chunks)})" if len(chunks) > 1 else ""
+            print(f"::error title=ctest {name} failed{part}::{escape(chunk)}")
     print(f"{len(failed)} failed test(s): {', '.join(failed)}")
     return 0
 
