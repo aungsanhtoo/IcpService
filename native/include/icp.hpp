@@ -806,6 +806,56 @@ inline Proxy proxy(std::string peer, int timeout_ms = kDefaultCallTimeoutMs) {
 
 // ---- level 2: client --------------------------------------------------------------------------
 
+// A subscription made with Client::subscribe; unsubscribes when destroyed (or with
+// reset()). Movable, not copyable. Must not outlive its client.
+class Subscription {
+ public:
+  using Fn = std::function<void(std::span<const std::uint8_t>, std::uint64_t dropped)>;
+
+  Subscription() = default;
+  ~Subscription() { reset(); }
+  Subscription(Subscription&& other) noexcept
+      : client_(std::exchange(other.client_, nullptr)), topic_(std::move(other.topic_)), fn_(std::move(other.fn_)) {}
+  Subscription& operator=(Subscription&& other) noexcept {
+    if (this != &other) {
+      reset();
+      client_ = std::exchange(other.client_, nullptr);
+      topic_ = std::move(other.topic_);
+      fn_ = std::move(other.fn_);
+    }
+    return *this;
+  }
+  Subscription(const Subscription&) = delete;
+  Subscription& operator=(const Subscription&) = delete;
+
+  // Unsubscribes now; when it returns the callback no longer runs (unless called from it).
+  void reset() noexcept {
+    if (client_) icp_client_unsubscribe(client_, topic_.c_str());
+    client_ = nullptr;
+    fn_.reset();
+  }
+  explicit operator bool() const { return client_ != nullptr; }
+  const std::string& topic() const { return topic_; }
+
+ private:
+  friend class Client;
+  Subscription(icp_client* client, std::string topic, Fn fn)
+      : topic_(std::move(topic)), fn_(std::make_unique<Fn>(std::move(fn))) {
+    detail::check(icp_client_subscribe(client, topic_.c_str(), &Subscription::on_event, fn_.get()));
+    client_ = client;
+  }
+  static void on_event(const char*, const std::uint8_t* data, std::size_t len, std::uint64_t dropped, void* user) {
+    try {
+      (*static_cast<Fn*>(user))({data, len}, dropped);
+    } catch (...) {   // nowhere to report it: the event is skipped
+    }
+  }
+
+  icp_client* client_ = nullptr;
+  std::string topic_;
+  std::unique_ptr<Fn> fn_;
+};
+
 class Client {
  public:
   explicit Client(const std::string& endpoint, const std::string& token = {},
@@ -894,56 +944,6 @@ class Client {
  private:
   icp_client* h_ = nullptr;
   int timeout_ms_ = kDefaultCallTimeoutMs;
-};
-
-// A subscription made with Client::subscribe; unsubscribes when destroyed (or with
-// reset()). Movable, not copyable. Must not outlive its client.
-class Subscription {
- public:
-  using Fn = std::function<void(std::span<const std::uint8_t>, std::uint64_t dropped)>;
-
-  Subscription() = default;
-  ~Subscription() { reset(); }
-  Subscription(Subscription&& other) noexcept
-      : client_(std::exchange(other.client_, nullptr)), topic_(std::move(other.topic_)), fn_(std::move(other.fn_)) {}
-  Subscription& operator=(Subscription&& other) noexcept {
-    if (this != &other) {
-      reset();
-      client_ = std::exchange(other.client_, nullptr);
-      topic_ = std::move(other.topic_);
-      fn_ = std::move(other.fn_);
-    }
-    return *this;
-  }
-  Subscription(const Subscription&) = delete;
-  Subscription& operator=(const Subscription&) = delete;
-
-  // Unsubscribes now; when it returns the callback no longer runs (unless called from it).
-  void reset() noexcept {
-    if (client_) icp_client_unsubscribe(client_, topic_.c_str());
-    client_ = nullptr;
-    fn_.reset();
-  }
-  explicit operator bool() const { return client_ != nullptr; }
-  const std::string& topic() const { return topic_; }
-
- private:
-  friend class Client;
-  Subscription(icp_client* client, std::string topic, Fn fn)
-      : topic_(std::move(topic)), fn_(std::make_unique<Fn>(std::move(fn))) {
-    detail::check(icp_client_subscribe(client, topic_.c_str(), &Subscription::on_event, fn_.get()));
-    client_ = client;
-  }
-  static void on_event(const char*, const std::uint8_t* data, std::size_t len, std::uint64_t dropped, void* user) {
-    try {
-      (*static_cast<Fn*>(user))({data, len}, dropped);
-    } catch (...) {   // nowhere to report it: the event is skipped
-    }
-  }
-
-  icp_client* client_ = nullptr;
-  std::string topic_;
-  std::unique_ptr<Fn> fn_;
 };
 
 inline Subscription Client::subscribe_raw(const std::string& topic, Subscription::Fn fn) const {

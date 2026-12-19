@@ -142,7 +142,7 @@ class StreamSession final : public Session {
   void send_bytes(Buffer bytes, bool close_after) override {
     asio::post(stream_.get_executor(), [self = self_ptr(), bytes = std::move(bytes), close_after]() mutable {
       if (self->closed_) return;
-      self->queue_.push_back({std::move(bytes), close_after});
+      self->queue_.push_back({std::move(bytes), close_after, {}});
       if (self->queue_.size() == 1) self->write_next();
     });
   }
