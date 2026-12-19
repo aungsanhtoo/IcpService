@@ -15,6 +15,7 @@ client works with any server.
 | [Remote objects](remote-objects.md) | Objects that stay in the server, leases, release and revoke |
 | [Events](events.md) | Publish and subscribe; slow subscribers |
 | [Security](security.md) | Tokens, named pipes and who may use them, other PCs |
+| [Certificates](certificates.md) | A CA and a certificate per PC for `tls://`; renewing, revoking |
 | [Deployment](deployment.md) | Packages, runtime needs, versions and compatibility, logging, heartbeats |
 
 The C functions underneath are in the [C API reference](../reference/c-api.md).

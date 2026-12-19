@@ -47,9 +47,10 @@ Console.WriteLine(client.Call<int>("Add", 1, 2));   // 3
 The one-line default server (`listen`) takes no token in 1.0: listen on `127.0.0.1` with it,
 and use a `Server` object with a token to accept other PCs.
 
-**Traffic is not encrypted in 1.0**, and the token travels in the clear: on a network, use it
-only where the network itself is trusted (a machine network behind a firewall). Encryption (TLS)
-and certificates come with the network release.
+**`tcp://` traffic is not encrypted**, and the token travels in the clear: on a network, use it
+only where the network itself is trusted (a machine network behind a firewall). Between PCs, use
+`tls://` (version 1.1): encrypted, and both sides prove who they are with a certificate of your
+own CA. [Certificates](certificates.md) sets them up.
 
 ## Named pipes
 

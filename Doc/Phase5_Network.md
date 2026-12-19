@@ -97,7 +97,8 @@ wrapper methods for object grace, revoke and count).
 5. **Files are read when the configuration is set** (as pipe access resolves names at once):
    errors name the file and the problem (missing, not PEM, wrong password, key not belonging to
    the certificate). A renewed certificate or a new revocation list takes effect for servers set
-   up, and clients connected, afterwards; reloading a running server is not in 1.1.
+   up, and clients connected, afterwards. (A replaced revocation list is taken without a
+   restart since task 3, decision 4.)
 6. **OpenSSL 3.5 from vcpkg, linked statically** (overlay triplet `cmake/triplets/x64-windows.cmake`;
    Linux is static by default), so no OpenSSL DLLs ship; on Linux its symbols are kept out of the
    library's exports (`--exclude-libs,ALL`, `-Bsymbolic`), so a process that also loads the
@@ -140,3 +141,32 @@ wrapper methods for object grace, revoke and count).
    verified caller (tls:// or pipe://)". Tokens do not name a caller.
 7. **The audit format** replaces task 1's free-text refusal messages; the reasons are unchanged.
    Connects and disconnects are logged only after a successful handshake.
+
+### Task 3: certificate tooling
+
+1. **`tools/icpcert.py`** was written in task 1 (the tests needed it); task 3 completes it
+   against report 19.6 and documents the setup in the guide page `docs/guide/certificates.md`:
+   create the CA, issue per PC (key made on the PC, or key and certificate for a device that
+   cannot run the tool), install (key file permissions), configure, renew, revoke, and what each
+   refusal message means.
+2. **Passwords stay off the command line**: from the environment (`ICPCERT_CA_PASSWORD`,
+   `ICPCERT_KEY_PASSWORD`) or asked for in a terminal; `ca` asks for a CA key password. The
+   options remain for tests and scripts.
+3. **`renew`** re-signs the newest valid certificate of a name with its key and names, from a
+   copy the CA keeps in `issued/`: renewing touches the PC only to copy one file. `list
+   --expiring DAYS` leaves out renewed certificates, reports `crl.pem` in its last 7 days, and
+   exits with status 1 when anything is due (for a scheduled check).
+4. **A replaced revocation list is taken without a restart**: a TLS context checks the file's
+   time before each handshake (at most once a second) and adds the new lists; OpenSSL uses the
+   newest valid one. A list is valid for 30 days and an expired one refuses every peer, so
+   without this every server would need a monthly restart. A file that cannot be read is logged
+   once and the lists loaded before stay in use. A renewed own certificate still needs the
+   program restarted (yearly).
+5. **Warnings before anything runs out** (report 19.6, alert 30 days ahead): a program logs its
+   own certificate within 30 days of expiry and its revocation list within 7 days when it sets
+   the configuration, and each side logs `audit: expiring` for a peer certificate within 30 days.
+6. **Refusals name the problem** from OpenSSL's verification result ("certificate has expired",
+   "certificate revoked", "CRL has expired", "unable to get local issuer certificate"), in the
+   server's audit line and the client's error.
+7. **The Windows certificate store** (report 19.6 step 3, non-exportable keys) stays optional
+   (decision 6 before task 1); the guide shows file permissions for PEM keys instead.

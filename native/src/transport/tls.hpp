@@ -13,7 +13,10 @@
 
 #include <asio/ssl/context.hpp>
 
+#include <chrono>
+#include <filesystem>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -45,12 +48,24 @@ class TlsContext {
   const std::vector<std::string>& peers() const { return peers_; }
   Role role() const { return role_; }
 
+  // Takes a replaced revocation list (Phase 5, task 3): when the file's time has changed, its
+  // lists are added to the context, so a running server or pool uses a new crl.pem for the
+  // connections that follow without a restart. Checks the file at most once a second; call it
+  // before each handshake. A file that cannot be read is logged and the lists already loaded
+  // stay in use. Thread-safe.
+  void refresh_crl();
+
  private:
   TlsContext(asio::ssl::context::method method, Role role) : context_(method), role_(role) {}
 
   asio::ssl::context context_;
   Role role_;
   std::vector<std::string> peers_;
+  std::string crl_file_;   // "" without a revocation list
+  std::mutex crl_mutex_;
+  std::filesystem::file_time_type crl_time_{};     // of the file loaded last
+  std::filesystem::file_time_type crl_failed_{};   // of a file that could not be loaded (logged once)
+  std::chrono::steady_clock::time_point crl_checked_{};
 };
 
 // The identity of a certificate: its first DNS name, else its first IP address, else its
@@ -60,5 +75,18 @@ std::string certificate_identity(X509* cert);
 // True when the certificate carries one of 'names' (DNS names, with the certificate's
 // wildcards; IP addresses; or the common name of a certificate without DNS names).
 bool certificate_matches(X509* cert, const std::vector<std::string>& names);
+
+// Why this side did not accept the peer's certificate ("certificate has expired",
+// "certificate revoked", "CRL has expired", ...), or "" when it did (or the handshake failed
+// for another reason, such as the peer refusing this side's certificate).
+std::string verify_problem(SSL* ssl);
+
+// Certificates and revocation lists that run out stop all communication (report 19.6), so
+// the library warns ahead: an audit line "expiring" for a peer certificate that expires
+// within kExpiryWarningDays (TlsContext::create warns about its own certificate and
+// revocation list the same way).
+inline constexpr int kExpiryWarningDays = 30;
+inline constexpr int kCrlWarningDays = 7;
+void warn_if_expiring(X509* cert, const std::string& peer, const std::string& identity);
 
 }  // namespace icp::transport

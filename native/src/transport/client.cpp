@@ -120,6 +120,7 @@ std::shared_ptr<Session> connect_tls(tcp::socket socket, const Endpoint& endpoin
                                      std::optional<Clock::time_point> deadline, TlsContext& tls,
                                      std::uint32_t max_payload) {
   using TlsStream = asio::ssl::stream<tcp::socket>;
+  tls.refresh_crl();
   auto stream = std::make_shared<TlsStream>(std::move(socket), tls.context());
   // Server Name Indication, for servers that pick a certificate by name.
   if (!endpoint.host.empty() && endpoint.host.find_first_not_of("0123456789.:") != std::string::npos)
@@ -139,15 +140,18 @@ std::shared_ptr<Session> connect_tls(tcp::socket socket, const Endpoint& endpoin
     throw TransportError(ICP_ERR_TIMEOUT, "TLS handshake with " + target + " timed out");
   }
   if (const auto e = future.get()) {
+    const std::string problem = verify_problem(stream->native_handle());
     std::error_code ignored;
     stream->lowest_layer().close(ignored);
     throw TransportError(is_tls_error(e) ? ICP_ERR_AUTH : ICP_ERR_DISCONNECTED,
-                         "TLS handshake with " + target + " failed: " + e.message());
+                         "TLS handshake with " + target + " failed: " + e.message() +
+                             (problem.empty() ? std::string() : " (" + problem + ")"));
   }
   X509* cert = SSL_get1_peer_certificate(stream->native_handle());
   const std::vector<std::string> expected = tls.peers().empty() ? std::vector<std::string>{endpoint.host} : tls.peers();
   const bool accepted = certificate_matches(cert, expected);
   const std::string identity = certificate_identity(cert);
+  if (accepted) warn_if_expiring(cert, target, identity);
   X509_free(cert);
   if (!accepted) {
     std::error_code ignored;

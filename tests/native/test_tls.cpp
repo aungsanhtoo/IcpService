@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -302,6 +303,91 @@ TEST_F(TlsTest, RefusalsAreLogged) {
   EXPECT_EQ(connect(Tls("pc-b")), ICP_ERR_AUTH);
   EXPECT_TRUE(logged(ICP_LOG_WARN, "certificate 'pc-b' is not allowed"));
   icp_set_logger(nullptr, ICP_LOG_INFO, nullptr);
+}
+
+// Phase 5, task 3: what runs out is named before it stops communication (report 19.6).
+TEST_F(TlsTest, ExpiringCertificatesWarn) {
+  icp_set_logger(collect, ICP_LOG_WARN, nullptr);
+  start(Tls("soon"));   // the server's own certificate: 10 days left
+  EXPECT_TRUE(logged(ICP_LOG_WARN, "soon.pem' expires in 9 days")) << "own certificate";
+  // Each side warns about the other's certificate as an audit line.
+  ASSERT_EQ(connect(Tls("pc-a")), ICP_OK) << error_;
+  EXPECT_TRUE(logged(ICP_LOG_WARN, "audit: expiring peer=tls://127.0.0.1:"));
+  EXPECT_TRUE(logged(ICP_LOG_WARN, "caller=soon reason=\"certificate expires in 9 days"));
+  icp_server_destroy(server_);
+  server_ = nullptr;
+  start(Tls("server"));
+  ASSERT_EQ(connect(Tls("soon")), ICP_OK) << error_;
+  {
+    std::lock_guard lock(g_log_mutex);
+    int peers = 0;
+    for (const auto& [l, m] : g_log) peers += m.find("audit: expiring") != std::string::npos;
+    EXPECT_GE(peers, 1);
+  }
+  icp_set_logger(nullptr, 0, nullptr);
+}
+
+TEST_F(TlsTest, StaleRevocationListWarnsAndRefuses) {
+  icp_set_logger(collect, ICP_LOG_WARN, nullptr);
+  Tls tls("server");
+  tls.crl = pki("stale-crl.pem");
+  start(tls);
+  EXPECT_TRUE(logged(ICP_LOG_WARN, "stale-crl.pem' expired on"));
+  EXPECT_EQ(connect(Tls("pc-a")), ICP_ERR_AUTH) << error_;
+  EXPECT_TRUE(logged(ICP_LOG_WARN, "(CRL has expired)"));   // the server names why
+  icp_set_logger(nullptr, 0, nullptr);
+}
+
+TEST_F(TlsTest, RevocationListIsReloaded) {
+  // A running server takes a replaced crl.pem for the next connections: no restart.
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / ("icp-crl-" + std::to_string(::testing::UnitTest::GetInstance()->random_seed()) +
+                                                    "-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  fs::create_directories(dir);
+  const fs::path crl = dir / "crl.pem";
+  fs::copy_file(pki("stale-crl.pem"), crl);
+  icp_set_logger(collect, ICP_LOG_INFO, nullptr);
+  Tls tls("server");
+  tls.crl = crl.string();
+  start(tls);
+  EXPECT_EQ(connect(Tls("pc-a")), ICP_ERR_AUTH) << error_;   // the list has expired
+  fs::copy_file(pki("crl.pem"), crl, fs::copy_options::overwrite_existing);
+  fs::last_write_time(crl, fs::file_time_type::clock::now() + std::chrono::seconds(5));
+  std::this_thread::sleep_for(1100ms);   // checked at most once a second
+  EXPECT_EQ(connect(Tls("pc-a")), ICP_OK) << error_;
+  EXPECT_TRUE(logged(ICP_LOG_INFO, "crl.pem' reloaded"));
+  EXPECT_EQ(connect(Tls("pc-lost")), ICP_ERR_AUTH) << error_;   // the new list is checked too
+  // A broken file is logged; the list loaded before stays in use.
+  { std::ofstream(crl, std::ios::trunc) << "not a list"; }
+  fs::last_write_time(crl, fs::file_time_type::clock::now() + std::chrono::seconds(10));
+  std::this_thread::sleep_for(1100ms);
+  EXPECT_EQ(connect(Tls("pc-a")), ICP_OK) << error_;
+  EXPECT_TRUE(logged(ICP_LOG_WARN, "stays in use"));
+  EXPECT_EQ(connect(Tls("pc-lost")), ICP_ERR_AUTH) << error_;
+  icp_set_logger(nullptr, 0, nullptr);
+  icp_server_destroy(server_);
+  server_ = nullptr;
+  std::error_code ignored;
+  fs::remove_all(dir, ignored);
+}
+
+TEST_F(TlsTest, RefusalsNameTheProblem) {
+  icp_set_logger(collect, ICP_LOG_WARN, nullptr);
+  start(Tls("server").with_crl());
+  EXPECT_EQ(connect(Tls("pc-lost")), ICP_ERR_AUTH);
+  EXPECT_TRUE(logged(ICP_LOG_WARN, "(certificate revoked)"));
+  EXPECT_EQ(connect(Tls("expired")), ICP_ERR_AUTH);
+  EXPECT_TRUE(logged(ICP_LOG_WARN, "(certificate has expired)"));
+  // A client trusting our CA but presenting another CA's certificate: the server says why.
+  EXPECT_EQ(connect(Tls("rogue/pc-x")), ICP_ERR_AUTH);
+  EXPECT_TRUE(logged(ICP_LOG_WARN, "(unable to get local issuer certificate)"));
+  icp_server_destroy(server_);
+  server_ = nullptr;
+  // A client names why it refused the server's certificate.
+  start(Tls("expired"));
+  EXPECT_EQ(connect(Tls("pc-a")), ICP_ERR_AUTH);
+  EXPECT_NE(error_.find("certificate has expired"), std::string::npos) << error_;
+  icp_set_logger(nullptr, 0, nullptr);
 }
 
 TEST(TlsLog, PlainTcpOnTheNetworkWarns) {

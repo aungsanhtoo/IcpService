@@ -180,6 +180,7 @@ void Server::accept_next() {
 
 void Server::start_tls(tcp::socket socket, std::string peer) {
   using TlsStream = asio::ssl::stream<tcp::socket>;
+  options_.tls->refresh_crl();
   auto stream = std::make_shared<TlsStream>(std::move(socket), options_.tls->context());
   // On the connection's strand: the handshake and its timer must not race.
   asio::post(stream->get_executor(), [weak = weak_from_this(), stream, peer = std::move(peer),
@@ -196,9 +197,11 @@ void Server::start_tls(tcp::socket socket, std::string peer) {
       auto self = weak.lock();
       if (!self) return;
       if (ec) {
+        const std::string problem = verify_problem(stream->native_handle());
         audit(ICP_LOG_WARN, "refused", peer, {}, {},
               "TLS handshake failed: " +
-                  (ec == asio::error::operation_aborted ? std::string("timed out") : ec.message()));
+                  (ec == asio::error::operation_aborted ? std::string("timed out") : ec.message()) +
+                  (problem.empty() ? std::string() : " (" + problem + ")"));
         std::error_code ignored;
         stream->lowest_layer().close(ignored);
         return;
@@ -206,6 +209,7 @@ void Server::start_tls(tcp::socket socket, std::string peer) {
       X509* cert = SSL_get1_peer_certificate(stream->native_handle());
       const std::string identity = certificate_identity(cert);
       const bool allowed = tls->peers().empty() || certificate_matches(cert, tls->peers());
+      if (allowed) warn_if_expiring(cert, peer, identity);
       X509_free(cert);
       auto session = std::make_shared<StreamSession<TlsStream>>(std::move(*stream), peer, self->options_.max_payload);
       session->identity = identity;

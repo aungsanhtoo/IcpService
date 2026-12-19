@@ -1,14 +1,17 @@
 """tools/icpcert.py (Phase 5, task 3): CA, requests made on the PC, signing, issuing,
-revocation lists, listing, and the test PKI. Needs the package 'cryptography'."""
+renewing, revocation lists, listing what is due, passwords from the environment, and the
+test PKI. Needs the package 'cryptography'."""
 
 from __future__ import annotations
 
 import io
+import os
 import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -27,14 +30,22 @@ class IcpCertTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self.tmp.name)
         self.ca = self.dir / "pki"
+        # Never ask in a terminal, and no passwords from the environment of whoever runs this.
+        patcher = mock.patch.object(icpcert, "_ask", lambda *args, **kwargs: None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        env = mock.patch.dict(os.environ, {k: v for k, v in os.environ.items() if not k.startswith("ICPCERT_")},
+                              clear=True)
+        env.start()
+        self.addCleanup(env.stop)
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_cli(self, *args: str) -> str:
+    def run_cli(self, *args: str, status: int = 0) -> str:
         out = io.StringIO()
         with redirect_stdout(out):
-            self.assertEqual(icpcert.main(list(args)), 0)
+            self.assertEqual(icpcert.main(list(args)), status)
         return out.getvalue()
 
     def cert(self, path: Path) -> x509.Certificate:
@@ -84,9 +95,45 @@ class IcpCertTest(unittest.TestCase):
         self.run_cli("ca", "--dir", str(self.ca))
         self.run_cli("issue", "--dir", str(self.ca), "soon", "--out", str(self.dir), "--days", "10")
         self.run_cli("issue", "--dir", str(self.ca), "later", "--out", str(self.dir))
-        listing = self.run_cli("list", "--dir", str(self.ca), "--expiring", "30")
+        listing = self.run_cli("list", "--dir", str(self.ca), "--expiring", "30", status=1)
         self.assertIn("soon", listing)
         self.assertNotIn("later", listing)
+        self.assertNotIn("crl.pem", listing)   # due only in its last 7 days
+        icpcert.Authority(self.ca).write_crl(days=5)
+        self.assertIn("crl.pem", self.run_cli("list", "--dir", str(self.ca), "--expiring", "30", status=1))
+        icpcert.Authority(self.ca).write_crl()
+        # Renewed: no longer due, and nothing else is either.
+        self.run_cli("renew", "--dir", str(self.ca), "soon", "--out", str(self.dir))
+        self.assertEqual(self.run_cli("list", "--dir", str(self.ca), "--expiring", "29"), "")
+
+    def test_renew_keeps_key_and_names(self):
+        self.run_cli("ca", "--dir", str(self.ca))
+        keys = self.dir / "pc-a"
+        self.run_cli("request", "pc-a", "--out", str(keys), "--ip", "192.168.1.20")
+        self.run_cli("sign", "--dir", str(self.ca), str(keys / "pc-a.csr"), "--days", "20")
+        old = self.cert(keys / "pc-a.pem")
+        self.run_cli("renew", "--dir", str(self.ca), "pc-a", "--out", str(keys))
+        new = self.cert(keys / "pc-a.pem")
+        self.assertNotEqual(new.serial_number, old.serial_number)
+        self.assertEqual(new.public_key(), old.public_key())   # the key on the PC still fits
+        san = x509.SubjectAlternativeName
+        self.assertEqual(new.extensions.get_extension_for_class(san).value,
+                         old.extensions.get_extension_for_class(san).value)
+        self.assertGreater(new.not_valid_after_utc, old.not_valid_after_utc)
+        new.verify_directly_issued_by(self.cert(self.ca / "ca.pem"))
+        with self.assertRaises(SystemExit):
+            icpcert.main(["renew", "--dir", str(self.ca), "nobody", "--out", str(keys)])
+
+    def test_passwords_from_the_environment(self):
+        os.environ["ICPCERT_CA_PASSWORD"] = "pw"
+        os.environ["ICPCERT_KEY_PASSWORD"] = "kpw"
+        self.run_cli("ca", "--dir", str(self.ca))
+        self.assertIn(b"ENCRYPTED", (self.ca / "ca.key").read_bytes())
+        self.run_cli("issue", "--dir", str(self.ca), "x", "--out", str(self.dir))
+        self.assertIn(b"ENCRYPTED", (self.dir / "x.key").read_bytes())
+        del os.environ["ICPCERT_CA_PASSWORD"]
+        with self.assertRaises(SystemExit):
+            icpcert.main(["issue", "--dir", str(self.ca), "y", "--out", str(self.dir)])
 
     def test_one_ca_per_folder_and_password(self):
         self.run_cli("ca", "--dir", str(self.ca), "--ca-password", "pw")
@@ -99,7 +146,7 @@ class IcpCertTest(unittest.TestCase):
     def test_test_pki(self):
         self.run_cli("test-pki", str(self.ca))
         for name in ("ca.pem", "crl.pem", "server.pem", "server.key", "pc-a.pem", "pc-lost.pem", "expired.pem",
-                     "protected.key", "rogue/ca.pem", "rogue/pc-x.pem"):
+                     "soon.pem", "stale-crl.pem", "protected.key", "rogue/ca.pem", "rogue/pc-x.pem"):
             self.assertTrue((self.ca / name).is_file(), name)
         self.run_cli("test-pki", str(self.ca))   # made fresh again
 
