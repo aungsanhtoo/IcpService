@@ -134,7 +134,7 @@ later. With these fixes nothing in the header is waiting for a decision.
 
 | Reviewer | Date | Result |
 |---|---|---|
-| _(open)_ | | |
+| aungsanhtoo (project owner) | 19 December 2026 | **Approved** for v1.0-rc: `icpservice.h` with 41 functions (25 from Phases 1–2, 16 appended in Phase 3) and the deadline rule (`ICP_ERR_TIMEOUT`, `eb2573a`). Frozen as 1.0.0-rc.1: from now on functions are only appended, and no signature or documented behaviour changes |
 
 ## Wire protocol version 1: decisions from task 2
 

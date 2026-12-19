@@ -1,11 +1,11 @@
 # Phase 3 (robustness): M3 report
 
-**Draft, 19 December 2026.** Branch `phase3/robustness` (tasks 1–7), based on `main` at
+19 December 2026. Branch `phase3/robustness` (tasks 1–8), based on `main` at
 66677a3. Decisions per task: [`Phase3_Robustness.md`](Phase3_Robustness.md).
 
-The API is **not frozen yet**. Of the two decisions listed under
-[Before the freeze](#before-the-freeze), the deadline errors are decided and implemented; the
-C header sign-off is open. This report is final once the API is frozen.
+**The API is frozen as 1.0.0-rc.1.** The project owner decided the deadline errors and
+approved the C header ([The freeze](#the-freeze)). The merge into `main` and the tag
+`v1.0-rc.1` follow once CI passes on the branch.
 
 ## M3 acceptance criteria
 
@@ -18,7 +18,7 @@ latency measured* (M3, week 13), and from slide 15: *Stable API frozen as v1.0-r
 | Call chaining | **Met** | Tasks 4 and 5 (`0ce75db`, `5889e49`): trace ID, deadline, hop limit, error origin, cancellation, in the C API and all three bindings. Task 7: the Inspect demo checks each across four processes and three languages |
 | Reconnect | **Met** | Task 3 (`f6a837f`): heartbeats; client handles reconnect on the next call; leases survive a reconnect within the grace period (task 6) |
 | p99 latency measured | **Met** (to be measured again on a quiet PC) | Task 7: `samples/inspect.md`. Full chain A → B → C → D (4 processes, 3 hops): p50 about 2.0 ms, p99 about 4.9 ms; one hop to C++: p99 0.7–0.9 ms |
-| Stable API frozen as v1.0-rc | **Open** | Waits for the C header sign-off (below); deadline errors decided and implemented |
+| Stable API frozen as v1.0-rc | **Met** | C header approved by the project owner (19 December 2026, [`Phase1_C_API.md`](Phase1_C_API.md#sign-off)); version 1.0.0-rc.1 |
 
 ## Scope delivered
 
@@ -31,7 +31,7 @@ latency measured* (M3, week 13), and from slide 15: *Stable API frozen as v1.0-r
 | 5 Cancellation | `5889e49` | `icp_context_create` / `_cancel` / `_cancelled` / `_on_cancel`, `ICP_ERR_CANCELLED`, the Cancel frame; deadlines, closed connections and server stops cancel handlers |
 | 6 Remote objects with leases | `c7417f7`, `9210051`, `6d781e9` | `icp_object_export`, `icp_server_revoke`, `icp_server_set_object_grace`, `icp_server_object_count`; the follow-up commits fix race-prone tests found by CI |
 | 7 Tests and demo | `6893f1f`, `5e90b32`, `f603c35`, `507f0d9`, `7750630` | The Inspect demo, `demo.inspect` in ctest, p99 latency; failed tests reported as CI annotations; two more race-prone tests fixed |
-| 8 M3 | – | This report; the freeze and the merge are pending |
+| 8 M3 | `3159f26`, `eb2573a`, this commit | This report; deadline errors always `ICP_ERR_TIMEOUT`; header sign-off; version 1.0.0-rc.1 |
 
 The C interface grew from 25 to **41 functions**, all appended; no function of Phases 1–2
 changed. The wire protocol stays at version 1: new frames (Cancel, type 7) and handshake keys
@@ -49,7 +49,7 @@ ignore the new optional keys.
 | Language matrix | 18 pairs (9 on Linux) | `interop.*` |
 | Inspect demo | 8 scenarios | `demo.inspect` (+ `dotnet.inspect.build`) |
 
-ctest: **264 entries on Windows**, all passing in Release and in Debug; **243 on
+ctest: **266 entries on Windows**, all passing in Release and in Debug; **245 on
 Linux** (WSL, Ubuntu 24.04, Release). The sanitizer preset runs the native tests and the C++
 samples. CI: windows-x64, linux-release and linux-asan.
 
@@ -93,25 +93,25 @@ The PC was not quiet (the same step varies by up to 40 % between runs), as in Ph
 numbers should be measured again on a quiet machine before the release. A Python `async def`
 handler costs about 0.4–0.5 ms more than a plain one.
 
-## Before the freeze
+## The freeze
 
-Decisions for the project owner:
+Decisions by the project owner:
 
-1. **Sign off the C header.** Review `native/include/icpservice.h` (41 functions) and fill in
+1. **C header: approved** (19 December 2026): `native/include/icpservice.h`, 41 functions;
    the sign-off table in [`Phase1_C_API.md`](Phase1_C_API.md#sign-off). Open since M1.
 2. **Deadline errors: decided, always `ICP_ERR_TIMEOUT`** (19 December 2026;
    [task 7, item 4](Phase3_Robustness.md#tests-and-demo-decisions-from-task-7)). A passed
    deadline used to reach the caller as `ICP_ERR_TIMEOUT`, or as `ICP_ERR_REMOTE` with "… no
    reply … within N ms" or "… the handler was cancelled", depending on which process noticed
    first. Now the server sends such errors with the code `ICP_ERR_TIMEOUT`, keeping text and
-   chain. Implemented in the commit "feat: deadline errors always reach the caller as ICP_ERR_TIMEOUT".
+   chain. Implemented in `eb2573a`.
 
-Then, to freeze (task 8):
+The steps of the freeze (task 8):
 
 | Step | What |
 |---|---|
-| 1 | ~~Implement decision 2~~: done ("feat: deadline errors always reach the caller as ICP_ERR_TIMEOUT") |
-| 2 | Set the version to 1.0.0-rc.1 (`project(... VERSION ...)` in `CMakeLists.txt`; the binding tests read it through `ICP_EXPECTED_VERSION`) |
+| 1 | Done: decision 2 implemented (`eb2573a`) |
+| 2 | Done: version 1.0.0-rc.1. `CMakeLists.txt` keeps `VERSION 1.0.0` and adds `ICP_VERSION_SUFFIX` (`-rc.1`); `icp_version()` reports `1.0.0-rc.1`, which the tests in every language check. NuGet package `1.0.0-rc.1`, Python package `1.0.0rc1` (PEP 440), `vcpkg.json` `1.0.0-rc.1` |
 | 3 | Full verification (Windows Release and Debug, Linux), push, CI green |
 | 4 | Merge `phase3/robustness` into `main` with `git merge --no-ff`; CI green on `main`; tag `v1.0-rc.1` |
 | 5 | Update the analysis report and the development plan to v2.4 (`Doc/*.docx`, `Doc/*.pptx`) |
@@ -123,7 +123,6 @@ behaviour do not change, and the protocol stays compatible with version 1 peers.
 
 | Open point | Planned for |
 |---|---|
-| The C header sign-off | Before the freeze (task 8) |
 | Measure latency again on a quiet machine (Phase 2 binding overhead and the chain) | Before the release |
 | Reduce the overhead of Python `async def` handlers (about 0.4–0.5 ms per hand-off) | Phase 4 |
 | Asynchronous methods in the code generator (`idl/`), so typed services can be asynchronous | Phase 4 |

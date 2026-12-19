@@ -549,3 +549,20 @@ object methods; typed methods (`icp.method`, interfaces) do not declare referenc
 - `demo.inspect` (8 scenarios, plus 100 calls per latency row), built by the fixture
   `dotnet.inspect.build`. It passed 20 times in a row with 10 of 12 CPU cores kept busy;
   the first stress runs found the three forms of a deadline error (item 4).
+
+## API freeze: decisions from task 8
+
+1. **Deadline errors always `ICP_ERR_TIMEOUT`** (project owner, 19 December 2026; task 7,
+   item 4; `eb2573a`).
+2. **The C header is approved** (project owner, 19 December 2026): 41 functions, the sign-off
+   table in [`Phase1_C_API.md`](Phase1_C_API.md#sign-off).
+3. **Version 1.0.0-rc.1.** CMake's `VERSION` takes numbers only, so `CMakeLists.txt` keeps
+   `VERSION 1.0.0` and adds `ICP_VERSION_SUFFIX` (`-rc.1`); `icp_version()` reports
+   `1.0.0-rc.1`, and the version tests in C++, C# and Python check that string. The packages
+   follow their own rules: NuGet `1.0.0-rc.1`, Python `1.0.0rc1` (PEP 440), vcpkg
+   `1.0.0-rc.1`. The final release drops the suffix.
+4. **What the freeze means.** From 1.0.0-rc.1 on, functions are only appended to
+   `icpservice.h`; no signature, struct layout, status code or documented behaviour changes,
+   and the protocol stays compatible with version 1 peers. The bindings' public APIs follow
+   the same rule. Additions (Phase 4 and later) are new functions, new optional handshake
+   keys and new frame types sent only to peers that announce them.
