@@ -1710,6 +1710,13 @@ class Server {
     return add(method, std::make_unique<detail::RawHandler>(std::move(fn)), nullptr);
   }
 
+  // Before start, for a pipe:// server: also admit these accounts as clients
+  // ("BUILTIN\\Users;CONTOSO\\svc-icp"), or a complete DACL ("D:..."); see
+  // icp_server_set_pipe_access. "" : only the server's user and SYSTEM (the default).
+  void set_pipe_access(const std::string& accounts) {
+    detail::check(icp_server_set_pipe_access(s_->h, accounts.c_str()));
+  }
+
   void start(int worker_threads = 0) { detail::check(icp_server_start(s_->h, worker_threads)); }
   void stop() { detail::check(icp_server_stop(s_->h)); }
 

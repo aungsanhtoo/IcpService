@@ -9,6 +9,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
+#include <random>
 #include <chrono>
 #include <cstdio>
 #include <map>
@@ -884,4 +885,23 @@ TEST(Wrapper, Events) {
   ASSERT_TRUE(wait_until([&] { return lists.size() == 2; }));
   EXPECT_EQ(temps.size(), 2u);
   EXPECT_THROW(server.publish("", 1), icp::error);
+}
+
+TEST(Wrapper, PipeAccess) {
+  icp::Server tcp("tcp://127.0.0.1:0");
+  try {
+    tcp.set_pipe_access("Users");
+    FAIL() << "a tcp:// server took a pipe access";
+  } catch (const icp::error& e) {
+    EXPECT_EQ(e.status(), ICP_ERR_INVALID_ARG);
+  }
+#ifdef _WIN32
+  const std::string endpoint = "pipe://IcpService.WrapperTests." + std::to_string(std::random_device{}());
+  icp::Server server(endpoint);
+  server.set_pipe_access("BUILTIN\\Users");
+  server.on("Add", [](int a, int b) { return a + b; });
+  server.start(1);
+  icp::Client client(endpoint);
+  EXPECT_EQ(client.call<int>("Add", 2, 3), 5);
+#endif
 }

@@ -25,6 +25,7 @@ struct ServerOptions {
   std::string auth_token;                                     // "" = no token required
   std::uint32_t max_payload = protocol::kDefaultMaxPayload;
   std::chrono::milliseconds handshake_timeout{5000};
+  std::string pipe_access;                                    // pipe://: from resolve_pipe_access
 };
 
 class Server : public std::enable_shared_from_this<Server> {

@@ -98,7 +98,8 @@ void Server::start(RequestHandler handler, ClosedHandler on_closed) {
 
 #ifdef _WIN32
   if (endpoint_.kind == Endpoint::Kind::Pipe) {
-    impl_->pipe = PipeListener::create(runtime_->context(), impl_->acceptor.get_executor(), endpoint_.pipe_name);
+    impl_->pipe = PipeListener::create(runtime_->context(), impl_->acceptor.get_executor(), endpoint_.pipe_name,
+                                      options_.pipe_access);
     try {
       impl_->pipe->open();
     } catch (...) {

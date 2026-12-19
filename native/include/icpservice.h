@@ -501,6 +501,19 @@ ICP_API int icp_client_subscribe(icp_client* client, const char* topic, icp_even
    way. ICP_ERR_NOT_FOUND if not subscribed. */
 ICP_API int icp_client_unsubscribe(icp_client* client, const char* topic);
 
+/* ---- pipe access (Phase 4) ------------------------------------------------------------ */
+
+/* Before icp_server_start: also admit these accounts to a pipe:// server, besides the
+   server's own user and SYSTEM (the default). 'accounts': user or group names separated by
+   ';' ("BUILTIN\\Users;CONTOSO\\svc-icp"; string SIDs such as "S-1-5-32-545" too). They
+   may connect as clients but cannot create instances of the pipe, so they cannot pose as
+   the server. Or a complete DACL in SDDL, starting with "D:", which replaces the default
+   (the caller is then responsible for it). NULL or "": the default again. Names are
+   resolved now. The auth token, if any, is still required.
+   ICP_ERR_INVALID_ARG for an unknown account or invalid SDDL, for a tcp:// server, or off
+   Windows; ICP_ERR_STATE once started. */
+ICP_API int icp_server_set_pipe_access(icp_server* server, const char* accounts);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

@@ -97,6 +97,10 @@ internal static unsafe partial class Native
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial int icp_client_unsubscribe(ClientHandle client, string topic);
 
+    // pipe access (Phase 4)
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial int icp_server_set_pipe_access(ServerHandle server, string? accounts);
+
     // Typed methods
     [LibraryImport(Lib)] internal static partial int icp_method_signature(MethodDescNative* desc, ulong* hash);
     [LibraryImport(Lib)]

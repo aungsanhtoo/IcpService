@@ -149,6 +149,11 @@ class Server {
   // Events dropped for slow subscribers, on connections open now (for tests and diagnostics).
   std::uint64_t dropped_events() const;
 
+  // Phase 4: admit more accounts to a pipe:// server (see icp_server_set_pipe_access).
+  // Throws TransportError: ICP_ERR_STATE once started; ICP_ERR_INVALID_ARG for a tcp://
+  // server, off Windows, or an unknown account or invalid SDDL.
+  void set_pipe_access(const std::string& accounts);
+
   // Remote objects (Phase 3, task 6): see objects.hpp.
   bool revoke(std::uint64_t id);   // false: no such object
   void set_object_grace(std::chrono::milliseconds grace);
@@ -159,6 +164,7 @@ class Server {
 
   transport::Endpoint endpoint_;
   ServerOptions options_;
+  std::string pipe_access_;   // resolved (transport::resolve_pipe_access)
   std::shared_ptr<transport::IoRuntime> runtime_;
   std::shared_ptr<Core> core_;   // shared with the transport callbacks
   std::string endpoint_text_;

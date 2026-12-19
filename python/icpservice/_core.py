@@ -671,6 +671,19 @@ class Server:
         finally:
             self._handle.release()
 
+    def set_pipe_access(self, accounts: str | None) -> None:
+        """Before start(), for a pipe:// server: also admit these accounts as clients
+        (``r"BUILTIN\\Users;CONTOSO\\svc-icp"``), besides the server's own user and SYSTEM.
+        They cannot create instances of the pipe, so they cannot pose as the server. A string
+        starting with "D:" is a complete DACL (SDDL) that replaces the default. None or "":
+        the default again. IcpError (INVALID_ARG) for an unknown account, invalid SDDL, a
+        tcp:// server or off Windows; (STATE) once started."""
+        ptr = self._handle.acquire()
+        try:
+            _check(lib().icp_server_set_pipe_access(ptr, utf8(accounts)))
+        finally:
+            self._handle.release()
+
     def set_object_grace(self, seconds: float) -> None:
         """How long a client's objects outlive its last connection (default 10 s); 0: they
         are freed when it closes. For connections that close after this call."""

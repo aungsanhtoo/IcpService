@@ -755,6 +755,16 @@ ICP_API int icp_server_object_count(const icp_server* server) {
   }
 }
 
+// ---- pipe access ------------------------------------------------------------
+
+ICP_API int icp_server_set_pipe_access(icp_server* server, const char* accounts) {
+  return guarded([&] {
+    if (!server) return fail(ICP_ERR_INVALID_ARG, "icp_server_set_pipe_access: server is NULL");
+    server->impl.set_pipe_access(accounts ? accounts : "");
+    return int{ICP_OK};
+  });
+}
+
 // ---- events -----------------------------------------------------------------
 
 ICP_API int icp_server_publish(icp_server* server, const char* topic, const uint8_t* data, size_t len) {

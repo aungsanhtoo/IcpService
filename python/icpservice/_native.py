@@ -1,4 +1,4 @@
-"""ctypes declarations of icpservice.h: all 44 functions. Internal to the binding."""
+"""ctypes declarations of icpservice.h: all 45 functions. Internal to the binding."""
 
 from __future__ import annotations
 
@@ -115,6 +115,8 @@ _SIGNATURES = {
     "icp_server_publish": ([c_void_p, c_char_p, c_char_p, c_size_t], c_int),
     "icp_client_subscribe": ([c_void_p, c_char_p, EVENT_CB, c_void_p], c_int),
     "icp_client_unsubscribe": ([c_void_p, c_char_p], c_int),
+    # pipe access
+    "icp_server_set_pipe_access": ([c_void_p, c_char_p], c_int),
     # typed methods
     "icp_method_signature": ([POINTER(MethodDesc), POINTER(c_uint64)], c_int),
     "icp_server_register_typed": ([c_void_p, POINTER(MethodDesc), HANDLER, c_void_p], c_int),

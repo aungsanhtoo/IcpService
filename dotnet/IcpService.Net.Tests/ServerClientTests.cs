@@ -77,6 +77,24 @@ public class ServerClientTests
     }
 
     [Fact]
+    public void PipeAccess()
+    {
+        using (var tcp = new IcpServer("tcp://127.0.0.1:0"))
+            Assert.Equal(IcpStatus.InvalidArgument, Assert.Throws<IcpException>(() => tcp.SetPipeAccess("Users")).Status);
+        if (!OperatingSystem.IsWindows()) return;
+        string endpoint = $"pipe://IcpService.NetTests.{Environment.ProcessId}.{Guid.NewGuid():N}";
+        using var server = new IcpServer(endpoint);
+        Assert.Equal(IcpStatus.InvalidArgument,
+                     Assert.Throws<IcpException>(() => server.SetPipeAccess("NoSuchAccount.IcpService.Test")).Status);
+        server.SetPipeAccess(@"BUILTIN\Users");
+        server.RegisterRaw("Echo", req => req.ToArray());
+        server.Start();
+        Assert.Equal(IcpStatus.State, Assert.Throws<IcpException>(() => server.SetPipeAccess(null)).Status);
+        using var client = IcpClient.Connect(endpoint);
+        Assert.Equal(Utf8("pipe"), client.CallRaw("Echo", Utf8("pipe")));
+    }
+
+    [Fact]
     public void EndpointIsNullBeforeStart()
     {
         using var server = new IcpServer("tcp://127.0.0.1:0");

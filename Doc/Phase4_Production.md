@@ -70,7 +70,7 @@ Values are MessagePack, as for calls. Tests in native code, the C++ wrapper, C# 
 cross-language sample (a C++ sensor publishing to C# and Python subscribers) comes with task 4,
 the documentation: every binding uses the same native code, so the tests already cover the wire.
 
-## Task 2: pipe access, proposed design
+## Task 2: pipe access, design (implemented; see the decisions below)
 
 ```c
 /* Before icp_server_start: also admit these accounts to a pipe:// server, besides the
@@ -125,3 +125,30 @@ Recorded per task as the work goes on, as in Phases 1–3.
    `publish`, `subscribe` returning a `Subscription` (context manager; exceptions go to
    `sys.unraisablehook`), and `events` as an async iterator. The async streams keep at most 1000
    events waiting for a slow loop, dropping the oldest.
+
+### Task 2: pipe access
+
+1. **One function appended**, `icp_server_set_pipe_access(server, accounts)`: 45 functions.
+   Bindings: C++ `server.set_pipe_access(...)`, C# `server.SetPipeAccess(...)`, Python
+   `server.set_pipe_access(...)`, all before start. The default is unchanged: only the server's
+   user and SYSTEM.
+2. **Listed accounts are clients only.** They get `0x12019B` (`FILE_GENERIC_READ |
+   FILE_GENERIC_WRITE` without `FILE_APPEND_DATA`, which on a pipe is
+   `FILE_CREATE_PIPE_INSTANCE`), not full access: another account could otherwise create more
+   instances of the same name and pose as the server to the other clients. To match, clients now
+   open pipes with exactly these rights instead of `GENERIC_READ | GENERIC_WRITE`; for the
+   server's own user (full access) nothing changes. A 1.0.0-rc.1 client of another account would
+   ask for more than it is granted and be refused, but rc.1 never admitted other accounts, so
+   nothing that worked stops working.
+3. **Names are resolved when the function is called** (`LookupAccountNameW`), so a typo fails
+   at once with `ICP_ERR_INVALID_ARG` naming the account, not at start. String SIDs
+   (`S-1-5-32-545`) are accepted as well, for accounts whose names depend on the language of
+   Windows. The pipe's DACL stays protected (`D:P`): nothing is inherited.
+4. **A complete DACL** (a string starting with `D:`) replaces the default, checked at once. The
+   caller is then responsible for it, including whether other accounts may create instances.
+5. **Errors**: `ICP_ERR_INVALID_ARG` for a `tcp://` server, an unknown account or invalid SDDL
+   (and off Windows, though `pipe://` servers are refused there already when created);
+   `ICP_ERR_STATE` once started. NULL or "" restores the default.
+6. **Tests** read the running pipe's DACL back: four ACEs for two listed accounts, the client
+   rights for each, nothing for Everyone; a complete DACL as given. A test across two real user
+   accounts needs a second account and is left to the manual release checklist (task 4).

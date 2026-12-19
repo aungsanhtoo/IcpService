@@ -124,6 +124,17 @@ public sealed class IcpServer : IDisposable
     /// lease; later calls fail with <see cref="IcpStatus.NotFound"/>.</summary>
     public void Revoke(ulong id) => IcpException.Check(Native.icp_server_revoke(_handle, id));
 
+    /// <summary>Before <see cref="Start"/>, for a <c>pipe://</c> server: also admits these accounts
+    /// as clients (<c>@"BUILTIN\Users;CONTOSO\svc-icp"</c>), besides the server's own user and
+    /// SYSTEM. They cannot create instances of the pipe, so they cannot pose as the server. A
+    /// string starting with <c>"D:"</c> is a complete DACL (SDDL) that replaces the default.
+    /// Null or empty: the default again.</summary>
+    /// <exception cref="IcpException"><see cref="IcpStatus.InvalidArgument"/> for an unknown
+    /// account, invalid SDDL, a <c>tcp://</c> server or off Windows; <see cref="IcpStatus.State"/>
+    /// once started.</exception>
+    public void SetPipeAccess(string? accounts) =>
+        IcpException.Check(Native.icp_server_set_pipe_access(_handle, accounts));
+
     /// <summary>How long a client's objects outlive its last connection (default 10 s).</summary>
     public TimeSpan ObjectGrace
     {

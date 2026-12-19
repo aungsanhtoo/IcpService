@@ -9,6 +9,9 @@
 #include "rpc/worker_pool.hpp"
 #include "transport/errors.hpp"
 #include "transport/server.hpp"
+#ifdef _WIN32
+#include "transport/pipe.hpp"
+#endif
 
 #include <atomic>
 #include <cstdio>
@@ -472,7 +475,10 @@ void Server::start(int worker_threads) {
     throw TransportError(ICP_ERR_STATE, state_ == State::Running ? "server is already started" : "server is stopped");
 
   core_->pool = std::make_unique<WorkerPool>(worker_threads, "icp-worker");
-  core_->transport = transport::Server::create(endpoint_, transport::ServerOptions{options_.auth_token}, runtime_);
+  transport::ServerOptions transport_options;
+  transport_options.auth_token = options_.auth_token;
+  transport_options.pipe_access = pipe_access_;
+  core_->transport = transport::Server::create(endpoint_, std::move(transport_options), runtime_);
   try {
     std::weak_ptr<Core> weak = core_;
     core_->transport->start(
@@ -510,6 +516,20 @@ void Server::stop() {
 
 bool Server::revoke(std::uint64_t id) { return core_->objects->remove(id); }
 void Server::set_object_grace(std::chrono::milliseconds grace) { core_->objects->set_grace(grace); }
+
+void Server::set_pipe_access(const std::string& accounts) {
+  if (endpoint_.kind != transport::Endpoint::Kind::Pipe)
+    throw TransportError(ICP_ERR_INVALID_ARG, "pipe access applies to pipe:// servers only");
+#ifdef _WIN32
+  std::string resolved = transport::resolve_pipe_access(accounts);
+  std::lock_guard lock(mutex_);
+  if (state_ != State::Created) throw TransportError(ICP_ERR_STATE, "set the pipe access before starting the server");
+  pipe_access_ = std::move(resolved);
+#else
+  (void)accounts;
+  throw TransportError(ICP_ERR_INVALID_ARG, "pipes are available on Windows only");
+#endif
+}
 std::size_t Server::object_count() const { return core_->objects->count(); }
 
 std::uint64_t export_object(icp_reply& reply, void* object, icp_object_handler handler, icp_object_free on_free) {
