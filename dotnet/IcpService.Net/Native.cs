@@ -88,6 +88,19 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)] internal static partial int icp_server_set_object_grace(ServerHandle server, int graceMs);
     [LibraryImport(Lib)] internal static partial int icp_server_object_count(ServerHandle server);
 
+    // events (Phase 4)
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial int icp_server_publish(ServerHandle server, string topic, byte* data, nuint len);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial int icp_client_subscribe(ClientHandle client, string topic,
+        delegate* unmanaged<byte*, byte*, nuint, ulong, nint, void> callback, nint userData);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial int icp_client_unsubscribe(ClientHandle client, string topic);
+
+    // pipe access (Phase 4)
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial int icp_server_set_pipe_access(ServerHandle server, string? accounts);
+
     // Typed methods
     [LibraryImport(Lib)] internal static partial int icp_method_signature(MethodDescNative* desc, ulong* hash);
     [LibraryImport(Lib)]

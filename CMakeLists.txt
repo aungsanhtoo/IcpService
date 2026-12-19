@@ -2,9 +2,10 @@ cmake_minimum_required(VERSION 3.25)
 
 project(IcpService VERSION 1.0.0 LANGUAGES C CXX)
 
-# The version the library reports (icp_version): PROJECT_VERSION plus a pre-release suffix.
-# v1.0-rc: the C API is frozen; functions are only appended from now on.
-set(ICP_VERSION_SUFFIX "-rc.1")
+# The version the library reports (icp_version): PROJECT_VERSION plus a pre-release suffix
+# ("-rc.1" for a release candidate, empty for a release).
+# 1.0.0: the C API is stable; within 1.x functions are only appended.
+set(ICP_VERSION_SUFFIX "")
 set(ICP_VERSION "${PROJECT_VERSION}${ICP_VERSION_SUFFIX}")
 
 # C is used only to check that icpservice.h compiles as plain C.
@@ -79,6 +80,7 @@ add_library(icp_core STATIC
   native/src/rpc/connection_pool.cpp
   native/src/rpc/call_context.cpp
   native/src/rpc/objects.cpp
+  native/src/rpc/subscriptions.cpp
 )
 target_include_directories(icp_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/native/src
@@ -95,17 +97,66 @@ add_library(icpservice SHARED
 )
 target_include_directories(icpservice PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/native/include>
+  $<INSTALL_INTERFACE:include>
 )
 target_compile_definitions(icpservice PRIVATE
   ICP_BUILD ICP_VERSION_STRING="${ICP_VERSION}" ${ICP_ASIO_DEFINITIONS}
 )
 target_link_libraries(icpservice PRIVATE icp_core)
-# icp.hpp, the header-only C++ wrapper, packs values with msgpack-cxx (header-only).
-target_link_libraries(icpservice INTERFACE msgpack-cxx)
+# icp.hpp, the header-only C++ wrapper, packs values with msgpack-cxx (header-only). The
+# installed package carries msgpack-cxx's headers in its include folder, with its settings.
+target_link_libraries(icpservice INTERFACE $<BUILD_INTERFACE:msgpack-cxx>)
+target_compile_definitions(icpservice INTERFACE
+  $<INSTALL_INTERFACE:MSGPACK_NO_BOOST> $<INSTALL_INTERFACE:MSGPACK_DEFAULT_API_VERSION=3>
+)
+target_compile_features(icpservice INTERFACE cxx_std_20)
 icp_warnings(icpservice)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_link_options(icpservice PRIVATE LINKER:--no-undefined)   # fail at link time, not load time
 endif()
+
+# ---- install and the C++ package (Phase 4, task 3) ----------------------------
+# cmake --install <build> --config Release --prefix <dir>, or cpack: a ZIP (Windows) or
+# .tar.gz (Linux) with the library, icpservice.h, icp.hpp, msgpack-cxx's headers and a
+# CMake package config: find_package(IcpService CONFIG) gives IcpService::icpservice.
+include(CMakePackageConfigHelpers)
+install(TARGETS icpservice EXPORT IcpServiceTargets
+  RUNTIME DESTINATION bin
+  LIBRARY DESTINATION lib
+  ARCHIVE DESTINATION lib
+)
+install(FILES native/include/icpservice.h native/include/icp.hpp DESTINATION include)
+get_target_property(ICP_MSGPACK_INCLUDE msgpack-cxx INTERFACE_INCLUDE_DIRECTORIES)
+list(GET ICP_MSGPACK_INCLUDE 0 ICP_MSGPACK_INCLUDE)
+install(FILES ${ICP_MSGPACK_INCLUDE}/msgpack.hpp DESTINATION include)
+install(DIRECTORY ${ICP_MSGPACK_INCLUDE}/msgpack DESTINATION include)
+if(EXISTS ${ICP_MSGPACK_INCLUDE}/../share/msgpack/copyright)
+  install(FILES ${ICP_MSGPACK_INCLUDE}/../share/msgpack/copyright
+          DESTINATION share/doc/IcpService RENAME msgpack-cxx-LICENSE.txt)
+endif()
+install(FILES README.md DESTINATION share/doc/IcpService)
+install(EXPORT IcpServiceTargets NAMESPACE IcpService:: DESTINATION lib/cmake/IcpService)
+configure_package_config_file(cmake/IcpServiceConfig.cmake.in
+  ${CMAKE_BINARY_DIR}/IcpServiceConfig.cmake INSTALL_DESTINATION lib/cmake/IcpService)
+# 1.x versions only append to the C API: any 1.x package satisfies find_package(IcpService 1.0).
+write_basic_package_version_file(${CMAKE_BINARY_DIR}/IcpServiceConfigVersion.cmake
+  VERSION ${PROJECT_VERSION} COMPATIBILITY SameMajorVersion)
+install(FILES ${CMAKE_BINARY_DIR}/IcpServiceConfig.cmake ${CMAKE_BINARY_DIR}/IcpServiceConfigVersion.cmake
+        DESTINATION lib/cmake/IcpService)
+
+if(WIN32)
+  set(CPACK_GENERATOR ZIP)
+  set(ICP_PACKAGE_RID win-x64)
+else()
+  set(CPACK_GENERATOR TGZ)
+  set(ICP_PACKAGE_RID linux-x64)
+endif()
+set(CPACK_PACKAGE_NAME IcpService)
+set(CPACK_PACKAGE_VERSION ${ICP_VERSION})
+set(CPACK_PACKAGE_FILE_NAME IcpService-${ICP_VERSION}-${ICP_PACKAGE_RID})
+set(CPACK_INCLUDE_TOPLEVEL_DIRECTORY ON)
+set(CPACK_OUTPUT_FILE_PREFIX ${CMAKE_BINARY_DIR}/packages)
+include(CPack)
 
 # ---- samples ---------------------------------------------------------------
 if(ICP_BUILD_SAMPLES)
@@ -161,6 +212,28 @@ if(ICP_BUILD_TESTS)
       "ICPSERVICE_DLL=$<TARGET_FILE:icpservice>;ICP_EXPECTED_VERSION=${ICP_VERSION}")
   else()
     message(WARNING "dotnet not found: .NET tests are skipped")
+  endif()
+
+  # User guide (Phase 4, task 4): its examples run as tests, and the guide must show their
+  # code as it is (tools/doc_examples.py), with every C function in the C API reference.
+  add_executable(guide_examples_cpp docs/examples/cpp/guide.cpp)
+  target_link_libraries(guide_examples_cpp PRIVATE icpservice)
+  icp_warnings(guide_examples_cpp)
+  add_test(NAME docs.examples.cpp COMMAND guide_examples_cpp)
+  if(Python3_FOUND)
+    add_test(NAME docs.check
+      COMMAND ${Python3_EXECUTABLE} -I tools/doc_examples.py --check
+      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    add_test(NAME docs.examples.python
+      COMMAND ${Python3_EXECUTABLE} docs/examples/python/guide.py
+      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(docs.examples.python PROPERTIES ENVIRONMENT
+      "ICPSERVICE_DLL=$<TARGET_FILE:icpservice>;PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/python")
+  endif()
+  if(DOTNET_EXECUTABLE)
+    add_test(NAME docs.examples.dotnet
+      COMMAND ${DOTNET_EXECUTABLE} run --project ${CMAKE_CURRENT_SOURCE_DIR}/docs/examples/dotnet -c $<CONFIG>)
+    set_tests_properties(docs.examples.dotnet PROPERTIES ENVIRONMENT "ICPSERVICE_DLL=$<TARGET_FILE:icpservice>")
   endif()
 
   # Language matrix (Phase 2 exit criterion): every sample server called by every sample

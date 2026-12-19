@@ -17,6 +17,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <vector>
 
 namespace icp::transport {
 
@@ -24,6 +25,7 @@ struct ServerOptions {
   std::string auth_token;                                     // "" = no token required
   std::uint32_t max_payload = protocol::kDefaultMaxPayload;
   std::chrono::milliseconds handshake_timeout{5000};
+  std::string pipe_access;                                    // pipe://: from resolve_pipe_access
 };
 
 class Server : public std::enable_shared_from_this<Server> {
@@ -48,6 +50,9 @@ class Server : public std::enable_shared_from_this<Server> {
   Endpoint local_endpoint() const;
 
   std::size_t session_count() const;
+
+  // The connections open now (a copy; for publishing events).
+  std::vector<std::shared_ptr<Session>> sessions() const;
 
  private:
   Server(Endpoint endpoint, ServerOptions options, std::shared_ptr<IoRuntime> runtime);

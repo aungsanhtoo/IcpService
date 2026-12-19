@@ -1,0 +1,11 @@
+# IcpServiceConfig.cmake - find_package(IcpService CONFIG) for the installed C++ package.
+#
+#   find_package(IcpService 1.0 CONFIG REQUIRED)
+#   target_link_libraries(app PRIVATE IcpService::icpservice)   # icpservice.h and icp.hpp
+#
+# IcpService::icpservice brings the include folder (with msgpack-cxx's headers, which icp.hpp
+# uses), MSGPACK_NO_BOOST and C++20. On Windows, copy bin/icpservice.dll next to your program.
+@PACKAGE_INIT@
+
+include("${CMAKE_CURRENT_LIST_DIR}/IcpServiceTargets.cmake")
+check_required_components(IcpService)

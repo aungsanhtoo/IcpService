@@ -9,6 +9,9 @@
 #include "rpc/worker_pool.hpp"
 #include "transport/errors.hpp"
 #include "transport/server.hpp"
+#ifdef _WIN32
+#include "transport/pipe.hpp"
+#endif
 
 #include <atomic>
 #include <cstdio>
@@ -313,11 +316,36 @@ struct Server::Core : std::enable_shared_from_this<Server::Core> {
     queued_bytes.fetch_sub(bytes);
   }
 
+  // "#sub" / "#unsub" (Phase 4): the payload is the topic. Runs on the I/O strand.
+  static void subscription(const std::shared_ptr<Session>& session, const Frame& frame, bool reply_wanted) {
+    const std::string topic(frame.payload.begin(), frame.payload.end());
+    std::string error;
+    int status = ICP_OK;
+    if (!session->events) {
+      status = ICP_ERR_STATE;
+      error = "'" + frame.method + "': this client did not announce events in its handshake";
+    } else if (error = check_topic(topic); !error.empty()) {
+      status = ICP_ERR_INVALID_ARG;
+    } else if (frame.method == kSubscribeMethod) {
+      session->subscribe(topic);
+    } else {
+      session->unsubscribe(topic);
+    }
+    if (!reply_wanted) return;
+    if (status != ICP_OK) return send_error(session, frame.request_id, status, std::move(error));
+    Frame done;
+    done.type = FrameType::Response;
+    done.request_id = frame.request_id;
+    session->send(done);
+  }
+
   // Runs on the connection's I/O strand.
   void dispatch(const std::shared_ptr<Session>& session, Frame&& frame) {
     if (frame.type == FrameType::Cancel) return cancel_request(session.get(), frame.request_id);
     const bool reply_wanted =
         frame.type == FrameType::Request && !(frame.flags & protocol::FrameFlags::NoReply);
+    if (frame.method == kSubscribeMethod || frame.method == kUnsubscribeMethod)
+      return subscription(session, frame, reply_wanted);
     objects->seen(session);
     std::shared_ptr<const Method> method;
     std::shared_ptr<ObjectCall> object_call;   // kept by the job: the object outlives its call
@@ -447,7 +475,10 @@ void Server::start(int worker_threads) {
     throw TransportError(ICP_ERR_STATE, state_ == State::Running ? "server is already started" : "server is stopped");
 
   core_->pool = std::make_unique<WorkerPool>(worker_threads, "icp-worker");
-  core_->transport = transport::Server::create(endpoint_, transport::ServerOptions{options_.auth_token}, runtime_);
+  transport::ServerOptions transport_options;
+  transport_options.auth_token = options_.auth_token;
+  transport_options.pipe_access = pipe_access_;
+  core_->transport = transport::Server::create(endpoint_, std::move(transport_options), runtime_);
   try {
     std::weak_ptr<Core> weak = core_;
     core_->transport->start(
@@ -485,6 +516,20 @@ void Server::stop() {
 
 bool Server::revoke(std::uint64_t id) { return core_->objects->remove(id); }
 void Server::set_object_grace(std::chrono::milliseconds grace) { core_->objects->set_grace(grace); }
+
+void Server::set_pipe_access(const std::string& accounts) {
+  if (endpoint_.kind != transport::Endpoint::Kind::Pipe)
+    throw TransportError(ICP_ERR_INVALID_ARG, "pipe access applies to pipe:// servers only");
+#ifdef _WIN32
+  std::string resolved = transport::resolve_pipe_access(accounts);
+  std::lock_guard lock(mutex_);
+  if (state_ != State::Created) throw TransportError(ICP_ERR_STATE, "set the pipe access before starting the server");
+  pipe_access_ = std::move(resolved);
+#else
+  (void)accounts;
+  throw TransportError(ICP_ERR_INVALID_ARG, "pipes are available on Windows only");
+#endif
+}
 std::size_t Server::object_count() const { return core_->objects->count(); }
 
 std::uint64_t export_object(icp_reply& reply, void* object, icp_object_handler handler, icp_object_free on_free) {
@@ -504,6 +549,48 @@ bool Server::in_handler_thread() const {
 }
 
 std::uint64_t Server::dropped_notifications() const { return core_->dropped.load(); }
+
+std::string check_topic(std::string_view topic) {
+  if (topic.empty()) return "a topic must not be empty";
+  if (topic.size() > 255) return "topic is longer than 255 bytes";
+  if (topic.find('\0') != std::string_view::npos) return "topic contains a NUL character";
+  return {};
+}
+
+std::size_t Server::publish(const std::string& topic, std::span<const std::uint8_t> data) {
+  if (auto error = check_topic(topic); !error.empty()) throw TransportError(ICP_ERR_INVALID_ARG, error);
+  std::shared_ptr<transport::Server> transport;
+  {
+    std::lock_guard lock(mutex_);
+    if (state_ != State::Running) throw TransportError(ICP_ERR_STATE, "the server is not running");
+    transport = core_->transport;
+  }
+  Frame event;
+  event.type = FrameType::Event;
+  event.method = topic;
+  event.payload.assign(data.begin(), data.end());
+  const auto bytes = std::make_shared<const std::vector<std::uint8_t>>(protocol::encode(event));
+  const Session::EventLimits limits{options_.max_queued_events, options_.max_queued_event_bytes};
+  std::size_t queued = 0;
+  for (const auto& session : transport->sessions()) {
+    if (!session->authenticated || !session->events || !session->subscribed(topic)) continue;
+    session->send_event(topic, bytes, limits);
+    ++queued;
+  }
+  return queued;
+}
+
+std::uint64_t Server::dropped_events() const {
+  std::shared_ptr<transport::Server> transport;
+  {
+    std::lock_guard lock(mutex_);
+    transport = core_->transport;
+  }
+  std::uint64_t n = 0;
+  if (transport)
+    for (const auto& session : transport->sessions()) n += session->dropped_events();
+  return n;
+}
 
 bool Server::is_running() const {
   std::lock_guard lock(mutex_);

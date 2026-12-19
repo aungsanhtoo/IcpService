@@ -1,4 +1,4 @@
-using System.Runtime.InteropServices;
+﻿using System.Runtime.InteropServices;
 
 namespace IcpService;
 
@@ -124,6 +124,17 @@ public sealed class IcpServer : IDisposable
     /// lease; later calls fail with <see cref="IcpStatus.NotFound"/>.</summary>
     public void Revoke(ulong id) => IcpException.Check(Native.icp_server_revoke(_handle, id));
 
+    /// <summary>Before <see cref="Start"/>, for a <c>pipe://</c> server: also admits these accounts
+    /// as clients (<c>@"BUILTIN\Users;CONTOSO\svc-icp"</c>), besides the server's own user and
+    /// SYSTEM. They cannot create instances of the pipe, so they cannot pose as the server. A
+    /// string starting with <c>"D:"</c> is a complete DACL (SDDL) that replaces the default.
+    /// Null or empty: the default again.</summary>
+    /// <exception cref="IcpException"><see cref="IcpStatus.InvalidArgument"/> for an unknown
+    /// account, invalid SDDL, a <c>tcp://</c> server or off Windows; <see cref="IcpStatus.State"/>
+    /// once started.</exception>
+    public void SetPipeAccess(string? accounts) =>
+        IcpException.Check(Native.icp_server_set_pipe_access(_handle, accounts));
+
     /// <summary>How long a client's objects outlive its last connection (default 10 s).</summary>
     public TimeSpan ObjectGrace
     {
@@ -132,6 +143,22 @@ public sealed class IcpServer : IDisposable
 
     /// <summary>The number of objects the server holds (for leak checks).</summary>
     public int ObjectCount => Native.icp_server_object_count(_handle);
+
+    /// <summary>Events (Phase 4): sends <paramref name="value"/> to every client subscribed to
+    /// <paramref name="topic"/> (<see cref="IcpClient.Subscribe{T}(string, Action{T}, Action{Exception}?)"/>):
+    /// <c>server.Publish("temp", 21.5)</c>. Never waits for subscribers; a slow one loses its
+    /// oldest events and is told how many.</summary>
+    /// <exception cref="IcpException"><see cref="IcpStatus.State"/> if the server is not running,
+    /// <see cref="IcpStatus.InvalidArgument"/> for a bad topic.</exception>
+    public void Publish<T>(string topic, T value) => PublishRaw(topic, Codec.PackValue(value));
+
+    /// <summary><see cref="Publish{T}"/> with the event's bytes, for your own serialization.</summary>
+    public unsafe void PublishRaw(string topic, ReadOnlySpan<byte> data)
+    {
+        ArgumentNullException.ThrowIfNull(topic);
+        fixed (byte* p = data)
+            IcpException.Check(Native.icp_server_publish(_handle, topic, p, (nuint)data.Length));
+    }
 
     /// <summary>Stops the server if needed and releases it. Allowed inside one of its own
     /// handlers: the release then completes after that handler returns.</summary>

@@ -42,6 +42,27 @@ class ServerClientTest(unittest.TestCase):
         with start_echo(endpoint), Client(endpoint) as client:
             self.assertEqual(client.call_raw("Echo", b"pipe"), b"pipe")
 
+    def test_pipe_access(self):
+        with Server("tcp://127.0.0.1:0") as tcp:
+            with self.assertRaises(IcpError) as ctx:
+                tcp.set_pipe_access("Users")
+            self.assertEqual(ctx.exception.status, Status.INVALID_ARG)
+        if sys.platform != "win32":
+            return
+        endpoint = f"pipe://IcpService.PyTests.{os.getpid()}.{uuid.uuid4().hex}"
+        with Server(endpoint) as server:
+            with self.assertRaises(IcpError) as ctx:
+                server.set_pipe_access("NoSuchAccount.IcpService.Test")
+            self.assertEqual(ctx.exception.status, Status.INVALID_ARG)
+            server.set_pipe_access(r"BUILTIN\Users")
+            server.register_raw("Echo", lambda req: req)
+            server.start()
+            with self.assertRaises(IcpError) as ctx:
+                server.set_pipe_access(None)
+            self.assertEqual(ctx.exception.status, Status.STATE)
+            with Client(endpoint) as client:
+                self.assertEqual(client.call_raw("Echo", b"pipe"), b"pipe")
+
     def test_endpoint_is_none_before_start(self):
         with Server("tcp://127.0.0.1:0") as server:
             self.assertIsNone(server.endpoint)

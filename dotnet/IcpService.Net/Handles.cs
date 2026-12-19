@@ -75,13 +75,37 @@ internal sealed class ServerHandle : SafeHandle
 /// <summary>Owns an <c>icp_client*</c>.</summary>
 internal sealed class ClientHandle : SafeHandle
 {
+    private readonly List<GCHandle> _subscriptions = [];
+
     public ClientHandle() : base(0, ownsHandle: true) { }
 
     public override bool IsInvalid => handle == 0;
 
+    /// <summary>Pins an event callback while the client may call it; the result is the
+    /// <c>user_data</c> for <c>icp_client_subscribe</c>.</summary>
+    internal GCHandle Pin(object callback)
+    {
+        var gc = GCHandle.Alloc(callback);
+        lock (_subscriptions) _subscriptions.Add(gc);
+        return gc;
+    }
+
+    /// <summary>Frees a pinned callback, unless the client's release already did.</summary>
+    internal void Unpin(GCHandle gc)
+    {
+        lock (_subscriptions)
+            if (!_subscriptions.Remove(gc)) return;
+        gc.Free();
+    }
+
     protected override bool ReleaseHandle()
     {
-        Native.icp_client_destroy(handle);
+        Native.icp_client_destroy(handle);   // no event callback runs after it
+        lock (_subscriptions)
+        {
+            foreach (var gc in _subscriptions) gc.Free();
+            _subscriptions.Clear();
+        }
         return true;
     }
 }

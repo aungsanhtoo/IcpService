@@ -91,6 +91,16 @@ internal static class Codec
         return buffer.WrittenSpan.ToArray();
     }
 
+    /// <summary>One value, for an event.</summary>
+    internal static byte[] PackValue<T>(T value)
+    {
+        var buffer = new ArrayBufferWriter<byte>(64);
+        var writer = new MessagePackWriter(buffer);
+        Write(ref writer, value?.GetType() ?? typeof(T), value);
+        writer.Flush();
+        return buffer.WrittenSpan.ToArray();
+    }
+
     /// <summary>The result of a dynamic call; references in it call <paramref name="source"/>.</summary>
     internal static T Unpack<T>(byte[] reply, string method, RefSource? source = null) =>
         (T)Unpack(typeof(T), reply, method, source)!;

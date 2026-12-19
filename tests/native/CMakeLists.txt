@@ -1,4 +1,4 @@
-find_package(GTest CONFIG REQUIRED)
+﻿find_package(GTest CONFIG REQUIRED)
 
 add_executable(icp_native_tests
   test_version.cpp
@@ -17,6 +17,7 @@ add_executable(icp_native_tests
   test_chain.cpp
   test_cancel.cpp
   test_objects.cpp
+  test_events.cpp
   test_header_c.c
   crash_handler_win.cpp
 )

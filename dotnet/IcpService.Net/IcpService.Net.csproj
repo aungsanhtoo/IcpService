@@ -7,9 +7,26 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <Version>1.0.0-rc.1</Version>
+    <Version>1.0.0</Version>
     <Description>C# binding (P/Invoke) for icpservice.dll: call C#, C++ and Python functions across processes.</Description>
+    <PackageId>IcpService.Net</PackageId>
+    <Authors>IcpService</Authors>
+    <PackageTags>ipc;rpc;interop;msgpack</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
   </PropertyGroup>
+
+  <!-- Packages (Phase 4, task 3): dotnet pack -p:IcpNativeWinX64=<icpservice.dll>
+       -p:IcpNativeLinuxX64=<libicpservice.so> puts the native library where .NET loads it
+       from (runtimes/<rid>/native). CI builds both and packs them together. -->
+  <ItemGroup>
+    <None Include="../../README.md" Pack="true" PackagePath="/" Visible="false" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(IcpNativeWinX64)' != ''">
+    <None Include="$(IcpNativeWinX64)" Pack="true" PackagePath="runtimes/win-x64/native/" Visible="false" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(IcpNativeLinuxX64)' != ''">
+    <None Include="$(IcpNativeLinuxX64)" Pack="true" PackagePath="runtimes/linux-x64/native/" Visible="false" />
+  </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="MessagePack" Version="3.1.12" />

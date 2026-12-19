@@ -17,7 +17,9 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace icp::transport {
@@ -91,7 +93,19 @@ struct ServerOptions {
   // faster than the handlers run cannot make the server's memory grow without bound.
   std::size_t max_queued = 10000;
   std::size_t max_queued_bytes = 256u * 1024 * 1024;
+
+  // Events waiting to be written to one connection, at most (Phase 4; see Session).
+  std::size_t max_queued_events = 1000;
+  std::size_t max_queued_event_bytes = 16u * 1024 * 1024;
 };
+
+// Topics of events: like method names, 1 to 255 bytes without NUL. Returns "" if valid,
+// else why not.
+std::string check_topic(std::string_view topic);
+
+// The reserved methods a client subscribes and unsubscribes with; the payload is the topic.
+inline constexpr std::string_view kSubscribeMethod = "#sub";
+inline constexpr std::string_view kUnsubscribeMethod = "#unsub";
 
 class Server {
  public:
@@ -128,6 +142,18 @@ class Server {
   // One-way requests dropped because the queue was full (for tests and diagnostics).
   std::uint64_t dropped_notifications() const;
 
+  // Events (Phase 4): sends 'data' to every connection subscribed to 'topic'. Never
+  // blocks. Returns the number of connections it was queued for. ICP_ERR_INVALID_ARG for
+  // a bad topic or data larger than the payload limit, ICP_ERR_STATE when not running.
+  std::size_t publish(const std::string& topic, std::span<const std::uint8_t> data);
+  // Events dropped for slow subscribers, on connections open now (for tests and diagnostics).
+  std::uint64_t dropped_events() const;
+
+  // Phase 4: admit more accounts to a pipe:// server (see icp_server_set_pipe_access).
+  // Throws TransportError: ICP_ERR_STATE once started; ICP_ERR_INVALID_ARG for a tcp://
+  // server, off Windows, or an unknown account or invalid SDDL.
+  void set_pipe_access(const std::string& accounts);
+
   // Remote objects (Phase 3, task 6): see objects.hpp.
   bool revoke(std::uint64_t id);   // false: no such object
   void set_object_grace(std::chrono::milliseconds grace);
@@ -138,6 +164,7 @@ class Server {
 
   transport::Endpoint endpoint_;
   ServerOptions options_;
+  std::string pipe_access_;   // resolved (transport::resolve_pipe_access)
   std::shared_ptr<transport::IoRuntime> runtime_;
   std::shared_ptr<Core> core_;   // shared with the transport callbacks
   std::string endpoint_text_;

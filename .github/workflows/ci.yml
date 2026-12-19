@@ -47,6 +47,23 @@ jobs:
         if: failure()
         run: python tools/ci_failures.py build
 
+      # Packages (Phase 4, task 3): the C++ ZIP and the wheel; NuGet is packed in 'packages'.
+      - name: Package
+        shell: pwsh
+        run: |
+          cmake --install build --config Release --prefix build/stage
+          # CMake's cpack, not Chocolatey's (also on the runner's PATH).
+          $cpack = Join-Path (Split-Path (Get-Command cmake).Source) cpack.exe
+          Push-Location build; & $cpack -C Release; if ($LASTEXITCODE) { exit $LASTEXITCODE }; Pop-Location
+          python tools/package_wheel.py --library build/stage/bin/icpservice.dll --out build/packages
+          Copy-Item build/stage/bin/icpservice.dll build/packages/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-win-x64
+          path: build/packages/*
+          if-no-files-found: error
+
   # Linux: the same build and tests (pipe:// is Windows only until the AF_UNIX transport of
   # Phase 6), plus the native tests under AddressSanitizer and UndefinedBehaviorSanitizer.
   linux-x64:
@@ -93,3 +110,107 @@ jobs:
       - name: Report failed tests
         if: failure()
         run: python tools/ci_failures.py build-${{ matrix.configure == 'linux-x64' && 'linux' || 'linux-asan' }}
+
+      - name: Package
+        if: matrix.preset == 'linux-release'
+        run: |
+          cmake --install build-linux --config Release --prefix build-linux/stage
+          (cd build-linux && cpack -C Release)
+          python tools/package_wheel.py --library build-linux/stage/lib/libicpservice.so --out build-linux/packages
+          cp build-linux/stage/lib/libicpservice.so build-linux/packages/
+
+      - uses: actions/upload-artifact@v4
+        if: matrix.preset == 'linux-release'
+        with:
+          name: packages-linux-x64
+          path: build-linux/packages/*
+          if-no-files-found: error
+
+  # The NuGet package carries both native libraries, so it is packed once both are built.
+  packages:
+    needs: [windows-x64, linux-x64]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "10.0.x"
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: packages-*
+          path: native
+
+      - name: Pack NuGet
+        run: |
+          dotnet pack dotnet/IcpService.Net -c Release -o packages --nologo \
+            -p:IcpNativeWinX64=$PWD/native/packages-win-x64/icpservice.dll \
+            -p:IcpNativeLinuxX64=$PWD/native/packages-linux-x64/libicpservice.so
+          cp native/packages-*/*.whl native/packages-*/*.zip native/packages-*/*.tar.gz packages/
+          unzip -l packages/*.nupkg | grep -E "runtimes/(win|linux)-x64/native/"
+          ls -l packages
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: packages/*
+          if-no-files-found: error
+
+  # Each package used as a user would: installed into a clean folder, then a small program
+  # starts a server, calls it and receives an event (tests/packages).
+  package-check:
+    name: package-check (${{ matrix.os }})
+    needs: packages
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "10.0.x"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: ${{ runner.temp }}/packages
+
+      - name: Python wheel
+        run: |
+          cd "$RUNNER_TEMP"
+          python -m venv venv
+          if [ "$RUNNER_OS" = Windows ]; then PY=venv/Scripts/python; WHL=packages/*win_amd64.whl; else PY=venv/bin/python; WHL=packages/*linux_x86_64.whl; fi
+          $PY -m pip install --disable-pip-version-check $WHL
+          cp "$GITHUB_WORKSPACE/tests/packages/python/check.py" .
+          $PY -I check.py
+
+      - name: NuGet
+        run: |
+          VERSION=$(ls "$RUNNER_TEMP"/packages/IcpService.Net.*.nupkg | sed -E 's/.*IcpService\.Net\.(.*)\.nupkg/\1/')
+          cp -r tests/packages/dotnet "$RUNNER_TEMP/dotnet_check"
+          dotnet run --project "$RUNNER_TEMP/dotnet_check" -c Release \
+            -p:IcpPackageSource="$RUNNER_TEMP/packages" -p:IcpPackageVersion=$VERSION
+
+      - name: C++ package
+        run: |
+          cd "$RUNNER_TEMP"
+          if [ "$RUNNER_OS" = Windows ]; then
+            python -m zipfile -e packages/IcpService-*-win-x64.zip cpp; EXE=cpp_build/Release/package_check.exe   # no unzip in Git Bash
+          else
+            mkdir cpp && tar -xzf packages/IcpService-*-linux-x64.tar.gz -C cpp; EXE=cpp_build/package_check
+          fi
+          PKG=$(ls -d "$RUNNER_TEMP"/cpp/IcpService-*)
+          cmake -S "$GITHUB_WORKSPACE/tests/packages/cpp" -B cpp_build -DCMAKE_PREFIX_PATH="$PKG" -DCMAKE_BUILD_TYPE=Release
+          cmake --build cpp_build --config Release
+          ./$EXE

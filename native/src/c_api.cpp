@@ -14,6 +14,7 @@
 #include "rpc/connection_pool.hpp"
 #include "rpc/server.hpp"
 #include "rpc/signature.hpp"
+#include "rpc/subscriptions.hpp"
 #include "rpc/worker_pool.hpp"
 #include "transport/client.hpp"
 #include "transport/endpoint.hpp"
@@ -69,6 +70,9 @@ struct icp_client {
     icp::transport::Endpoint endpoint;
     icp::rpc::ConnectionPool pool;
     std::atomic<bool> destroyed{false};
+    // Events (Phase 4): made by the first icp_client_subscribe.
+    std::mutex subscriptions_mutex;
+    std::shared_ptr<icp::rpc::Subscriptions> subscriptions;
   };
   std::shared_ptr<State> state;
   std::chrono::milliseconds connect_timeout{0};   // for reconnecting in icp_client_notify
@@ -448,6 +452,12 @@ ICP_API void icp_client_destroy(icp_client* client) {
   if (!client) return;
   try {
     client->state->destroyed = true;
+    std::shared_ptr<icp::rpc::Subscriptions> subscriptions;
+    {
+      std::lock_guard lock(client->state->subscriptions_mutex);
+      subscriptions = client->state->subscriptions;
+    }
+    if (subscriptions) subscriptions->stop();   // no callback runs after this
     client->state->pool.close_all();
   } catch (...) {
   }
@@ -743,6 +753,67 @@ ICP_API int icp_server_object_count(const icp_server* server) {
   } catch (...) {
     return -1;
   }
+}
+
+// ---- pipe access ------------------------------------------------------------
+
+ICP_API int icp_server_set_pipe_access(icp_server* server, const char* accounts) {
+  return guarded([&] {
+    if (!server) return fail(ICP_ERR_INVALID_ARG, "icp_server_set_pipe_access: server is NULL");
+    server->impl.set_pipe_access(accounts ? accounts : "");
+    return int{ICP_OK};
+  });
+}
+
+// ---- events -----------------------------------------------------------------
+
+ICP_API int icp_server_publish(icp_server* server, const char* topic, const uint8_t* data, size_t len) {
+  return guarded([&] {
+    if (!server) return fail(ICP_ERR_INVALID_ARG, "icp_server_publish: server is NULL");
+    if (!topic) return fail(ICP_ERR_INVALID_ARG, "icp_server_publish: topic is NULL");
+    if (!data && len) return fail(ICP_ERR_INVALID_ARG, "icp_server_publish: data is NULL");
+    server->impl.publish(topic, {data, len});
+    return int{ICP_OK};
+  });
+}
+
+ICP_API int icp_client_subscribe(icp_client* client, const char* topic, icp_event_cb callback, void* user_data) {
+  return guarded([&] {
+    if (!client) return fail(ICP_ERR_INVALID_ARG, "icp_client_subscribe: client is NULL");
+    if (!topic) return fail(ICP_ERR_INVALID_ARG, "icp_client_subscribe: topic is NULL");
+    if (!callback) return fail(ICP_ERR_INVALID_ARG, "icp_client_subscribe: callback is NULL");
+    auto& state = *client->state;
+    std::shared_ptr<icp::rpc::Subscriptions> subscriptions;
+    {
+      std::lock_guard lock(state.subscriptions_mutex);
+      if (!state.subscriptions) {
+        const auto timeout = client->connect_timeout.count() > 0 ? client->connect_timeout : std::chrono::milliseconds(5000);
+        // The event thread keeps the state (and its pool) alive until it ends.
+        state.subscriptions = std::make_shared<icp::rpc::Subscriptions>(state.endpoint, state.pool, timeout, client->state);
+      }
+      subscriptions = state.subscriptions;
+    }
+    subscriptions->subscribe(topic, [callback, user_data](const std::string& t, std::span<const std::uint8_t> data,
+                                                          std::uint64_t dropped) {
+      callback(t.c_str(), data.data(), data.size(), dropped, user_data);
+    });
+    return int{ICP_OK};
+  });
+}
+
+ICP_API int icp_client_unsubscribe(icp_client* client, const char* topic) {
+  return guarded([&] {
+    if (!client) return fail(ICP_ERR_INVALID_ARG, "icp_client_unsubscribe: client is NULL");
+    if (!topic) return fail(ICP_ERR_INVALID_ARG, "icp_client_unsubscribe: topic is NULL");
+    std::shared_ptr<icp::rpc::Subscriptions> subscriptions;
+    {
+      std::lock_guard lock(client->state->subscriptions_mutex);
+      subscriptions = client->state->subscriptions;
+    }
+    if (!subscriptions) return fail(ICP_ERR_NOT_FOUND, std::string("not subscribed to '") + topic + "'");
+    subscriptions->unsubscribe(topic);
+    return int{ICP_OK};
+  });
 }
 
 }  // extern "C"

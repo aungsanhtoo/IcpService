@@ -1,4 +1,4 @@
-"""ctypes declarations of icpservice.h: all 41 functions. Internal to the binding."""
+"""ctypes declarations of icpservice.h: all 45 functions. Internal to the binding."""
 
 from __future__ import annotations
 
@@ -62,6 +62,8 @@ CANCEL_CB = ctypes.CFUNCTYPE(None, c_int, c_void_p)
 OBJECT_HANDLER = ctypes.CFUNCTYPE(c_int, c_void_p, c_char_p, POINTER(c_uint8), c_size_t, c_void_p)
 # void (*icp_object_free)(void* object)
 OBJECT_FREE = ctypes.CFUNCTYPE(None, c_void_p)
+# void (*icp_event_cb)(const char* topic, const uint8_t* data, size_t len, uint64_t dropped, void* user_data)
+EVENT_CB = ctypes.CFUNCTYPE(None, c_char_p, POINTER(c_uint8), c_size_t, c_uint64, c_void_p)
 
 _SIGNATURES = {
     # basics
@@ -109,6 +111,12 @@ _SIGNATURES = {
     "icp_server_revoke": ([c_void_p, c_uint64], c_int),
     "icp_server_set_object_grace": ([c_void_p, c_int], c_int),
     "icp_server_object_count": ([c_void_p], c_int),
+    # events
+    "icp_server_publish": ([c_void_p, c_char_p, c_char_p, c_size_t], c_int),
+    "icp_client_subscribe": ([c_void_p, c_char_p, EVENT_CB, c_void_p], c_int),
+    "icp_client_unsubscribe": ([c_void_p, c_char_p], c_int),
+    # pipe access
+    "icp_server_set_pipe_access": ([c_void_p, c_char_p], c_int),
     # typed methods
     "icp_method_signature": ([POINTER(MethodDesc), POINTER(c_uint64)], c_int),
     "icp_server_register_typed": ([c_void_p, POINTER(MethodDesc), HANDLER, c_void_p], c_int),

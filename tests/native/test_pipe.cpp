@@ -2,6 +2,7 @@
 
 #ifdef _WIN32
 
+#include "icpservice.h"
 #include "transport/client.hpp"
 #include "transport/pipe.hpp"
 #include "transport/server.hpp"
@@ -20,6 +21,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <future>
@@ -190,6 +192,81 @@ TEST(Pipe, OnlyTheCurrentUserAndSystemHaveAccess) {
   EXPECT_EQ(sddl.find(L";;;AN)"), std::wstring::npos);   // not Anonymous
 }
 
+// The DACL of a running pipe as SDDL, and its number of ACEs.
+std::pair<std::string, int> dacl_of(const Endpoint& ep) {
+  HANDLE h = CreateFileW(pipe_path(ep.pipe_name).c_str(), GENERIC_READ | READ_CONTROL, 0, nullptr, OPEN_EXISTING, 0,
+                         nullptr);
+  if (h == INVALID_HANDLE_VALUE) return {"open failed: " + std::to_string(GetLastError()), -1};
+  PACL dacl = nullptr;
+  PSECURITY_DESCRIPTOR sd = nullptr;
+  GetSecurityInfo(h, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl, nullptr, &sd);
+  LPWSTR text = nullptr;
+  ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &text, nullptr);
+  std::string ascii;   // SDDL is ASCII
+  for (const wchar_t* c = text; c && *c; ++c) ascii.push_back(static_cast<char>(*c));
+  const int count = dacl ? dacl->AceCount : 0;
+  LocalFree(text);
+  LocalFree(sd);
+  CloseHandle(h);
+  return {ascii, count};
+}
+
+std::string lower(std::string text) {
+  for (auto& c : text) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return text;
+}
+
+// Phase 4, task 2: icp_server_set_pipe_access.
+TEST(PipeAccess, ListedAccountsAreClientsOnly) {
+  const auto ep = unique_pipe();
+  ServerOptions options;
+  options.pipe_access = resolve_pipe_access(" BUILTIN\\Users ; S-1-5-32-544;");   // a name and a SID
+  auto server = echo_server(ep, options);
+  const auto [sddl, aces] = dacl_of(ep);
+  EXPECT_EQ(aces, 4) << sddl;
+  EXPECT_NE(sddl.find("D:P"), std::string::npos) << sddl;
+  EXPECT_NE(lower(sddl).find("(a;;0x12019b;;;bu)"), std::string::npos) << sddl;   // Users: client rights
+  EXPECT_NE(lower(sddl).find("(a;;0x12019b;;;ba)"), std::string::npos) << sddl;   // Administrators
+  EXPECT_EQ(sddl.find(";;;WD)"), std::string::npos) << sddl;
+  // The client rights lack FILE_CREATE_PIPE_INSTANCE (FILE_APPEND_DATA).
+  EXPECT_EQ(kPipeClientAccess & FILE_CREATE_PIPE_INSTANCE, 0u);
+  EXPECT_EQ(kPipeClientAccess | FILE_CREATE_PIPE_INSTANCE, static_cast<unsigned long>(FILE_GENERIC_READ | FILE_GENERIC_WRITE));
+  auto client = connect(ep);   // the server's own user still connects
+  EXPECT_EQ(client->call("Echo", Bytes{7}, 2s).payload, Bytes{7});
+}
+
+TEST(PipeAccess, CompleteDaclReplacesTheDefault) {
+  const auto ep = unique_pipe();
+  ServerOptions options;
+  options.pipe_access = resolve_pipe_access("D:P(A;;GA;;;SY)(A;;GA;;;OW)(A;;0x12019b;;;IU)");
+  auto server = echo_server(ep, options);
+  const auto [sddl, aces] = dacl_of(ep);   // OW (owner rights) lets this process read it back
+  EXPECT_EQ(aces, 3) << sddl;
+  EXPECT_NE(lower(sddl).find(";;;iu)"), std::string::npos) << sddl;   // interactive users
+}
+
+TEST(PipeAccess, Errors) {
+  EXPECT_EQ(status_of([] { resolve_pipe_access("NoSuchAccount.IcpService.Test"); }), ICP_ERR_INVALID_ARG);
+  EXPECT_EQ(status_of([] { resolve_pipe_access("D:(nonsense"); }), ICP_ERR_INVALID_ARG);
+  EXPECT_EQ(resolve_pipe_access("  ; "), "");
+
+  const std::string pipe = "pipe://" + unique_pipe().pipe_name;
+  icp_server* server = nullptr;
+  ASSERT_EQ(icp_server_create(pipe.c_str(), nullptr, &server), ICP_OK);
+  EXPECT_EQ(icp_server_set_pipe_access(server, "NoSuchAccount.IcpService.Test"), ICP_ERR_INVALID_ARG);
+  EXPECT_NE(std::string(icp_last_error()).find("NoSuchAccount"), std::string::npos) << icp_last_error();
+  EXPECT_EQ(icp_server_set_pipe_access(server, "BUILTIN\\Users"), ICP_OK);
+  EXPECT_EQ(icp_server_set_pipe_access(server, nullptr), ICP_OK);   // back to the default
+  ASSERT_EQ(icp_server_start(server, 1), ICP_OK);
+  EXPECT_EQ(icp_server_set_pipe_access(server, "BUILTIN\\Users"), ICP_ERR_STATE);
+  icp_server_destroy(server);
+
+  ASSERT_EQ(icp_server_create("tcp://127.0.0.1:0", nullptr, &server), ICP_OK);
+  EXPECT_EQ(icp_server_set_pipe_access(server, "BUILTIN\\Users"), ICP_ERR_INVALID_ARG);
+  icp_server_destroy(server);
+  EXPECT_EQ(icp_server_set_pipe_access(nullptr, ""), ICP_ERR_INVALID_ARG);
+}
+
 TEST(Pipe, TokenIsChecked) {
   const auto ep = unique_pipe();
   auto server = echo_server(ep, ServerOptions{"secret"});
@@ -283,6 +360,13 @@ TEST(Pipe, RefusedOutsideWindows) {
   EXPECT_EQ(icp_client_connect("pipe://IcpService.Test", nullptr, 1000, &client), ICP_ERR_INVALID_ARG);
   EXPECT_EQ(client, nullptr);
   EXPECT_NE(std::string(icp_last_error()).find("only available on Windows"), std::string::npos) << icp_last_error();
+}
+
+TEST(PipeAccess, RefusedForTcpServers) {
+  icp_server* server = nullptr;
+  ASSERT_EQ(icp_server_create("tcp://127.0.0.1:0", nullptr, &server), ICP_OK);
+  EXPECT_EQ(icp_server_set_pipe_access(server, "users"), ICP_ERR_INVALID_ARG);
+  icp_server_destroy(server);
 }
 
 #endif  // _WIN32
