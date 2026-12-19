@@ -2,6 +2,8 @@
 
 #include "rpc/connection_pool.hpp"
 
+#include "rpc/call_context.hpp"
+
 #include <algorithm>
 #include <vector>
 
@@ -13,7 +15,11 @@ using transport::Client;
 using transport::TransportError;
 
 ConnectionPool::ConnectionPool(transport::ClientOptions options, std::shared_ptr<transport::IoRuntime> runtime)
-    : options_(std::move(options)), runtime_(runtime ? std::move(runtime) : transport::IoRuntime::shared()) {}
+    : options_(std::move(options)), runtime_(runtime ? std::move(runtime) : transport::IoRuntime::shared()) {
+  // One client identity for every connection of the pool, also after reconnects: servers
+  // keep the objects leased to it while it reconnects.
+  if (!options_.client_id) options_.client_id = random_id();
+}
 
 ConnectionPool::~ConnectionPool() { close_all(); }
 
@@ -33,8 +39,23 @@ std::shared_ptr<Client> ConnectionPool::get(const transport::Endpoint& peer, std
   return slot->client;
 }
 
+std::shared_ptr<Client> ConnectionPool::try_get(const transport::Endpoint& peer) {
+  std::shared_ptr<Slot> slot;
+  {
+    std::lock_guard lock(mutex_);
+    const auto it = slots_.find(peer.to_string());
+    if (it == slots_.end()) return nullptr;
+    slot = it->second;
+  }
+  std::unique_lock lock(slot->mutex, std::try_to_lock);
+  if (lock.owns_lock() && slot->client && slot->client->is_open()) return slot->client;
+  return nullptr;
+}
+
 CallResult ConnectionPool::call(const transport::Endpoint& peer, std::string_view method,
-                                std::span<const std::uint8_t> request, std::chrono::milliseconds timeout) {
+                                std::span<const std::uint8_t> request, std::chrono::milliseconds timeout,
+                                std::optional<protocol::Context> context,
+                                std::shared_ptr<transport::CancelTarget> cancel) {
   try {
     const auto start = Clock::now();
     std::shared_ptr<Client> client = get(peer, timeout);
@@ -42,12 +63,13 @@ CallResult ConnectionPool::call(const transport::Endpoint& peer, std::string_vie
       // One timeout for connect and call together.
       const auto used = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start);
       timeout = std::max(timeout - used, std::chrono::milliseconds(0));
+      if (context) context->dl_ms = timeout.count();
     }
-    return client->call(method, request, timeout);
+    return client->call(method, request, timeout, context, std::move(cancel));
   } catch (const TransportError& ex) {
-    return CallResult{ex.status(), {}, ex.what()};
+    return CallResult{ex.status(), {}, ex.what(), {}, {}};
   } catch (const std::exception& ex) {
-    return CallResult{ICP_ERR_INTERNAL, {}, ex.what()};
+    return CallResult{ICP_ERR_INTERNAL, {}, ex.what(), {}, {}};
   }
 }
 

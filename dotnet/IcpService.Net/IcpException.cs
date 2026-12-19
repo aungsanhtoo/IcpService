@@ -13,6 +13,7 @@ public enum IcpStatus
     Auth = 7,
     State = 8,
     Busy = 9,
+    Cancelled = 10,
     Internal = 99,
 }
 

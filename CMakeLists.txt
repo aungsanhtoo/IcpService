@@ -1,6 +1,11 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(IcpService VERSION 0.1.0 LANGUAGES C CXX)
+project(IcpService VERSION 1.0.0 LANGUAGES C CXX)
+
+# The version the library reports (icp_version): PROJECT_VERSION plus a pre-release suffix.
+# v1.0-rc: the C API is frozen; functions are only appended from now on.
+set(ICP_VERSION_SUFFIX "-rc.1")
+set(ICP_VERSION "${PROJECT_VERSION}${ICP_VERSION_SUFFIX}")
 
 # C is used only to check that icpservice.h compiles as plain C.
 set(CMAKE_C_STANDARD 11)
@@ -72,6 +77,8 @@ add_library(icp_core STATIC
   native/src/rpc/worker_pool.cpp
   native/src/rpc/server.cpp
   native/src/rpc/connection_pool.cpp
+  native/src/rpc/call_context.cpp
+  native/src/rpc/objects.cpp
 )
 target_include_directories(icp_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/native/src
@@ -90,7 +97,7 @@ target_include_directories(icpservice PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/native/include>
 )
 target_compile_definitions(icpservice PRIVATE
-  ICP_BUILD ICP_VERSION_STRING="${PROJECT_VERSION}" ${ICP_ASIO_DEFINITIONS}
+  ICP_BUILD ICP_VERSION_STRING="${ICP_VERSION}" ${ICP_ASIO_DEFINITIONS}
 )
 target_link_libraries(icpservice PRIVATE icp_core)
 # icp.hpp, the header-only C++ wrapper, packs values with msgpack-cxx (header-only).
@@ -102,6 +109,7 @@ endif()
 
 # ---- samples ---------------------------------------------------------------
 if(ICP_BUILD_SAMPLES)
+  add_subdirectory(samples/cpp/inspect)   # process D of the Inspect demo (no generated code)
   if(Python3_FOUND)
     add_subdirectory(samples/cpp/measure)
   else()
@@ -133,7 +141,7 @@ if(ICP_BUILD_TESTS)
       COMMAND ${Python3_EXECUTABLE} -I -m unittest discover -s tests -t . -v
       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/python)
     set_tests_properties(python.binding PROPERTIES ENVIRONMENT
-      "ICPSERVICE_DLL=$<TARGET_FILE:icpservice>;ICP_EXPECTED_VERSION=${PROJECT_VERSION}")
+      "ICPSERVICE_DLL=$<TARGET_FILE:icpservice>;ICP_EXPECTED_VERSION=${ICP_VERSION}")
     # The committed Python sample code must match its definition file.
     add_test(NAME tools.icpgen.samples
       COMMAND ${Python3_EXECUTABLE} -I tools/icpgen.py idl/device.toml
@@ -150,7 +158,7 @@ if(ICP_BUILD_TESTS)
       COMMAND ${DOTNET_EXECUTABLE} test ${CMAKE_CURRENT_SOURCE_DIR}/dotnet/IcpService.Net.Tests
               -c $<CONFIG> --nologo)
     set_tests_properties(dotnet.binding PROPERTIES ENVIRONMENT
-      "ICPSERVICE_DLL=$<TARGET_FILE:icpservice>;ICP_EXPECTED_VERSION=${PROJECT_VERSION}")
+      "ICPSERVICE_DLL=$<TARGET_FILE:icpservice>;ICP_EXPECTED_VERSION=${ICP_VERSION}")
   else()
     message(WARNING "dotnet not found: .NET tests are skipped")
   endif()
@@ -201,5 +209,23 @@ if(ICP_BUILD_TESTS)
         endforeach()
       endforeach()
     endforeach()
+
+    # The Inspect demo (Phase 3, task 7; samples/inspect.md): A (C# UI) -> B (C# service) ->
+    # C (Python AI) -> D (C++ motion), with a scenario per feature of call chaining.
+    if(DOTNET_EXECUTABLE)
+      set(inspect_sample ${CMAKE_CURRENT_SOURCE_DIR}/samples/dotnet/inspect)
+      set(inspect_dll ${inspect_sample}/bin/$<CONFIG>/net10.0/InspectSample.dll)
+      add_test(NAME dotnet.inspect.build
+        COMMAND ${DOTNET_EXECUTABLE} build ${inspect_sample} -c $<CONFIG> --nologo -v q)
+      set_tests_properties(dotnet.inspect.build PROPERTIES FIXTURES_SETUP inspect_sample)
+      add_test(NAME demo.inspect
+        COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/samples/run_inspect.py
+                --motion $<TARGET_FILE:inspect_motion>
+                --ai ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/samples/python/inspect/ai.py
+                --service ${DOTNET_EXECUTABLE} ${inspect_dll} service
+                --ui ${DOTNET_EXECUTABLE} ${inspect_dll} ui --bench 100)
+      set_tests_properties(demo.inspect PROPERTIES TIMEOUT 300 FIXTURES_REQUIRED inspect_sample ENVIRONMENT
+        "ICPSERVICE_DLL=$<TARGET_FILE:icpservice>;PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/python;PYTHONIOENCODING=utf-8")
+    endif()
   endif()
 endif()

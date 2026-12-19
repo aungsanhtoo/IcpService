@@ -24,7 +24,21 @@ size_t icp_test_c_export_count(void) {
   (icp_any_fn)&icp_listen,           (icp_any_fn)&icp_configure,
   (icp_any_fn)&icp_shutdown,         (icp_any_fn)&icp_method_signature,
   (icp_any_fn)&icp_server_register_typed, (icp_any_fn)&icp_serve_typed,
-  (icp_any_fn)&icp_listen_endpoint,
+  (icp_any_fn)&icp_listen_endpoint,  (icp_any_fn)&icp_client_call_async,
+  (icp_any_fn)&icp_call_async,     (icp_any_fn)&icp_reply_defer,
+  (icp_any_fn)&icp_set_heartbeat,
+  (icp_any_fn)&icp_context_get,
+  (icp_any_fn)&icp_context_set,
+  (icp_any_fn)&icp_context_free,
+  (icp_any_fn)&icp_context_info,
+  (icp_any_fn)&icp_context_create,
+  (icp_any_fn)&icp_context_cancel,
+  (icp_any_fn)&icp_context_cancelled,
+  (icp_any_fn)&icp_context_on_cancel,
+  (icp_any_fn)&icp_object_export,
+  (icp_any_fn)&icp_server_revoke,
+  (icp_any_fn)&icp_server_set_object_grace,
+  (icp_any_fn)&icp_server_object_count,
   };
   size_t count = 0;
   for (size_t i = 0; i < sizeof exports / sizeof exports[0]; ++i)

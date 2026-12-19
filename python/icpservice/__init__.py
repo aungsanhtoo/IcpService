@@ -23,6 +23,21 @@ come back after the result, as a tuple:
 
     value, gain, unit = Measure.call("tcp://127.0.0.1:5555", 1, 2.0)
 
+Asynchronous calls return a concurrent.futures.Future; in asyncio code, await acall:
+
+    future = icp.call_async("tcp://127.0.0.1:5555", "Add", 2, 3)    # future.result() == 5
+    total = await icp.acall("tcp://127.0.0.1:5555", "Add", 2, 3)
+    value, gain, unit = await Measure.acall("tcp://127.0.0.1:5555", 1, 2.0)
+
+Handlers may be ``async def``: the worker thread is free while they wait (for example
+for a call to another service), and the reply is sent when they finish. They run on an
+event loop of the library's own, or on yours after icp.set_event_loop(loop):
+
+    @icp.serve
+    async def Inspect(path):
+        defects = await icp.acall(ai_peer, "Detect", path)
+        return len(defects)
+
 Interfaces: a class of method stubs, served by an object and called through a proxy:
 
     @icp.interface
@@ -32,6 +47,17 @@ Interfaces: a class of method stubs, served by an object and called through a pr
     icp.serve(Device, MyDevice())
     device = icp.proxy(Device, "tcp://127.0.0.1:5555")
     value, gain, unit = device.Measure(1, 2.0)
+
+Remote objects: a handler returns an object that stays in the server; the caller gets an
+icp.Ref and calls the object's methods. The object is freed when the reference is
+released, or when its caller has gone (leases):
+
+    @icp.serve
+    def OpenCamera(index):
+        return icp.Object(Camera(index))
+
+    with icp.call("tcp://127.0.0.1:5555", "OpenCamera", 0) as cam:
+        image = cam.call("Grab", 20)
 
 Byte-level API (requests and replies are MessagePack payloads you build yourself):
 
@@ -58,6 +84,7 @@ from __future__ import annotations
 
 from ._core import (
     DEFAULT_TIMEOUT,
+    Chain,
     Client,
     Direction,
     Handler,
@@ -71,24 +98,31 @@ from ._core import (
     Status,
     Type,
     call_raw,
+    call_raw_async,
     configure,
+    current_chain,
     listen,
     listen_endpoint,
     serve_raw,
+    set_event_loop,
+    set_heartbeat,
     set_logger,
     shutdown,
 )
-from ._typed import (InOut, Method, Out, Peer, call, f64, i32, i64, interface, method, pack, proxy, serve,
-                     struct, u64, unpack)
+from ._objects import Object, Ref
+from ._typed import (InOut, Method, Out, Peer, acall, call, call_async, f64, i32, i64, interface, method, pack,
+                     proxy, serve, struct, u64, unpack)
 from ._native import library_path
 from ._native import last_error as _last_error
 from ._native import lib as _lib
 
 __all__ = [
-    "DEFAULT_TIMEOUT", "Client", "InOut", "Method", "Out", "Peer", "call", "f64", "i32", "i64", "interface", "method", "proxy",
+    "DEFAULT_TIMEOUT", "Client", "InOut", "Method", "Out", "Peer", "acall", "call", "call_async", "call_raw_async", "f64", "i32", "i64", "interface", "method", "proxy",
     "pack", "serve", "struct", "u64", "unpack", "Direction", "Handler", "IcpError", "LogLevel", "MethodDescription",
     "Param", "PassMode", "RemoteError", "Server", "Status", "Type", "call_raw", "configure", "last_error",
-    "library_path", "listen", "listen_endpoint", "serve_raw", "set_logger", "shutdown", "version",
+    "Chain", "current_chain", "Object", "Ref",
+    "library_path", "listen", "listen_endpoint", "serve_raw", "set_event_loop", "set_heartbeat", "set_logger", "shutdown",
+    "version",
 ]
 
 

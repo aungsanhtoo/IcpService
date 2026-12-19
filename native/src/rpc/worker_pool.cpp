@@ -64,14 +64,15 @@ bool WorkerPool::post(Job job) {
   return true;
 }
 
-void WorkerPool::stop() {
+void WorkerPool::stop(bool finish_queued) {
   std::deque<Job> discarded;
   {
     std::lock_guard lock(mutex_);
     if (std::find(ids_.begin(), ids_.end(), std::this_thread::get_id()) != ids_.end())
       throw std::logic_error("a worker pool cannot be stopped from one of its own workers");
+    if (!stopping_) finish_queued_ = finish_queued;
     stopping_ = true;
-    discarded.swap(queue_);
+    if (!finish_queued_) discarded.swap(queue_);
   }
   cv_.notify_all();
   for (auto& t : threads_)
@@ -90,7 +91,7 @@ void WorkerPool::run() {
     {
       std::unique_lock lock(mutex_);
       cv_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
-      if (stopping_) return;
+      if (stopping_ && (queue_.empty() || !finish_queued_)) return;
       job = std::move(queue_.front());
       queue_.pop_front();
     }

@@ -418,7 +418,13 @@ TEST(Rpc, StopFromHandlerIsRefusedDestroyIsDeferred) {
   EXPECT_EQ(state.stop_status, ICP_ERR_STATE);
   const int status = c.call("DestroyMe").status;
   EXPECT_TRUE(status == ICP_OK || status == ICP_ERR_DISCONNECTED) << status;
-  EXPECT_TRUE(eventually([&] { return c.call("StopMe", {}, 200).status == ICP_ERR_DISCONNECTED; }));
+  // The server is gone. A call on the old connection fails with DISCONNECTED; once it is
+  // closed, the handle reconnects (task 3), which on Windows can take longer than the call's
+  // 200 ms: TIMEOUT. Which one comes first depends on when the deferred destroy finishes.
+  EXPECT_TRUE(eventually([&] {
+    const int status = c.call("StopMe", {}, 200).status;
+    return status == ICP_ERR_DISCONNECTED || status == ICP_ERR_TIMEOUT;
+  }));
 }
 
 // ---- threads ----------------------------------------------------------------------

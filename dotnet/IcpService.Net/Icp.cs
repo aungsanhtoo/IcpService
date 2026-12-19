@@ -58,19 +58,59 @@ public static unsafe class Icp
     public static TService Proxy<TService>(string peer, int timeoutMs = IcpClient.DefaultTimeoutMs) where TService : class
     {
         ArgumentNullException.ThrowIfNull(peer);
-        return IcpProxy.Create<TService>((method, request) => CallRaw(peer, method, request, timeoutMs));
+        return IcpProxy.Create<TService>((method, request) => CallRaw(peer, method, request, timeoutMs),
+                                         (method, request) => CallRawAsync(peer, method, request, timeoutMs));
     }
 
     /// <summary>A proxy for a service interface through a level 2 client.</summary>
     public static TService Proxy<TService>(IcpClient client, int timeoutMs = IcpClient.DefaultTimeoutMs) where TService : class
     {
         ArgumentNullException.ThrowIfNull(client);
-        return IcpProxy.Create<TService>((method, request) => client.CallRaw(method, request, timeoutMs));
+        return IcpProxy.Create<TService>((method, request) => client.CallRaw(method, request, timeoutMs),
+                                         (method, request) => client.CallRawAsync(method, request, timeoutMs));
     }
 
     /// <summary>Calls a plain function on a peer and ignores its result.</summary>
     public static void Call(string peer, string method, params object?[] args) =>
         new IcpPeer(peer).Call(method, args);
+
+    /// <summary>Asynchronous <see cref="Call{T}"/>: <c>int sum = await Icp.CallAsync&lt;int&gt;(peer, "Add", 2, 3)</c>.
+    /// Errors come from the task.</summary>
+    public static Task<T> CallAsync<T>(string peer, string method, params object?[] args) =>
+        new IcpPeer(peer).CallAsync<T>(method, args);
+
+    /// <summary>Asynchronous <see cref="Call(string, string, object?[])"/>: the result is ignored.</summary>
+    public static Task CallAsync(string peer, string method, params object?[] args) =>
+        new IcpPeer(peer).CallAsync(method, args);
+
+    /// <summary>Cancellable <see cref="CallAsync{T}(string, string, object?[])"/>: cancelling
+    /// <paramref name="cancellationToken"/> ends the call with <see cref="OperationCanceledException"/>
+    /// and tells the server, which cancels the handler's chain.</summary>
+    public static Task<T> CallAsync<T>(string peer, string method, CancellationToken cancellationToken,
+                                       params object?[] args) =>
+        new IcpPeer(peer).CallAsync<T>(method, cancellationToken, args);
+
+    /// <summary>
+    /// Asynchronous <see cref="CallRaw"/>: returns at once; the task gives the reply payload.
+    /// A peer without an open connection is connected on a DLL thread.
+    /// </summary>
+    public static Task<byte[]> CallRawAsync(string peer, string method, ReadOnlySpan<byte> request,
+                                            int timeoutMs = IcpClient.DefaultTimeoutMs,
+                                            CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(peer);
+        ArgumentNullException.ThrowIfNull(method);
+        if (cancellationToken.IsCancellationRequested) return Task.FromCanceled<byte[]>(cancellationToken);
+        using var chain = IcpChain.EnterCall();
+        using var cancel = IcpChain.EnterCancellable(cancellationToken);
+        fixed (byte* req = request)
+        {
+            byte* p = req;   // the DLL copies the request before it returns
+            nuint len = (nuint)request.Length;
+            return cancel.Watch(AsyncCall.Start(userData =>
+                Native.icp_call_async(peer, method, p, len, timeoutMs, AsyncCall.Callback, userData)), cancellationToken);
+        }
+    }
 
     // icp_call delivers the result on the calling thread before it returns, so a
     // thread-static slot carries it out of the callback without any pinning.
@@ -94,6 +134,7 @@ public static unsafe class Icp
         t_result = null;
         t_error = null;
         int status;
+        using (IcpChain.EnterCall())
         fixed (byte* req = request)
             status = Native.icp_call(peer, method, req, (nuint)request.Length, timeoutMs, &OnResult, 0);
         byte[]? result = t_result;
@@ -129,7 +170,8 @@ public static unsafe class Icp
     {
         ArgumentNullException.ThrowIfNull(method);
         ArgumentNullException.ThrowIfNull(function);
-        ServeRaw(method, Invoker.Dynamic(method, function));
+        if (Invoker.DynamicAsync(method, function) is { } asyncHandler) ServeRawAsync(method, asyncHandler);
+        else ServeRaw(method, Invoker.Dynamic(method, function));
     }
 
     /// <summary>Serves a typed method on the default server; the handler has the method's
@@ -163,10 +205,31 @@ public static unsafe class Icp
         Dispatch.CheckOrUnpin(status, user);
     }
 
+    /// <summary>Asynchronous form of <see cref="ServeRaw(string, IcpHandler)"/> (see <see cref="IcpAsyncHandler"/>).</summary>
+    public static void ServeRawAsync(string method, IcpAsyncHandler handler)
+    {
+        ArgumentNullException.ThrowIfNull(method);
+        ArgumentNullException.ThrowIfNull(handler);
+        nint user = Dispatch.PinForever(handler);
+        Dispatch.CheckOrUnpin(Native.icp_serve(method, Dispatch.Entry, user), user);
+    }
+
+    /// <summary>Asynchronous typed form of <see cref="ServeRaw(IcpMethod, IcpHandler)"/>.</summary>
+    public static void ServeRawAsync(IcpMethod method, IcpAsyncHandler handler)
+    {
+        ArgumentNullException.ThrowIfNull(method);
+        ArgumentNullException.ThrowIfNull(handler);
+        nint user = Dispatch.PinForever(handler);
+        int status;
+        using (var native = new NativeMethod(method))
+            status = Native.icp_serve_typed(native.Pointer, Dispatch.Entry, user);
+        Dispatch.CheckOrUnpin(status, user);
+    }
+
     /// <summary>Serves every method of a service interface on the default server:
     /// <c>Icp.Serve&lt;IDevice&gt;(new Device())</c>.</summary>
     public static void Serve<TService>(TService implementation) where TService : class =>
-        ServiceContract.For(typeof(TService)).Register(implementation, ServeRaw);
+        ServiceContract.For(typeof(TService)).Register(implementation, ServeRaw, ServeRawAsync);
 
     /// <summary>Starts the default server, once per process (a failed listen may be retried).
     /// It requires no auth token yet: listen on 127.0.0.1, or use <see cref="IcpServer"/>
@@ -193,6 +256,17 @@ public static unsafe class Icp
     /// <summary>Stops the default server and closes pooled connections. One-line calls
     /// fail afterwards. Not needed at process exit.</summary>
     public static void Shutdown() => Native.icp_shutdown();
+
+    /// <summary>Heartbeats of connections opened after this call, one-line calls and
+    /// <see cref="IcpClient"/> alike. An idle connection sends a heartbeat every
+    /// <paramref name="intervalMs"/>; a connection that has received nothing for
+    /// <paramref name="timeoutMs"/> is closed, and calls waiting on it fail at once with
+    /// <see cref="IcpStatus.Disconnected"/>. The next call opens a new connection; a call is
+    /// never sent again by itself. Defaults: 1000 and 3000 ms. <c>SetHeartbeat(0, 0)</c>
+    /// turns heartbeats off.</summary>
+    /// <exception cref="IcpException">Unless both are 0 or 0 &lt; intervalMs &lt; timeoutMs.</exception>
+    public static void SetHeartbeat(int intervalMs, int timeoutMs) =>
+        IcpException.Check(Native.icp_set_heartbeat(intervalMs, timeoutMs));
 
     // ---- Logging -------------------------------------------------------------------
 

@@ -36,11 +36,15 @@ public sealed class IcpServer : IDisposable
     /// MessagePack array of the arguments, the reply the result (as <c>icp::Server::on</c>).
     /// A name can be registered once.</summary>
     /// <example><c>server.Register("Add", (int a, int b) => a + b);</c></example>
+    /// <remarks>A function returning <see cref="Task"/> or <see cref="Task{T}"/> is served
+    /// asynchronously: the worker thread is free while the task runs
+    /// (<c>server.Register("Inspect", async (string path) => await ...)</c>).</remarks>
     public void Register(string method, Delegate function)
     {
         ArgumentNullException.ThrowIfNull(method);
         ArgumentNullException.ThrowIfNull(function);
-        RegisterRaw(method, Invoker.Dynamic(method, function));
+        if (Invoker.DynamicAsync(method, function) is { } asyncHandler) RegisterRawAsync(method, asyncHandler);
+        else RegisterRaw(method, Invoker.Dynamic(method, function));
     }
 
     /// <summary>Registers a typed method; the handler has the method's delegate type.</summary>
@@ -55,7 +59,7 @@ public sealed class IcpServer : IDisposable
     /// <see cref="IcpMethodAttribute"/>, else the method name and 1).
     /// <c>server.Register&lt;IDevice&gt;(new Device());</c></summary>
     public void Register<TService>(TService implementation) where TService : class =>
-        ServiceContract.For(typeof(TService)).Register(implementation, RegisterRaw);
+        ServiceContract.For(typeof(TService)).Register(implementation, RegisterRaw, RegisterRawAsync);
 
     /// <summary>Registers a byte-level handler before <see cref="Start"/>. A name can be registered once.</summary>
     public unsafe void RegisterRaw(string method, IcpHandler handler)
@@ -81,6 +85,28 @@ public sealed class IcpServer : IDisposable
         if (status != 0) Fail(status, user);
     }
 
+    /// <summary>Registers an asynchronous byte-level handler (see <see cref="IcpAsyncHandler"/>).</summary>
+    public unsafe void RegisterRawAsync(string method, IcpAsyncHandler handler)
+    {
+        ArgumentNullException.ThrowIfNull(method);
+        ArgumentNullException.ThrowIfNull(handler);
+        nint user = _handle.Pin(handler);
+        int status = Native.icp_server_register(_handle, method, Dispatch.Entry, user);
+        if (status != 0) Fail(status, user);
+    }
+
+    /// <summary>Registers an asynchronous typed byte-level handler.</summary>
+    public unsafe void RegisterRawAsync(IcpMethod method, IcpAsyncHandler handler)
+    {
+        ArgumentNullException.ThrowIfNull(method);
+        ArgumentNullException.ThrowIfNull(handler);
+        nint user = _handle.Pin(handler);
+        int status;
+        using (var native = new NativeMethod(method))
+            status = Native.icp_server_register_typed(_handle, native.Pointer, Dispatch.Entry, user);
+        if (status != 0) Fail(status, user);
+    }
+
     /// <summary>Starts listening, with <paramref name="workerThreads"/> handler threads
     /// (0: the default, 2). A failed start, for example a port in use, may be retried.</summary>
     public void Start(int workerThreads = 0) =>
@@ -90,9 +116,22 @@ public sealed class IcpServer : IDisposable
     public string? Endpoint => Marshal.PtrToStringUTF8(Native.icp_server_endpoint(_handle));
 
     /// <summary>Stops accepting, closes connections, drops queued requests and waits for
-    /// running handlers. A stopped server cannot be started again. Fails with
+    /// running handlers (not for the tasks of asynchronous handlers: their replies are dropped). A stopped server cannot be started again. Fails with
     /// <see cref="IcpStatus.State"/> inside one of its own handlers.</summary>
     public void Stop() => IcpException.Check(Native.icp_server_stop(_handle));
+
+    /// <summary>Frees an exported object (<see cref="IcpObject"/>) now, whoever holds its
+    /// lease; later calls fail with <see cref="IcpStatus.NotFound"/>.</summary>
+    public void Revoke(ulong id) => IcpException.Check(Native.icp_server_revoke(_handle, id));
+
+    /// <summary>How long a client's objects outlive its last connection (default 10 s).</summary>
+    public TimeSpan ObjectGrace
+    {
+        set => IcpException.Check(Native.icp_server_set_object_grace(_handle, checked((int)value.TotalMilliseconds)));
+    }
+
+    /// <summary>The number of objects the server holds (for leak checks).</summary>
+    public int ObjectCount => Native.icp_server_object_count(_handle);
 
     /// <summary>Stops the server if needed and releases it. Allowed inside one of its own
     /// handlers: the release then completes after that handler returns.</summary>

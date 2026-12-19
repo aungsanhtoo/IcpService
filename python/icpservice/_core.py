@@ -5,14 +5,18 @@ Requests and replies are bytes (MessagePack payloads); the typed API builds on t
 
 from __future__ import annotations
 
+import asyncio
 import atexit
+import contextvars
 import ctypes
+import inspect
 import itertools
 import threading
 import weakref
-from dataclasses import dataclass
+from concurrent.futures import Future, InvalidStateError
+from dataclasses import dataclass, field
 from enum import IntEnum
-from typing import Callable, Sequence, Union
+from typing import Any, Callable, Sequence, Union
 
 from . import _native
 from ._native import as_bytes, last_error, lib, timeout_ms, utf8
@@ -36,6 +40,7 @@ class Status(IntEnum):
     AUTH = 7
     STATE = 8
     BUSY = 9
+    CANCELLED = 10
     INTERNAL = 99
 
 
@@ -182,7 +187,10 @@ class MethodDescription:
 
 Handler = Callable[[bytes], Union[bytes, bytearray, memoryview, None]]
 """A byte-level handler: request payload in, reply payload out (None: empty reply).
-An exception is sent to the caller as RemoteError. Runs on a library worker thread."""
+An exception is sent to the caller as RemoteError. Runs on a library worker thread.
+A handler that returns an awaitable (an ``async def`` handler) is asynchronous: the
+worker is free at once, the awaitable runs on the event loop (see set_event_loop) and
+its result is the reply."""
 
 _DEFAULT_SERVER_ID = -1
 _tls = threading.local()            # per thread: running server id, call_raw result
@@ -211,28 +219,265 @@ def _exception_text(ex: BaseException) -> str:
     return str(ex) or type(ex).__name__
 
 
+# ---- asynchronous handlers: the event loop --------------------------------------------------
+
+_loop_lock = threading.Lock()
+_user_loop: asyncio.AbstractEventLoop | None = None
+_own_loop: asyncio.AbstractEventLoop | None = None
+
+
+def set_event_loop(loop: asyncio.AbstractEventLoop | None) -> None:
+    """Run asynchronous handlers on ``loop`` (for example the running loop of an asyncio
+    application: ``icp.set_event_loop(asyncio.get_running_loop())``). None: on a loop the
+    library runs on its own thread (the default)."""
+    global _user_loop
+    with _loop_lock:
+        _user_loop = loop
+
+
+def _event_loop() -> asyncio.AbstractEventLoop:
+    global _own_loop
+    with _loop_lock:
+        if _user_loop is not None and not _user_loop.is_closed():
+            return _user_loop
+        if _own_loop is None:
+            loop = asyncio.new_event_loop()
+            threading.Thread(target=loop.run_forever, name="icp-asyncio", daemon=True).start()
+            _own_loop = loop
+        return _own_loop
+
+
+async def _await(awaitable, chain: "_ChainRef | None", slot: "_ReplySlot"):
+    if chain is not None:
+        _chain.set(chain)   # this task's own context: the handler's awaits keep it
+    _slot.set(slot)         # objects in the result are exported through the deferred reply
+    return await awaitable
+
+
+def _finish(slot: "_ReplySlot", future) -> None:
+    """Send a deferred reply from the handler's finished future, exactly once."""
+    slot.close()   # no exports through a sent reply
+    deferred = slot.reply
+    try:
+        if future.cancelled():
+            raise asyncio.CancelledError("the handler was cancelled")
+        ex = future.exception()
+        if ex is None:
+            data = as_bytes(future.result() or b"")
+            if lib().icp_reply_set(deferred, data, len(data)) == 0:
+                return
+            text = last_error()   # e.g. reply too large: the handle is still ours
+        else:
+            text = _exception_text(ex)
+        lib().icp_reply_error(deferred, utf8(text))
+    except BaseException as ex:  # noqa: BLE001 - runs on the event loop
+        lib().icp_reply_error(deferred, utf8(_exception_text(ex)))
+
+
+def _defer_to_loop(awaitable, reply, chain: "_ChainRef | None", server_id: int) -> None:
+    deferred = ctypes.c_void_p()
+    if lib().icp_reply_defer(reply, ctypes.byref(deferred)) != 0:
+        if inspect.iscoroutine(awaitable):
+            awaitable.close()   # never awaited
+        raise IcpError(Status.INTERNAL, last_error())
+    handle = deferred.value
+    slot = _ReplySlot(handle, server_id)
+    try:
+        future = asyncio.run_coroutine_threadsafe(_await(awaitable, chain, slot), _event_loop())
+    except BaseException as ex:  # noqa: BLE001 - e.g. the loop is closed
+        if inspect.iscoroutine(awaitable):
+            awaitable.close()
+        lib().icp_reply_error(handle, utf8(_exception_text(ex)))
+        return
+    if chain is not None:   # the task is cancelled with the request's chain
+        key = next(_cancel_keys)
+        with _cancel_lock:
+            _cancel_tasks[key] = future
+        if lib().icp_context_on_cancel(chain.ptr, _on_cancel, key) != 0:
+            with _cancel_lock:
+                _cancel_tasks.pop(key, None)
+    future.add_done_callback(lambda f: _finish(slot, f))
+
+
+_cancel_lock = threading.Lock()
+_cancel_keys = itertools.count(1)
+_cancel_tasks: dict[int, Future] = {}   # running async handlers, by on_cancel user_data
+
+
+@_native.CANCEL_CB
+def _on_cancel(cancelled, user_data):
+    # Exactly once per registration, on a DLL callback thread.
+    with _cancel_lock:
+        future = _cancel_tasks.pop(user_data, None)
+    if future is not None and cancelled:
+        try:
+            future.cancel()   # cancels the handler's task on its event loop
+        except BaseException:  # noqa: BLE001 - nothing may escape into the DLL
+            pass
+
+
 @_native.HANDLER
 def _on_request(req, length, reply, user_data):
-    # The single native entry point of every Python handler. Nothing may raise out of it.
+    # The native entry point of every registered Python handler. Nothing may raise out of it.
     try:
         handler, server_id = _handlers[user_data]
-        previous = getattr(_tls, "server", 0)
-        _tls.server = server_id
-        try:
-            result = handler(ctypes.string_at(req, length) if length else b"")
-        finally:
-            _tls.server = previous
-        if result:
-            data = as_bytes(result)
-            if lib().icp_reply_set(reply, data, len(data)) != 0:   # e.g. reply too large
-                lib().icp_reply_error(reply, utf8(last_error()))
-        return 0   # ICP_OK without a reply: empty result
+        return _run(handler, server_id, ctypes.string_at(req, length) if length else b"", reply)
     except BaseException as ex:  # noqa: BLE001 - must not cross into native code
-        try:
-            lib().icp_reply_error(reply, utf8(_exception_text(ex)))
-        except BaseException:  # noqa: BLE001
-            pass
+        _reply_error(reply, ex)
         return 0
+
+
+def _reply_error(reply, ex: BaseException) -> None:
+    try:
+        lib().icp_reply_error(reply, utf8(_exception_text(ex)))
+    except BaseException:  # noqa: BLE001
+        pass
+
+
+def _run(handler: Handler, server_id: int, request: bytes, reply) -> int:
+    """Runs a handler and replies: a registered method, or a method of a remote object.
+    Raises when the reply is still to be sent with icp_reply_error."""
+    previous = getattr(_tls, "server", 0)
+    _tls.server = server_id
+    chain = _ChainRef.of_thread()
+    slot = _ReplySlot(reply, server_id)   # objects in the result are exported through 'reply'
+    token = _chain.set(chain)
+    slot_token = _slot.set(slot)
+    try:
+        result = handler(request)
+    finally:
+        slot.close()
+        _slot.reset(slot_token)
+        _chain.reset(token)
+        _tls.server = previous
+    if inspect.isawaitable(result):
+        _defer_to_loop(result, reply, chain, server_id)
+        return 0
+    if result:
+        data = as_bytes(result)
+        if lib().icp_reply_set(reply, data, len(data)) != 0:   # e.g. reply too large
+            lib().icp_reply_error(reply, utf8(last_error()))
+    return 0   # ICP_OK without a reply: empty result
+
+
+# ---- remote objects: the reply a result is exported through (see _objects.py) -------------
+
+
+class _ReplySlot:
+    """The reply of the running handler, open for exports until the reply is sent."""
+
+    __slots__ = ("reply", "server_id", "open", "lock")
+
+    def __init__(self, reply: int, server_id: int):
+        self.reply, self.server_id, self.open, self.lock = reply, server_id, True, threading.Lock()
+
+    def close(self) -> None:
+        with self.lock:
+            self.open = False
+
+
+# The reply of the running handler; flows with its asyncio task.
+_slot: contextvars.ContextVar[_ReplySlot | None] = contextvars.ContextVar("icp_reply_slot", default=None)
+
+
+class _Exporting:
+    """Set only while a handler's result is encoded: an icp.Object in it is exported through
+    the handler's reply. Arguments of calls the handler makes never export objects."""
+
+    __slots__ = ("previous",)
+
+    def __enter__(self) -> None:
+        self.previous = getattr(_tls, "encoding", None)
+        _tls.encoding = _slot.get()
+
+    def __exit__(self, *exc) -> None:
+        _tls.encoding = self.previous
+
+
+# ---- call chaining (Phase 3) -------------------------------------------------------------
+
+
+class _ChainRef:
+    """A reference to a call chain of the library (icp_context_get), freed with the object."""
+
+    __slots__ = ("ptr",)
+
+    def __init__(self, ptr: int):
+        self.ptr = ptr
+
+    @staticmethod
+    def of_thread() -> "_ChainRef | None":
+        ptr = lib().icp_context_get()
+        return _ChainRef(ptr) if ptr else None
+
+    def __del__(self) -> None:
+        try:
+            lib().icp_context_free(self.ptr)
+        except BaseException:  # noqa: BLE001 - e.g. at interpreter exit
+            pass
+
+
+# The chain of the running handler; flows into the tasks it starts, like any ContextVar.
+_chain: contextvars.ContextVar[_ChainRef | None] = contextvars.ContextVar("icp_chain", default=None)
+
+
+class _InChain:
+    """Around a native call: the chain of the calling code becomes the library's chain of
+    this thread, which differs after an await (asyncio) or on a thread the code started."""
+
+    __slots__ = ("previous", "active")
+
+    def __enter__(self) -> None:
+        chain = _chain.get()
+        self.active = chain is not None
+        if self.active:
+            self.previous = lib().icp_context_get()
+            lib().icp_context_set(chain.ptr)   # the library keeps its own reference
+
+    def __exit__(self, *exc) -> None:
+        if self.active:
+            lib().icp_context_set(self.previous)
+            lib().icp_context_free(self.previous)
+
+
+@dataclass(frozen=True)
+class Chain:
+    """Where the running handler is in a call chain (see current_chain)."""
+
+    trace: str
+    """Trace ID made by the first call of the chain."""
+    hop: int
+    """Depth: 0 in the handler of a call from outside any handler, 1 one call deeper ..."""
+    remaining: float | None
+    """Seconds left before the chain's deadline when this was read; None: no deadline."""
+    _ref: "_ChainRef" = field(repr=False, compare=False, default=None)  # type: ignore[assignment]
+
+    @property
+    def cancelled(self) -> bool:
+        """True once the chain is cancelled: by its caller, because its deadline passed,
+        its caller's connection closed or its server is stopping. A synchronous handler
+        checks it and stops; an async handler's task is cancelled for it."""
+        return self._ref is not None and lib().icp_context_cancelled(self._ref.ptr) == 1
+
+
+def current_chain() -> Chain | None:
+    """The call chain of the running handler, or None outside handlers.
+
+    A handler's calls continue its chain on their own: same trace ID, one hop deeper, and
+    a timeout cut to the time left. A call deeper than 8 hops raises IcpError (STATE); a
+    call when no time is left raises IcpError (TIMEOUT) at once. The chain flows into
+    tasks and threads started with the handler's context (asyncio tasks,
+    contextvars.copy_context().run), and an error the handler passes on shows where it
+    came from: "Inspect \u2190 Detect: model not loaded"."""
+    chain = _chain.get()
+    ref = chain if chain is not None else _ChainRef.of_thread()
+    if ref is None:
+        return None
+    trace = ctypes.create_string_buffer(128)
+    remaining, hop = ctypes.c_int(), ctypes.c_int()
+    _check(lib().icp_context_info(ref.ptr, trace, len(trace), ctypes.byref(remaining), ctypes.byref(hop)))
+    return Chain(trace.value.decode("utf-8", "replace"), hop.value,
+                 None if remaining.value < 0 else remaining.value / 1000, ref)
 
 
 # ---- handle lifetime ---------------------------------------------------------------------
@@ -387,6 +632,37 @@ class Server:
         finally:
             self._handle.release()
 
+    def revoke(self, object_id: int) -> None:
+        """Free an exported object (icp.Object) now, whoever holds its lease, e.g. because
+        its device was unplugged. Later calls on it fail with IcpError (NOT_FOUND); its
+        on_free runs once the running calls on it have finished. IcpError (NOT_FOUND) if
+        the server has no such object."""
+        ptr = self._handle.acquire()
+        try:
+            _check(lib().icp_server_revoke(ptr, object_id))
+        finally:
+            self._handle.release()
+
+    @property
+    def object_count(self) -> int:
+        """The number of objects the server holds (for leak checks)."""
+        ptr = self._handle.acquire()
+        try:
+            return lib().icp_server_object_count(ptr)
+        finally:
+            self._handle.release()
+
+    def set_object_grace(self, seconds: float) -> None:
+        """How long a client's objects outlive its last connection (default 10 s); 0: they
+        are freed when it closes. For connections that close after this call."""
+        if seconds < 0:
+            raise ValueError("the grace period must be >= 0 seconds")
+        ptr = self._handle.acquire()
+        try:
+            _check(lib().icp_server_set_object_grace(ptr, min(round(seconds * 1000), 2**31 - 1)))
+        finally:
+            self._handle.release()
+
     def close(self) -> None:
         """Stop if needed and release the server. Allowed inside one of its own handlers:
         the release then completes after that handler returns. Idempotent."""
@@ -409,6 +685,102 @@ class Server:
                 handle.close()
             except Exception:  # noqa: BLE001 - interpreter shutting down
                 pass
+
+
+# ---- asynchronous calls ------------------------------------------------------------------
+
+_async_lock = threading.Lock()
+_async_ids = itertools.count(1)
+_async_calls: dict[int, Future] = {}   # calls in flight, by the user_data given to the DLL
+
+
+@_native.RESULT_CB
+def _on_async_result(status, data, length, user_data):
+    # Runs exactly once per started call, on a DLL callback thread.
+    with _async_lock:
+        future = _async_calls.pop(user_data, None)
+    if future is None:
+        return
+    try:
+        if status == 0:
+            future.set_result(ctypes.string_at(data, length) if length else b"")
+        else:
+            future.set_exception(_error(status, last_error()))
+    except BaseException as ex:  # noqa: BLE001 - nothing may escape into the DLL
+        if not future.done():
+            future.set_exception(ex)
+
+
+def _start_async(start: Callable[[int], int]) -> Future:
+    """Start an asynchronous call; ``start(user_data)`` calls icp_*_async and returns its
+    status. Every error, also one that stops the call from starting, comes from the future.
+
+    The call runs in a context of its own (icp_context_create, in the caller's chain):
+    ``future.cancel()`` (also cancelling an asyncio task that awaits it) cancels that
+    context, so the call ends and its server is told."""
+    future: Future = Future()   # left pending: cancel() works until the result is in
+    context = _ChainRef(lib().icp_context_create(-1) or 0)
+    if not context.ptr:
+        raise MemoryError("icp_context_create failed")
+    key = next(_async_ids)
+    with _async_lock:
+        _async_calls[key] = future
+    previous = lib().icp_context_get()
+    lib().icp_context_set(context.ptr)
+    try:
+        status = start(key)
+    except BaseException:
+        with _async_lock:
+            _async_calls.pop(key, None)
+        raise
+    finally:
+        lib().icp_context_set(previous)
+        lib().icp_context_free(previous)
+    if status != 0:
+        with _async_lock:
+            _async_calls.pop(key, None)
+        future.set_exception(_error(status))
+        return future
+
+    def on_done(f: Future) -> None:
+        if f.cancelled():
+            with _async_lock:
+                _async_calls.pop(key, None)
+            lib().icp_context_cancel(context.ptr)
+
+    future.add_done_callback(on_done)   # keeps 'context' until the call ends
+    return future
+
+
+def _then(future: Future, fn: Callable) -> Future:
+    """A future with fn(result of future); exceptions pass through."""
+    out: Future = Future()   # cancelling it cancels 'future'
+
+    def done(f: Future) -> None:
+        if f.cancelled():
+            out.cancel()
+            return
+        try:
+            result = fn(f.result())
+        except BaseException as ex:  # noqa: BLE001
+            _settle(out, ex)
+            return
+        _settle(out, None, result)
+
+    future.add_done_callback(done)
+    out.add_done_callback(lambda o: future.cancel() if o.cancelled() else None)
+    return out
+
+
+def _settle(future: Future, ex: BaseException | None, result: Any = None) -> None:
+    """Complete 'future' unless it was cancelled meanwhile."""
+    try:
+        if ex is None:
+            future.set_result(result)
+        else:
+            future.set_exception(ex)
+    except InvalidStateError:   # cancelled
+        pass
 
 
 class Client:
@@ -436,8 +808,9 @@ class Client:
         ms = timeout_ms(self.timeout if timeout is ... else timeout)
         ptr = self._handle.acquire()
         try:
-            status = lib().icp_client_call(ptr, utf8(method), data, len(data), ctypes.byref(resp),
-                                           ctypes.byref(length), ms)
+            with _InChain():
+                status = lib().icp_client_call(ptr, utf8(method), data, len(data), ctypes.byref(resp),
+                                               ctypes.byref(length), ms)
             if status != 0:
                 raise _error(status)
         finally:
@@ -452,7 +825,29 @@ class Client:
         (None for a void function)."""
         from ._typed import _plain_result, pack
 
-        return _plain_result(self.call_raw(method, pack(list(args))), method)
+        return _plain_result(self.call_raw(method, pack(list(args))), method, self._source())
+
+    def call_raw_async(self, method: str, request: bytes | bytearray | memoryview = b"",
+                       timeout: float | None = ...) -> Future:  # type: ignore[assignment]
+        """Asynchronous call_raw: returns a concurrent.futures.Future of the reply payload at
+        once (``await asyncio.wrap_future(f)`` in asyncio code). Closing the client completes
+        calls still running with IcpError (DISCONNECTED)."""
+        data = as_bytes(request)
+        ms = timeout_ms(self.timeout if timeout is ... else timeout)
+        ptr = self._handle.acquire()
+        try:
+            with _InChain():
+                return _start_async(lambda key: lib().icp_client_call_async(ptr, utf8(method), data, len(data),
+                                                                            ms, _on_async_result, key))
+        finally:
+            self._handle.release()
+
+    def call_async(self, method: str, *args) -> Future:
+        """Asynchronous call: a Future of the decoded result."""
+        from ._typed import _plain_result, pack
+
+        source = self._source()
+        return _then(self.call_raw_async(method, pack(list(args))), lambda reply: _plain_result(reply, method, source))
 
     def notify(self, method: str, *args) -> None:
         """One-way call of a plain function: no reply, no remote error."""
@@ -465,9 +860,16 @@ class Client:
         data = as_bytes(request)
         ptr = self._handle.acquire()
         try:
-            _check(lib().icp_client_notify(ptr, utf8(method), data, len(data)))
+            with _InChain():
+                _check(lib().icp_client_notify(ptr, utf8(method), data, len(data)))
         finally:
             self._handle.release()
+
+    def _source(self):
+        """Where an icp.Ref in a reply calls: this client (which it keeps alive)."""
+        from ._objects import RefSource
+
+        return RefSource(None, self, self.timeout)
 
     def close(self) -> None:
         """Close the connection once no call is running on it. Idempotent."""
@@ -517,12 +919,24 @@ def call_raw(peer: str, method: str, request: bytes | bytearray | memoryview = b
     data = as_bytes(request)
     _tls.result = None
     _tls.error = None
-    status = lib().icp_call(utf8(peer), utf8(method), data, len(data), timeout_ms(timeout), _on_result, None)
+    with _InChain():
+        status = lib().icp_call(utf8(peer), utf8(method), data, len(data), timeout_ms(timeout), _on_result, None)
     result, error = _tls.result, _tls.error
     _tls.result = _tls.error = None
     if status != 0:
         raise _error(status, error)
     return result if result is not None else b""
+
+
+def call_raw_async(peer: str, method: str, request: bytes | bytearray | memoryview = b"",
+                   timeout: float | None = DEFAULT_TIMEOUT) -> Future:
+    """Asynchronous call_raw: returns a concurrent.futures.Future of the reply payload at
+    once. A peer without an open connection is connected on a library thread."""
+    data = as_bytes(request)
+    ms = timeout_ms(timeout)
+    with _InChain():
+        return _start_async(lambda key: lib().icp_call_async(utf8(peer), utf8(method), data, len(data), ms,
+                                                             _on_async_result, key))
 
 
 _default_server_used = False
@@ -565,6 +979,16 @@ def configure(config_path: str) -> None:
     """Load peer names, addresses and tokens from a configuration file.
     Not available before Phase 5: raises IcpError (STATE)."""
     _check(lib().icp_configure(utf8(config_path)))
+
+
+def set_heartbeat(interval: float, timeout: float) -> None:
+    """Heartbeats of connections opened after this call, one-line calls and Client alike,
+    in seconds. An idle connection sends a heartbeat every `interval`; a connection that
+    has received nothing for `timeout` is closed, and calls waiting on it fail at once with
+    Status.DISCONNECTED. The next call opens a new connection; a call is never sent again
+    by itself. Defaults: 1 and 3 s. set_heartbeat(0, 0) turns heartbeats off; otherwise
+    0 < interval < timeout, or IcpError (INVALID_ARG)."""
+    _check(lib().icp_set_heartbeat(round(interval * 1000), round(timeout * 1000)))
 
 
 def shutdown() -> None:

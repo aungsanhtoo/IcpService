@@ -41,6 +41,8 @@ enum class FrameType : std::uint8_t {
   Event = 4,       // one-way, request_id 0
   Heartbeat = 5,
   Handshake = 6,
+  Cancel = 7,      // client to server: stop request 'request_id' (Phase 3); only to servers
+                   // that announced "cancel" in their handshake reply
 };
 
 namespace FrameFlags {
@@ -50,7 +52,8 @@ inline constexpr std::uint16_t Context = 1u << 2;      // context block before t
 inline constexpr std::uint16_t Known = Compressed | NoReply | Context;
 }  // namespace FrameFlags
 
-// Call-chaining context (Section 25.5), sent only when a call is part of a chain.
+// Call-chaining context (Section 25.5). Every request carries one since Phase 3 task 4
+// (a call outside any handler starts a chain); see rpc/call_context.hpp.
 // Encoded as a self-delimiting MessagePack map; only the fields that are set.
 struct Context {
   std::string trace;                    // "trace": trace id from the first call
@@ -122,12 +125,26 @@ Error decode(std::span<const std::uint8_t> bytes, Frame& out,
 
 // ---- payloads defined by the protocol itself -----------------------------------
 
-// Handshake request from client: { "v": 1, "token": "...", "name": "..." }.
+// Handshake request from client: { "v": 1, "token": "...", "name": "...", "hb": 3000 }
+// ("hb" optional).
 // The server replies with a Handshake frame { "v": 1 } or an Error frame.
 struct Hello {
   std::uint32_t version = kVersion;
   std::string token;
   std::string name;
+  // Client only: the silence in ms after which the client gives up on the connection
+  // (heartbeat timeout); 0 = no heartbeats. The server then closes the connection after
+  // the same silence from the client. Sent as "hb" only when not 0; peers that do not
+  // know the key ignore it.
+  std::uint32_t heartbeat_ms = 0;
+  // Server only: the server understands Cancel frames. Sent as "cancel": true only when
+  // set; a client sends Cancel frames only to a server that announced it, because older
+  // peers close the connection on an unknown frame type.
+  bool cancel = false;
+  // Client only: identifies the client across its connections and reconnects, so the
+  // server keeps the remote objects leased to it while it reconnects (Phase 3, task 6).
+  // Sent as "cid" only when not 0; 0 = the objects are leased to this connection alone.
+  std::uint64_t client_id = 0;
 
   bool operator==(const Hello&) const = default;
 };
@@ -136,6 +153,9 @@ struct Hello {
 struct ErrorInfo {
   int code = 0;
   std::string message;
+  // Optional "chain": the methods an error from a handler came through, outermost
+  // first (call chaining, Phase 3). Older peers ignore it.
+  std::vector<std::string> chain;
 
   bool operator==(const ErrorInfo&) const = default;
 };

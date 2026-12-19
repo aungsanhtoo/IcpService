@@ -1,4 +1,4 @@
-"""ctypes declarations of icpservice.h: all 25 functions. Internal to the binding."""
+"""ctypes declarations of icpservice.h: all 41 functions. Internal to the binding."""
 
 from __future__ import annotations
 
@@ -56,6 +56,12 @@ HANDLER = ctypes.CFUNCTYPE(c_int, POINTER(c_uint8), c_size_t, c_void_p, c_void_p
 RESULT_CB = ctypes.CFUNCTYPE(None, c_int, POINTER(c_uint8), c_size_t, c_void_p)
 # void log(int level, const char* msg, void* user_data)
 LOG_CB = ctypes.CFUNCTYPE(None, c_int, c_char_p, c_void_p)
+# void (*icp_cancel_cb)(int cancelled, void* user_data)
+CANCEL_CB = ctypes.CFUNCTYPE(None, c_int, c_void_p)
+# int (*icp_object_handler)(void* object, const char* method, const uint8_t* req, size_t len, icp_reply* reply)
+OBJECT_HANDLER = ctypes.CFUNCTYPE(c_int, c_void_p, c_char_p, POINTER(c_uint8), c_size_t, c_void_p)
+# void (*icp_object_free)(void* object)
+OBJECT_FREE = ctypes.CFUNCTYPE(None, c_void_p)
 
 _SIGNATURES = {
     # basics
@@ -72,19 +78,37 @@ _SIGNATURES = {
     "icp_server_destroy": ([c_void_p], None),
     "icp_reply_set": ([c_void_p, c_char_p, c_size_t], c_int),
     "icp_reply_error": ([c_void_p, c_char_p], c_int),
+    "icp_reply_defer": ([c_void_p, POINTER(c_void_p)], c_int),
     # client
     "icp_client_connect": ([c_char_p, c_char_p, c_int, POINTER(c_void_p)], c_int),
     "icp_client_call": ([c_void_p, c_char_p, c_char_p, c_size_t, POINTER(POINTER(c_uint8)),
                          POINTER(c_size_t), c_int], c_int),
+    "icp_client_call_async": ([c_void_p, c_char_p, c_char_p, c_size_t, c_int, RESULT_CB, c_void_p], c_int),
     "icp_client_notify": ([c_void_p, c_char_p, c_char_p, c_size_t], c_int),
     "icp_client_destroy": ([c_void_p], None),
     # one-line calls
     "icp_call": ([c_char_p, c_char_p, c_char_p, c_size_t, c_int, RESULT_CB, c_void_p], c_int),
+    "icp_call_async": ([c_char_p, c_char_p, c_char_p, c_size_t, c_int, RESULT_CB, c_void_p], c_int),
     "icp_serve": ([c_char_p, HANDLER, c_void_p], c_int),
     "icp_listen": ([c_char_p, c_int], c_int),
     "icp_listen_endpoint": ([], c_char_p),
     "icp_configure": ([c_char_p], c_int),
     "icp_shutdown": ([], None),
+    "icp_set_heartbeat": ([c_int, c_int], c_int),
+    # call chaining
+    "icp_context_get": ([], c_void_p),
+    "icp_context_set": ([c_void_p], None),
+    "icp_context_free": ([c_void_p], None),
+    "icp_context_info": ([c_void_p, c_char_p, c_size_t, POINTER(c_int), POINTER(c_int)], c_int),
+    "icp_context_create": ([c_int], c_void_p),
+    "icp_context_cancel": ([c_void_p], c_int),
+    "icp_context_cancelled": ([c_void_p], c_int),
+    "icp_context_on_cancel": ([c_void_p, CANCEL_CB, c_void_p], c_int),
+    # remote objects
+    "icp_object_export": ([c_void_p, c_void_p, OBJECT_HANDLER, OBJECT_FREE, POINTER(c_uint64)], c_int),
+    "icp_server_revoke": ([c_void_p, c_uint64], c_int),
+    "icp_server_set_object_grace": ([c_void_p, c_int], c_int),
+    "icp_server_object_count": ([c_void_p], c_int),
     # typed methods
     "icp_method_signature": ([POINTER(MethodDesc), POINTER(c_uint64)], c_int),
     "icp_server_register_typed": ([c_void_p, POINTER(MethodDesc), HANDLER, c_void_p], c_int),

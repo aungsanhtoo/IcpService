@@ -42,6 +42,11 @@ jobs:
       - name: Test (C++, Python, C#)
         run: ctest --preset release
 
+      # The output of failed tests as annotations, readable without signing in to GitHub.
+      - name: Report failed tests
+        if: failure()
+        run: python tools/ci_failures.py build
+
   # Linux: the same build and tests (pipe:// is Windows only until the AF_UNIX transport of
   # Phase 6), plus the native tests under AddressSanitizer and UndefinedBehaviorSanitizer.
   linux-x64:
@@ -84,3 +89,7 @@ jobs:
 
       - name: Test
         run: ctest --preset ${{ matrix.preset }}
+
+      - name: Report failed tests
+        if: failure()
+        run: python tools/ci_failures.py build-${{ matrix.configure == 'linux-x64' && 'linux' || 'linux-asan' }}

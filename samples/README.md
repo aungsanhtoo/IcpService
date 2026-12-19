@@ -59,3 +59,10 @@ After changing `idl/device.toml`, regenerate the committed Python code (ctest
 ```
 python tools/icpgen.py idl/device.toml --python samples/python/measure/device_icp.py
 ```
+
+## The Inspect demo (call chaining)
+
+[`inspect.md`](inspect.md): one call chain through four processes, A (C# UI) → B (C#
+service) → C (Python AI) → D (C++ motion), with a scenario for each feature of call
+chaining: trace, error origin, a call back into the caller, deadline, cancel, loops, and a
+remote object. ctest: `demo.inspect`.

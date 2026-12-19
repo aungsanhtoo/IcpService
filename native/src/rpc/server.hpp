@@ -3,7 +3,8 @@
 // Requests arrive on an I/O thread. The method is looked up there (an unknown method is
 // answered at once); the handler then runs on a worker thread. Typed methods have
 // their signature hash and argument count checked before the handler runs. The reply
-// is sent after the handler returns.
+// is sent after the handler returns, or later when the handler deferred it
+// (icp_reply_defer, Phase 3): the worker is then free while the reply is pending.
 #pragma once
 
 #include "icpservice.h"
@@ -11,6 +12,7 @@
 #include "transport/endpoint.hpp"
 #include "transport/io_runtime.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -18,18 +20,58 @@
 #include <string>
 #include <vector>
 
+namespace icp::transport {
+class Session;
+}
+namespace icp::rpc {
+struct CallScope;
+class ObjectTable;
+}
+
 // The reply a handler writes with icp_reply_set or icp_reply_error. Defined here, in
 // the global namespace, because the C header declares it as an opaque struct.
+//
+// The handler's reply lives on the worker's stack. icp_reply_defer moves what is needed
+// to answer the call into a heap copy (deferred = true), which the application finishes
+// later from any thread; finishing it sends the reply and deletes the copy.
 struct icp_reply {
-  enum class State { Empty, Result, Error };
+  enum class State { Empty, Result, Error, Deferred };
 
   State state = State::Empty;
   std::vector<std::uint8_t> payload;
   std::string error;
   std::uint32_t max_payload = 0;
+
+  // Where the reply goes. On the stack reply 'session' points to the worker's copy; a
+  // deferred reply owns its own (owned_session) and keeps the I/O runtime alive.
+  const std::shared_ptr<icp::transport::Session>* session = nullptr;
+  std::uint64_t request_id = 0;
+  bool reply_wanted = false;
+  const std::string* method = nullptr;
+  bool deferred = false;
+  std::shared_ptr<icp::transport::Session> owned_session;
+  std::shared_ptr<void> keep_alive;
+  std::string owned_method;
+  // The call chain of the request (trace, deadline, hop, errors of nested calls).
+  std::shared_ptr<icp::rpc::CallScope> scope;
+  // icp_object_export: the server's objects, and the IDs exported through this reply
+  // (freed again if the reply ends in an error or no reply is wanted).
+  std::shared_ptr<icp::rpc::ObjectTable> objects;
+  std::vector<std::uint64_t> exported;
 };
 
 namespace icp::rpc {
+
+// icp_reply_defer: the heap copy of a handler's reply. Throws TransportError
+// (ICP_ERR_STATE) if the reply was already set or deferred, or is itself deferred.
+icp_reply* defer_reply(icp_reply& reply);
+
+// Sends a deferred reply whose state is Result or Error, and deletes it.
+void finish_deferred(icp_reply* reply) noexcept;
+
+// icp_object_export. Throws TransportError (ICP_ERR_STATE) if the reply was already sent
+// (a stack reply that was deferred) or the server is stopping.
+std::uint64_t export_object(icp_reply& reply, void* object, icp_object_handler handler, icp_object_free on_free);
 
 struct Method {
   std::string name;
@@ -85,6 +127,11 @@ class Server {
 
   // One-way requests dropped because the queue was full (for tests and diagnostics).
   std::uint64_t dropped_notifications() const;
+
+  // Remote objects (Phase 3, task 6): see objects.hpp.
+  bool revoke(std::uint64_t id);   // false: no such object
+  void set_object_grace(std::chrono::milliseconds grace);
+  std::size_t object_count() const;
 
  private:
   struct Core;

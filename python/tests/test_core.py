@@ -4,6 +4,7 @@ import gc
 import os
 import sys
 import threading
+import time
 import unittest
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -155,9 +156,41 @@ class ServerClientTest(unittest.TestCase):
         with start_echo() as server, Client(server.endpoint) as client:
             server.stop()
             server.stop()   # idempotent
+            # The call connects again and nothing listens: refused at once on Linux; on
+            # Windows a refused connect is retried for about 2 s, so it may time out first.
             with self.assertRaises(IcpError) as ctx:
                 client.call_raw("Echo", b"x", timeout=2)
-            self.assertEqual(ctx.exception.status, Status.DISCONNECTED)
+            self.assertIn(ctx.exception.status, (Status.DISCONNECTED, Status.TIMEOUT))
+
+    def test_set_heartbeat_checks_its_arguments(self):
+        with self.assertRaises(IcpError) as ctx:
+            icp.set_heartbeat(3, 1)
+        self.assertEqual(ctx.exception.status, Status.INVALID_ARG)
+        with self.assertRaises(IcpError):
+            icp.set_heartbeat(0, 3)
+        icp.set_heartbeat(1, 3)   # the default
+
+    def test_client_connects_again_after_the_server_restarted(self):
+        server = start_echo()
+        endpoint = server.endpoint
+        with Client(endpoint) as client:
+            self.assertEqual(client.call_raw("Echo", b"a"), b"a")
+            server.close()   # the connection closes
+            with self.assertRaises(IcpError) as ctx:
+                client.call_raw("Echo", b"b", timeout=0.5)
+            self.assertIn(ctx.exception.status, (Status.DISCONNECTED, Status.TIMEOUT))
+
+            # A new server on the same endpoint: the same client connects again.
+            again = None
+            for _ in range(50):
+                try:
+                    again = start_echo(endpoint)
+                    break
+                except IcpError:
+                    time.sleep(0.05)   # port not free yet
+            self.assertIsNotNone(again)
+            with again:
+                self.assertEqual(client.call_raw("Echo", b"c"), b"c")
 
     def test_stop_inside_own_handler(self):
         seen = []

@@ -106,10 +106,11 @@ public class TypedApiTests
     }
 
     [Fact]
-    public void AsyncHandlersAreRejectedUntilPhase3()
+    public void AsyncPlainFunctionsAreAccepted()
     {
         using var server = new IcpServer("tcp://127.0.0.1:0");
-        Assert.Throws<ArgumentException>(() => server.Register("Later", async () => await Task.Delay(1)));
+        server.Register("Later", async () => await Task.Delay(1));   // Phase 3: served asynchronously
+        Assert.Throws<ArgumentException>(() => server.Register("Value", () => new ValueTask<int>(1)));
     }
 
     // ---- typed methods ------------------------------------------------------------------------

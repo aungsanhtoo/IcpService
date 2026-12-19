@@ -73,7 +73,7 @@ TEST(Frame, EveryFrameTypeRoundTrips) {
   Frame error;
   error.type = FrameType::Error;
   error.request_id = 7;
-  error.payload = encode_error({5, "boom"});
+  error.payload = encode_error({5, "boom", {}});
 
   Frame event;
   event.type = FrameType::Event;
@@ -167,7 +167,7 @@ TEST(FrameErrors, BadMagicVersionAndType) {
   EXPECT_EQ(decode(b, out), Error::BadVersion);
   b = good; b[5] = 0;
   EXPECT_EQ(decode(b, out), Error::BadType);
-  b = good; b[5] = 7;
+  b = good; b[5] = 8;   // 7 is Cancel (Phase 3)
   EXPECT_EQ(decode(b, out), Error::BadType);
 }
 
@@ -275,7 +275,7 @@ TEST(Payloads, HelloRoundTrip) {
 }
 
 TEST(Payloads, ErrorRoundTrip) {
-  const ErrorInfo e{5, "model not loaded"};
+  const ErrorInfo e{5, "model not loaded", {}};
   ErrorInfo out;
   ASSERT_EQ(decode_error(encode_error(e), out), Error::None);
   EXPECT_EQ(out, e);

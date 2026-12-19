@@ -29,14 +29,17 @@ struct ServerOptions {
 class Server : public std::enable_shared_from_this<Server> {
  public:
   // Runs on the session's strand. The handler answers with session->send(...).
+  // Gets Request, Event and Cancel frames.
   using RequestHandler = std::function<void(const std::shared_ptr<Session>&, protocol::Frame&&)>;
+  // Runs on the session's strand once a session has closed.
+  using ClosedHandler = std::function<void(const std::shared_ptr<Session>&)>;
 
   static std::shared_ptr<Server> create(Endpoint endpoint, ServerOptions options,
                                         std::shared_ptr<IoRuntime> runtime = IoRuntime::shared());
   ~Server();
 
   // Binds and starts accepting. Throws TransportError if the endpoint cannot be used.
-  void start(RequestHandler handler);
+  void start(RequestHandler handler, ClosedHandler on_closed = nullptr);
 
   // Stops accepting and closes all connections. Idempotent; safe from any thread.
   void stop();
@@ -60,6 +63,7 @@ class Server : public std::enable_shared_from_this<Server> {
   ServerOptions options_;
   std::shared_ptr<Impl> impl_;   // shared: may outlive the server on its strand
   RequestHandler handler_;
+  ClosedHandler on_closed_;
   mutable std::mutex mutex_;
   std::set<std::shared_ptr<Session>> sessions_;
   bool started_ = false;

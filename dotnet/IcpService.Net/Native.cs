@@ -5,7 +5,7 @@ using System.Runtime.InteropServices;
 namespace IcpService;
 
 /// <summary>
-/// Raw imports from icpservice.dll (source-generated P/Invoke): all 25 functions of
+/// Raw imports from icpservice.dll (source-generated P/Invoke): the functions of
 /// icpservice.h. Only the binding uses these; applications use <see cref="Icp"/>,
 /// <see cref="IcpServer"/> and <see cref="IcpClient"/>.
 /// </summary>
@@ -32,6 +32,7 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)] internal static partial int icp_server_stop(ServerHandle server);
     [LibraryImport(Lib)] internal static partial void icp_server_destroy(nint server);
     [LibraryImport(Lib)] internal static partial int icp_reply_set(nint reply, byte* data, nuint len);
+    [LibraryImport(Lib)] internal static partial int icp_reply_defer(nint reply, nint* deferred);
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial int icp_reply_error(nint reply, string message);
 
@@ -44,11 +45,17 @@ internal static unsafe partial class Native
                                                 byte** resp, nuint* respLen, int timeoutMs);
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial int icp_client_notify(ClientHandle client, string method, byte* req, nuint reqLen);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial int icp_client_call_async(ClientHandle client, string method, byte* req, nuint reqLen,
+        int timeoutMs, delegate* unmanaged<int, byte*, nuint, nint, void> onResult, nint userData);
     [LibraryImport(Lib)] internal static partial void icp_client_destroy(nint client);
 
     // One-line calls
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial int icp_call(string peer, string method, byte* req, nuint reqLen, int timeoutMs,
+        delegate* unmanaged<int, byte*, nuint, nint, void> onResult, nint userData);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial int icp_call_async(string peer, string method, byte* req, nuint reqLen, int timeoutMs,
         delegate* unmanaged<int, byte*, nuint, nint, void> onResult, nint userData);
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial int icp_serve(string method, delegate* unmanaged<byte*, nuint, nint, nint, int> fn,
@@ -59,6 +66,27 @@ internal static unsafe partial class Native
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial int icp_configure(string configPath);
     [LibraryImport(Lib)] internal static partial void icp_shutdown();
+    [LibraryImport(Lib)] internal static partial int icp_set_heartbeat(int intervalMs, int timeoutMs);
+
+    // Call chaining
+    [LibraryImport(Lib)] internal static partial nint icp_context_get();
+    [LibraryImport(Lib)] internal static partial void icp_context_set(nint context);
+    [LibraryImport(Lib)] internal static partial void icp_context_free(nint context);
+    [LibraryImport(Lib)]
+    internal static partial int icp_context_info(nint context, byte* trace, nuint traceSize, int* remainingMs, int* hop);
+    [LibraryImport(Lib)] internal static partial nint icp_context_create(int timeoutMs);
+    [LibraryImport(Lib)] internal static partial int icp_context_cancel(nint context);
+    [LibraryImport(Lib)] internal static partial int icp_context_cancelled(nint context);
+    [LibraryImport(Lib)]
+    internal static partial int icp_context_on_cancel(nint context, delegate* unmanaged<int, nint, void> onCancel,
+                                                      nint userData);
+    [LibraryImport(Lib)]
+    internal static partial int icp_object_export(nint reply, nint obj,
+                                                  delegate* unmanaged<nint, byte*, byte*, nuint, nint, int> handler,
+                                                  delegate* unmanaged<nint, void> onFree, ulong* id);
+    [LibraryImport(Lib)] internal static partial int icp_server_revoke(ServerHandle server, ulong id);
+    [LibraryImport(Lib)] internal static partial int icp_server_set_object_grace(ServerHandle server, int graceMs);
+    [LibraryImport(Lib)] internal static partial int icp_server_object_count(ServerHandle server);
 
     // Typed methods
     [LibraryImport(Lib)] internal static partial int icp_method_signature(MethodDescNative* desc, ulong* hash);

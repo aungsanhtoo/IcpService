@@ -6,6 +6,7 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <string>
 #include <thread>
@@ -90,4 +91,44 @@ TEST(Shutdown, FromInsideAHandler) {
   EXPECT_TRUE(rc == ICP_OK || rc == ICP_ERR_DISCONNECTED) << rc << " " << icp_last_error();
   EXPECT_EQ(icp_call(ep.c_str(), "Shutdown", nullptr, 0, 1000, nullptr, nullptr), ICP_ERR_STATE);
   EXPECT_TRUE(eventually([&] { return !can_connect(ep); }));   // stopped by the helper thread
+}
+
+namespace {
+int slow_echo(const uint8_t* req, size_t len, icp_reply* reply, void*) {
+  std::this_thread::sleep_for(500ms);
+  return icp_reply_set(reply, req, len);
+}
+std::atomic<int> g_async_status{-100};
+std::atomic<int> g_async_count{0};
+void on_async(int status, const uint8_t*, size_t, void*) {
+  g_async_status = status;
+  ++g_async_count;
+}
+}  // namespace
+
+// Phase 3: asynchronous pool calls still running complete (ICP_ERR_DISCONNECTED) before
+// icp_shutdown returns; asynchronous calls after it fail with ICP_ERR_STATE.
+TEST(Shutdown, CompletesAsynchronousCalls) {
+  SKIP_IF_SHUT_DOWN();
+  icp_server* own = nullptr;
+  ASSERT_EQ(icp_server_create("tcp://127.0.0.1:0", nullptr, &own), ICP_OK);
+  ASSERT_EQ(icp_server_register(own, "Slow", slow_echo, nullptr), ICP_OK);
+  ASSERT_EQ(icp_server_start(own, 0), ICP_OK);
+  const std::string ep = icp_server_endpoint(own);
+  const uint8_t byte = 1;
+  ASSERT_EQ(icp_call(ep.c_str(), "Slow", &byte, 1, 2000, nullptr, nullptr), ICP_OK);   // connected
+
+  ASSERT_EQ(icp_call_async(ep.c_str(), "Slow", &byte, 1, -1, on_async, nullptr), ICP_OK);
+  std::this_thread::sleep_for(50ms);
+  icp_shutdown();
+  g_shut_down = true;
+  EXPECT_EQ(g_async_count.load(), 1);
+  EXPECT_EQ(g_async_status.load(), ICP_ERR_DISCONNECTED);
+  EXPECT_EQ(icp_call_async(ep.c_str(), "Slow", &byte, 1, 100, on_async, nullptr), ICP_ERR_STATE);
+
+  icp_client* c = nullptr;
+  ASSERT_EQ(icp_client_connect(ep.c_str(), nullptr, 2000, &c), ICP_OK);
+  EXPECT_EQ(icp_client_call_async(c, "Slow", &byte, 1, 100, on_async, nullptr), ICP_ERR_STATE);
+  icp_client_destroy(c);
+  icp_server_destroy(own);
 }

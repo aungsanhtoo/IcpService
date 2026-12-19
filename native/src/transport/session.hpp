@@ -16,6 +16,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -55,13 +56,27 @@ class Session : public std::enable_shared_from_this<Session> {
 
   // Set by the server once the handshake has succeeded.
   std::atomic<bool> authenticated{false};
+  // The client's "cid" from its handshake (0: none); set before 'authenticated'.
+  std::uint64_t client_id = 0;
+
+  using Clock = std::chrono::steady_clock;
+
+  // When the last complete frame arrived, and when the last write completed (the start
+  // of the session until then). Used by heartbeats to find a silent peer.
+  Clock::time_point last_receive() const { return Clock::time_point(Clock::duration(last_receive_.load())); }
+  Clock::time_point last_send() const { return Clock::time_point(Clock::duration(last_send_.load())); }
 
  protected:
   Session(std::string peer, std::uint32_t max_payload) : peer_(std::move(peer)), max_payload_(max_payload) {}
 
+  void mark_receive() { last_receive_ = Clock::now().time_since_epoch().count(); }
+  void mark_send() { last_send_ = Clock::now().time_since_epoch().count(); }
+
  private:
   std::string peer_;
   std::uint32_t max_payload_;
+  std::atomic<Clock::rep> last_receive_{Clock::now().time_since_epoch().count()};
+  std::atomic<Clock::rep> last_send_{Clock::now().time_since_epoch().count()};
 };
 
 // True for a normal end of the stream: EOF on a socket, a closed pipe on Windows.
@@ -139,6 +154,7 @@ class StreamSession final : public Session {
     if (const auto e = protocol::decode_body(current_, body_, frame); e != protocol::Error::None)
       return do_close(std::string("protocol error: ") + protocol::to_string(e));
     if (body_.capacity() > 64 * 1024) std::vector<std::uint8_t>().swap(body_);   // release large buffers
+    mark_receive();
     if (on_frame_) on_frame_(shared_from_this(), std::move(frame));
     if (!closed_) read_header();
   }
@@ -150,6 +166,7 @@ class StreamSession final : public Session {
     asio::async_write(stream_, asio::buffer(*bytes), [self = self_ptr(), bytes](std::error_code ec, std::size_t) {
       if (self->closed_) return;   // closed meanwhile: queue already cleared
       if (ec) return self->do_close("write failed: " + ec.message());
+      self->mark_send();
       const bool close_after = self->queue_.front().close_after;
       self->queue_.pop_front();
       if (close_after) return self->do_close("closed by this side after an error reply");

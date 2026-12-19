@@ -12,6 +12,11 @@ add_executable(icp_native_tests
   test_pool.cpp
   test_overload.cpp
   test_oneline.cpp
+  test_async.cpp
+  test_heartbeat.cpp
+  test_chain.cpp
+  test_cancel.cpp
+  test_objects.cpp
   test_header_c.c
   crash_handler_win.cpp
 )
@@ -20,7 +25,7 @@ target_link_libraries(icp_native_tests PRIVATE
 )
 icp_warnings(icp_native_tests)
 target_compile_definitions(icp_native_tests PRIVATE
-  ICP_EXPECTED_VERSION="${PROJECT_VERSION}" ${ICP_ASIO_DEFINITIONS}
+  ICP_EXPECTED_VERSION="${ICP_VERSION}" ${ICP_ASIO_DEFINITIONS}
 )
 
 include(GoogleTest)

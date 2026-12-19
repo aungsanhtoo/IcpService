@@ -47,7 +47,7 @@ extern "C" {
 typedef enum icp_status {
   ICP_OK               = 0,
   ICP_ERR_INVALID_ARG  = 1,   /* NULL handle, bad endpoint, oversize request ...      */
-  ICP_ERR_TIMEOUT      = 2,   /* no answer within timeout_ms                           */
+  ICP_ERR_TIMEOUT      = 2,   /* no answer within timeout_ms, or the chain's deadline  */
   ICP_ERR_NOT_FOUND    = 3,   /* unknown method or peer name                           */
   ICP_ERR_DISCONNECTED = 4,   /* connection refused or lost                            */
   ICP_ERR_REMOTE       = 5,   /* the handler reported an error; text in icp_last_error */
@@ -55,6 +55,7 @@ typedef enum icp_status {
   ICP_ERR_AUTH         = 7,   /* wrong auth token                                      */
   ICP_ERR_STATE        = 8,   /* wrong state, e.g. register after start               */
   ICP_ERR_BUSY         = 9,   /* server overloaded: too many requests waiting; retry  */
+  ICP_ERR_CANCELLED    = 10,  /* the call was cancelled (icp_context_cancel, Phase 3)  */
   ICP_ERR_INTERNAL     = 99   /* unexpected failure inside the DLL                     */
 } icp_status;
 
@@ -84,7 +85,8 @@ ICP_API void icp_buffer_free(uint8_t* buf);
 /* ======================================================================== */
 
 typedef struct icp_server icp_server;   /* opaque */
-typedef struct icp_reply  icp_reply;    /* opaque; valid only inside the handler */
+typedef struct icp_reply  icp_reply;    /* opaque; valid only inside the handler,
+                                           unless deferred (icp_reply_defer) */
 
 /* Handler for one method. 'req' is the request payload (MessagePack), owned by the
    DLL and valid only during the call. Write the result with icp_reply_set, or an
@@ -116,7 +118,8 @@ ICP_API int icp_server_start(icp_server* server, int worker_threads);
 ICP_API const char* icp_server_endpoint(icp_server* server);
 
 /* Stop accepting, close connections, drop requests still queued and wait for running
-   handlers. Idempotent. Fails with ICP_ERR_STATE inside one of the server's handlers. */
+   handlers (not for replies they deferred). Idempotent. Fails with ICP_ERR_STATE inside
+   one of the server's handlers. */
 ICP_API int icp_server_stop(icp_server* server);
 
 /* Stop if needed and release the server. NULL is allowed. Inside one of the server's
@@ -128,8 +131,20 @@ ICP_API void icp_server_destroy(icp_server* server);
 /* Set the result payload (copied). Call at most once per handler invocation. */
 ICP_API int icp_reply_set(icp_reply* reply, const uint8_t* data, size_t len);
 
-/* Report an error to the caller, who receives ICP_ERR_REMOTE with this text. */
+/* Report an error to the caller, who receives ICP_ERR_REMOTE with this text
+   (ICP_ERR_TIMEOUT when the deadline of the call chain caused it; see below). */
 ICP_API int icp_reply_error(icp_reply* reply, const char* message);
+
+/* Asynchronous handlers (Phase 3): inside a handler, take over the reply to finish it
+   later, from any thread, then return ICP_OK at once; the worker thread is free for other
+   requests meanwhile. *deferred receives a new handle; finish it exactly once with
+   icp_reply_set or icp_reply_error, which send the reply and release the handle (do not
+   use it afterwards). If icp_reply_set fails (reply too large), the handle stays valid:
+   finish it with icp_reply_error. 'reply' itself must not be set after deferring.
+   A deferred reply may outlive the server: after the connection closed or the server
+   stopped, finishing it sends nothing. One-way calls may be deferred too; finishing them
+   sends nothing. A handle that is never finished leaks and its caller times out. */
+ICP_API int icp_reply_defer(icp_reply* reply, icp_reply** deferred);
 
 /* ======================================================================== */
 /* Client (level 2)                                                          */
@@ -137,7 +152,11 @@ ICP_API int icp_reply_error(icp_reply* reply, const char* message);
 
 typedef struct icp_client icp_client;   /* opaque */
 
-/* Connect to a server endpoint (see icp_server_create) within timeout_ms.
+/* Connect to a server endpoint (see icp_server_create) within timeout_ms. If the
+   connection closes later (server restart, network, missing heartbeats), the next call
+   on the client connects again: icp_client_call within its timeout_ms, icp_client_notify
+   within this timeout_ms. Calls that were waiting when it closed return
+   ICP_ERR_DISCONNECTED and are not sent again.
    Timeouts (timeout_ms here, in icp_client_call and in icp_call): a negative value waits
    without limit; 0 does not wait, so the call fails with ICP_ERR_TIMEOUT unless it can
    complete at once. */
@@ -151,6 +170,24 @@ ICP_API int icp_client_call(icp_client* client, const char* method,
                             const uint8_t* req, size_t req_len,
                             uint8_t** resp, size_t* resp_len, int timeout_ms);
 
+/* Receives a result. 'data' is owned by the DLL and valid only until the callback
+   returns: copy it. On error, status is not ICP_OK, data is NULL and the error text
+   is available from icp_last_error() inside the callback. */
+typedef void (*icp_result_cb)(int status, const uint8_t* data, size_t len,
+                              void* user_data);
+
+/* Asynchronous call (Phase 3): returns at once; on_result (required) receives the
+   result later. If this function returns ICP_OK, on_result runs exactly once: with the
+   reply, with ICP_ERR_TIMEOUT after timeout_ms, or with ICP_ERR_DISCONNECTED when the
+   connection drops or the client is destroyed, possibly after icp_client_destroy
+   returned. If it returns an error, on_result never runs.
+   on_result runs on a DLL callback thread, never on the calling thread and never on an
+   I/O thread: it may call icp_* functions, blocking ones included, but a long callback
+   delays the results of other asynchronous calls. */
+ICP_API int icp_client_call_async(icp_client* client, const char* method,
+                                  const uint8_t* req, size_t req_len, int timeout_ms,
+                                  icp_result_cb on_result, void* user_data);
+
 /* One-way call: no reply, no error from the handler. Returns once the request is
    queued for sending. */
 ICP_API int icp_client_notify(icp_client* client, const char* method,
@@ -160,15 +197,22 @@ ICP_API int icp_client_notify(icp_client* client, const char* method,
    allowed. */
 ICP_API void icp_client_destroy(icp_client* client);
 
+/* Heartbeats (Phase 3). Every connection opened after this call (icp_client_connect,
+   and the connections of icp_call) checks that its server is alive: when it has received
+   nothing, or sent nothing, for interval_ms, it sends a heartbeat, which the server
+   answers. When it has received nothing at all for timeout_ms, it closes the connection,
+   and calls still waiting on it return ICP_ERR_DISCONNECTED at once, without waiting for
+   their own timeout. The server closes a connection after the same silence from its
+   client. The next call on a closed connection opens a new one; a call is never sent
+   again by itself, since the request may already have run.
+   Defaults: interval_ms 1000, timeout_ms 3000. 0 for both turns heartbeats off;
+   otherwise 0 < interval_ms < timeout_ms, or ICP_ERR_INVALID_ARG. Connections that are
+   already open keep their settings. */
+ICP_API int icp_set_heartbeat(int interval_ms, int timeout_ms);
+
 /* ======================================================================== */
 /* One-line calls (level 3, report Section 21.5)                             */
 /* ======================================================================== */
-
-/* Receives a result. 'data' is owned by the DLL and valid only until the callback
-   returns: copy it. On error, status is not ICP_OK, data is NULL and the error text
-   is available from icp_last_error() inside the callback. */
-typedef void (*icp_result_cb)(int status, const uint8_t* data, size_t len,
-                              void* user_data);
 
 /* Call a method by peer. 'peer' is an endpoint ("tcp://pc-b:5555") or, after
    icp_configure, a peer name ("pc-b"). Connections are opened on first use, kept in
@@ -182,6 +226,13 @@ typedef void (*icp_result_cb)(int status, const uint8_t* data, size_t len,
 ICP_API int icp_call(const char* peer, const char* method,
                      const uint8_t* req, size_t req_len, int timeout_ms,
                      icp_result_cb on_result, void* user_data);
+
+/* Asynchronous icp_call (Phase 3): returns at once; on_result (required) receives the
+   result as described for icp_client_call_async. timeout_ms covers connecting and the
+   call. A peer without an open connection is connected on a DLL callback thread. */
+ICP_API int icp_call_async(const char* peer, const char* method,
+                           const uint8_t* req, size_t req_len, int timeout_ms,
+                           icp_result_cb on_result, void* user_data);
 
 /* Register a handler on the process-wide default server. */
 ICP_API int icp_serve(const char* method, icp_handler fn, void* user_data);
@@ -200,8 +251,10 @@ ICP_API const char* icp_listen_endpoint(void);
    Not implemented before Phase 5 (network): returns ICP_ERR_STATE until then. */
 ICP_API int icp_configure(const char* config_path);
 
-/* Controlled stop of the default server and the connection pool. One-line calls
-   after it fail with ICP_ERR_STATE. It does not run by itself at process exit: the
+/* Controlled stop of the default server and the connection pool. One-line calls and
+   asynchronous calls after it fail with ICP_ERR_STATE. Asynchronous calls still running
+   complete first (pool calls with ICP_ERR_DISCONNECTED); call it after destroying your
+   clients, and not from a result callback. It does not run by itself at process exit: the
    system ends the threads then, which is safe. Call it before unloading the DLL
    (FreeLibrary / dlclose), whose threads would otherwise keep running. */
 ICP_API void icp_shutdown(void);
@@ -278,6 +331,141 @@ ICP_API int icp_server_register_typed(icp_server* server, const icp_method_desc*
 /* Typed registration on the process-wide default server. */
 ICP_API int icp_serve_typed(const icp_method_desc* desc, icp_handler fn,
                             void* user_data);
+
+/* ---- call chaining (Phase 3) ----------------------------------------------------
+
+   A handler that calls other methods makes a call chain: A calls B, B's handler calls C.
+   Each call carries a context: a trace ID made by the first call and kept by every
+   call after it, the time left (the deadline), and its depth in the chain (hop).
+   - While a handler runs, its thread is in the chain of its request, and every call it
+     makes from that thread continues the chain: same trace ID, hop + 1, and a timeout
+     cut to the time left. A call when no time is left fails at once with
+     ICP_ERR_TIMEOUT; a server does not start a request whose deadline has passed.
+   - When the deadline passes, the first caller gets ICP_ERR_TIMEOUT, whichever process
+     noticed first: a handler's error is sent as ICP_ERR_TIMEOUT (with its text and
+     chain) when its request's deadline has passed, or when it passes on the error of a
+     call that the deadline ended. A call that fails on its own, shorter timeout while
+     the chain still has time stays ICP_ERR_REMOTE at the caller.
+   - A call deeper than 8 hops fails with ICP_ERR_STATE (loop protection).
+   - The result callback of an asynchronous call runs in the chain of the code that
+     started the call.
+   - When a handler fails with the exact error text of a call it made, the caller sees
+     every method the error came through: "Inspect <- Detect: model not loaded" (with
+     the arrow U+2190 in UTF-8).
+   Code that continues on another thread (a callback of its own, C# await, Python
+   asyncio) takes the context with icp_context_get and sets it on that thread with
+   icp_context_set before it calls on. */
+typedef struct icp_context icp_context;   /* opaque */
+
+/* The call chain of this thread, or NULL when it is not handling a call. Release it
+   with icp_context_free. */
+ICP_API icp_context* icp_context_get(void);
+
+/* Makes 'context' the call chain of this thread (the DLL keeps its own reference);
+   NULL leaves the chain. Restore the previous context when done. */
+ICP_API void icp_context_set(const icp_context* context);
+
+/* Releases a context from icp_context_get. NULL is allowed. */
+ICP_API void icp_context_free(icp_context* context);
+
+/* Describes 'context', or the call chain of this thread when it is NULL: its trace ID
+   (copied into trace, cut to trace_size - 1 bytes and NUL-terminated; 17 bytes hold the
+   IDs the DLL makes), the time left (*remaining_ms, -1 without a deadline) and its hop
+   (0 in the handler of a call made outside any handler, 1 one call deeper, ...).
+   Every output pointer may be NULL. Returns ICP_ERR_STATE when context is NULL and the
+   thread is not handling a call. */
+ICP_API int icp_context_info(const icp_context* context, char* trace, size_t trace_size,
+                             int* remaining_ms, int* hop);
+
+/* ---- cancellation (Phase 3) -----------------------------------------------------
+
+   A context can be cancelled. Every call still waiting in it then returns
+   ICP_ERR_CANCELLED at once (an asynchronous call: its callback gets it), later calls in
+   it fail with ICP_ERR_CANCELLED, and each server that runs one of its requests hears
+   of it: the request's own context is cancelled there, and so on down the chain.
+   Nothing is stopped by force: a handler sees the cancel with icp_context_cancelled or
+   icp_context_on_cancel and stops itself; whatever it replies afterwards is dropped.
+   A handler's context is also cancelled when its deadline passes, when its caller's
+   connection closes, and when its server stops. A request cancelled while it waits for
+   a worker never runs.
+   To cancel calls, make a context with icp_context_create, set it with icp_context_set
+   around the calls, and cancel it with icp_context_cancel. */
+
+/* A new context to cancel calls with; release it with icp_context_free. On a thread that
+   is handling a call it continues that call chain and is cancelled with it; otherwise it
+   starts a chain. timeout_ms (negative: none) sets a deadline for every call made in it,
+   no later than the chain's own. NULL only when out of memory. */
+ICP_API icp_context* icp_context_create(int timeout_ms);
+
+/* Cancels 'context', or the chain of this thread when it is NULL (a handler cancelling
+   the calls it made). Idempotent. ICP_ERR_STATE when context is NULL and the thread is
+   not handling a call. */
+ICP_API int icp_context_cancel(const icp_context* context);
+
+/* 1 when 'context' (NULL: this thread's chain) was cancelled or its deadline has passed,
+   else 0; 0 when context is NULL and the thread is not handling a call. */
+ICP_API int icp_context_cancelled(const icp_context* context);
+
+/* Called exactly once on a DLL callback thread: with cancelled = 1 when the context is
+   cancelled (at once if it already is), or with cancelled = 0 when it ends first: a
+   handler's context when its reply has been sent, a context from icp_context_create
+   when its last reference is freed. With a deadline, the context is cancelled when the
+   deadline passes. */
+typedef void (*icp_cancel_cb)(int cancelled, void* user_data);
+
+/* Registers on_cancel (required) for 'context', or for the chain of this thread when it
+   is NULL. ICP_ERR_STATE when context is NULL and the thread is not handling a call. */
+ICP_API int icp_context_on_cancel(const icp_context* context, icp_cancel_cb on_cancel,
+                                  void* user_data);
+
+/* ---- remote objects (Phase 3) ------------------------------------------------------
+
+   A handler can return an object that stays in the server: it exports the object with
+   icp_object_export on the reply that carries the object's ID. The caller then calls
+   methods on that object: a call to the method "#<id>.<name>" (the ID as 16 lowercase hex
+   digits, e.g. "#00a1b2c3d4e5f607.Grab") goes to the object's handler with <name>. Every
+   call function works for objects (blocking, asynchronous, one-way, chains, cancel). A
+   one-way call of "#<id>.~" releases the object. A call on an object that no longer
+   exists fails with ICP_ERR_NOT_FOUND.
+
+   Leases: an object is leased to the client that made the call, identified by its
+   connection pool (an icp_client handle, or the process's one-line calls) across
+   reconnects. While that client has a connection open, its objects live; when its last
+   connection closes, a grace period starts (icp_server_set_object_grace, default 10 s)
+   and a reconnect within it keeps them. Otherwise they are freed. Only the client
+   holding the lease can release an object; anyone who knows the ID may call it.
+
+   on_free runs exactly once, after the last call on the object has finished: when the
+   object is released, revoked, its lease ends, or its server stops; on a worker thread,
+   or on the thread that stops the server. Calls on one object may run at the same time:
+   the object must be thread-safe, like a handler. */
+
+/* Runs a call on an exported object: 'method' is the name after "#<id>.". As a handler:
+   reply with icp_reply_set or icp_reply_error, or defer the reply. */
+typedef int (*icp_object_handler)(void* object, const char* method, const uint8_t* req, size_t req_len,
+                                  icp_reply* reply);
+typedef void (*icp_object_free)(void* object);
+
+/* Exports 'object' (any pointer; NULL allowed) through 'reply', a handler's reply or a
+   deferred one, and stores its ID in *id_out; put the ID into the reply. handler and
+   id_out are required; on_free may be NULL. If the reply ends in an error, or the call
+   wanted no reply, the objects exported through it are freed again. On error the object
+   stays the caller's: ICP_ERR_STATE when the reply was already sent or the server is
+   stopping. */
+ICP_API int icp_object_export(icp_reply* reply, void* object, icp_object_handler handler, icp_object_free on_free,
+                              uint64_t* id_out);
+
+/* Frees an exported object now, whoever holds its lease (e.g. its device was unplugged):
+   later calls fail with ICP_ERR_NOT_FOUND; on_free runs once the running calls on it have
+   finished. ICP_ERR_NOT_FOUND if the server has no such object. */
+ICP_API int icp_server_revoke(icp_server* server, uint64_t id);
+
+/* How long a client's objects outlive its last connection (default 10000 ms); 0: freed
+   when it closes. For connections closing after the call. */
+ICP_API int icp_server_set_object_grace(icp_server* server, int grace_ms);
+
+/* The number of objects the server holds (for leak checks); -1 if server is NULL. */
+ICP_API int icp_server_object_count(const icp_server* server);
 
 #ifdef __cplusplus
 } /* extern "C" */

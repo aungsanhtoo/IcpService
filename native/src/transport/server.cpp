@@ -30,8 +30,24 @@ Frame error_frame(std::uint64_t request_id, int code, std::string message) {
   Frame f;
   f.type = FrameType::Error;
   f.request_id = request_id;
-  f.payload = protocol::encode_error({code, std::move(message)});
+  f.payload = protocol::encode_error({code, std::move(message), {}});
   return f;
+}
+
+// Closes the session once the client has sent nothing for 'limit': the client promised
+// heartbeats within that time in its handshake. Runs on the session's strand.
+void watch_silence(const std::shared_ptr<asio::steady_timer>& timer, std::weak_ptr<Session> weak,
+                   std::chrono::milliseconds limit) {
+  const auto period = std::max(std::chrono::milliseconds(1), limit / 4);
+  timer->expires_after(period);
+  timer->async_wait([timer, weak, limit](std::error_code ec) {
+    if (ec) return;
+    const auto session = weak.lock();
+    if (!session || !session->is_open()) return;
+    if (Session::Clock::now() - session->last_receive() >= limit)
+      return session->close("no request or heartbeat from the client within " + std::to_string(limit.count()) + " ms");
+    watch_silence(timer, weak, limit);
+  });
 }
 
 }  // namespace
@@ -67,7 +83,7 @@ Server::Server(Endpoint endpoint, ServerOptions options, std::shared_ptr<IoRunti
 
 Server::~Server() { stop(); }
 
-void Server::start(RequestHandler handler) {
+void Server::start(RequestHandler handler, ClosedHandler on_closed) {
 #ifndef _WIN32
   if (endpoint_.kind == Endpoint::Kind::Pipe)
     throw TransportError(ICP_ERR_INVALID_ARG, "named pipes are only available on Windows: " + endpoint_.to_string());
@@ -78,6 +94,7 @@ void Server::start(RequestHandler handler) {
     started_ = true;
   }
   handler_ = std::move(handler);
+  on_closed_ = std::move(on_closed);
 
 #ifdef _WIN32
   if (endpoint_.kind == Endpoint::Kind::Pipe) {
@@ -188,8 +205,11 @@ void Server::on_session(std::shared_ptr<Session> session) {
       },
       [weak](const std::shared_ptr<Session>& s, const std::string&) {
         if (auto self = weak.lock()) {
-          std::lock_guard lock(self->mutex_);
-          self->sessions_.erase(s);
+          {
+            std::lock_guard lock(self->mutex_);
+            self->sessions_.erase(s);
+          }
+          if (self->on_closed_) self->on_closed_(s);
         }
       });
 }
@@ -208,16 +228,23 @@ void Server::on_frame(const std::shared_ptr<Session>& session, Frame&& frame) {
     if (!token_equal(hello.token, options_.auth_token))
       return session->send(error_frame(0, ICP_ERR_AUTH, "invalid auth token"), true);
 
+    session->client_id = hello.client_id;
     session->authenticated = true;
+    if (hello.heartbeat_ms > 0)
+      watch_silence(std::make_shared<asio::steady_timer>(session->executor()), session,
+                    std::chrono::milliseconds(hello.heartbeat_ms));
     Frame reply;
     reply.type = FrameType::Handshake;
-    reply.payload = protocol::encode_hello({protocol::kVersion, "", ""});
+    protocol::Hello answer;
+    answer.cancel = true;   // this server understands Cancel frames
+    reply.payload = protocol::encode_hello(answer);
     return session->send(reply);
   }
 
   switch (frame.type) {
     case FrameType::Request:
     case FrameType::Event:
+    case FrameType::Cancel:
       if (handler_) handler_(session, std::move(frame));
       return;
     case FrameType::Heartbeat: {
