@@ -3,7 +3,12 @@
 One native DLL (`icpservice.dll`) that lets C#, C++ and Python programs call each other's
 functions across processes, on one PC or a local network, built on Asio.
 
-Status: **Phase 2 (bindings) complete, M2 met** ([report](Doc/Phase2_M2_Report.md)); Phase 3 (robustness) next. The DLL serves and calls methods over TCP and
+Status: **Phase 3 (robustness) complete, M3 met; the C API is frozen as 1.0.0-rc.1**
+([report](Doc/Phase3_M3_Report.md)); Phase 4 (v1.0 Local: named-pipe access, events, packages,
+documentation) next. Phase 3 added asynchronous calls and handlers, heartbeats and reconnect,
+call chaining (trace, deadline, hop limit, error origin), cancellation and remote objects with
+leases, shown by the [Inspect demo](samples/inspect.md) through four processes and three
+languages. The DLL serves and calls methods over TCP and
 Windows named pipes, with a C interface (`icpservice.h`) and a header-only C++ wrapper
 (`icp.hpp`). The C# binding is usable: plain calls (`Icp.Call<int>(peer, "Add", 2, 3)`) and
 typed methods with `ref` and `out` parameters, tested against the C++ sample server. The
@@ -17,7 +22,8 @@ the three languages work in every combination: ctest runs all nine server/client
 (`interop.<server>.<client>`), over TCP and, on Windows, named pipes. It builds and is tested
 on Windows x64 and Linux x64. Design and plan: [`Doc/`](Doc/); decisions and open points:
 [`Doc/Phase1_C_API.md`](Doc/Phase1_C_API.md), [`Doc/Phase2_Bindings.md`](Doc/Phase2_Bindings.md),
-[`Doc/Phase2_M2_Report.md`](Doc/Phase2_M2_Report.md).
+[`Doc/Phase2_M2_Report.md`](Doc/Phase2_M2_Report.md), [`Doc/Phase3_Robustness.md`](Doc/Phase3_Robustness.md),
+[`Doc/Phase3_M3_Report.md`](Doc/Phase3_M3_Report.md).
 
 ## Repository layout
 
@@ -37,7 +43,8 @@ on Windows x64 and Linux x64. Design and plan: [`Doc/`](Doc/); decisions and ope
 | `samples/run_pair.py`, `samples/demo.py` | One server/client pair (used by ctest); all nine pairs with result and latency tables ([`samples/README.md`](samples/README.md)) |
 | `bench/` | Benchmark against the M0 frameworks; results in `bench/RESULTS.md` |
 | `eval/` | Phase 0 evaluation of Ice, eCAL and gRPC |
-| `Doc/` | Analysis report, development plan, Phase 0 evaluation, Phase 1 and 2 decisions |
+| `samples/cpp/inspect/`, `samples/python/inspect/`, `samples/dotnet/inspect/` | The Inspect demo: one call chain through four processes ([`samples/inspect.md`](samples/inspect.md)) |
+| `Doc/` | Analysis report, development plan, Phase 0 evaluation, Phase 1–3 decisions and reports |
 
 Folders from the report's Section 13.1 that are not here yet (`tests/integration/`,
 `tests/fuzz/`) are added in the phase that first needs them.
